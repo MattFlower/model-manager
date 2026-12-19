@@ -1,0 +1,628 @@
+import Foundation
+import SwiftUI
+import AppKit
+import ModelVaultCore
+
+public enum SidebarSection: Hashable, Identifiable {
+    case allModels
+    case localOnly
+    case archivedOnly
+    case bothLocations
+    case orphaned
+    case provider(ProviderID)
+
+    public var id: String {
+        switch self {
+        case .allModels: return "all"
+        case .localOnly: return "local"
+        case .archivedOnly: return "archived"
+        case .bothLocations: return "both"
+        case .orphaned: return "orphaned"
+        case .provider(let p): return "provider:\(p.rawValue)"
+        }
+    }
+
+    public var title: String {
+        switch self {
+        case .allModels: return "All Models"
+        case .localOnly: return "On Mac"
+        case .archivedOnly: return "Archived on Share"
+        case .bothLocations: return "On Mac + Archived"
+        case .orphaned: return "Orphaned / Uninstalled"
+        case .provider(let p): return p.displayName
+        }
+    }
+}
+
+public enum ModelSortOrder: String, CaseIterable, Identifiable {
+    case sizeDescending = "Size (Largest First)"
+    case nameAscending = "Name (A–Z)"
+    case recentFirst = "Most Recently Used"
+    case oldestFirst = "Least Recently Used"
+    case provider = "Provider"
+
+    public var id: String { rawValue }
+}
+
+public struct PendingTransferRequest: Identifiable {
+    public let id = UUID()
+    public let direction: TransferDirection
+    public let entries: [CatalogEntry]
+    public let report: PreFlightReport
+}
+
+@MainActor
+@Observable
+public final class AppState {
+    // Configuration & Infrastructure
+    public var config: AppConfig
+    private let registry = ProviderRegistry()
+    private var database: CatalogDatabase?
+    private var activeTransferTask: Task<Void, Never>?
+    @ObservationIgnored private nonisolated(unsafe) var mountObservers: [NSObjectProtocol] = []
+
+    // Discovered Data
+    public var scanResult: ScanResult?
+    public var archivedManifests: [ArchiveManifest] = []
+    public var auditRecords: [AuditRecord] = []
+    public var staleStagingEntries: [StaleStagingEntry] = []
+    public var scannedStrayFolders: [String] = []
+
+    // Volume Status
+    public var localDisk: MountedVolumeInfo?
+    public var vaultVolume: MountedVolumeInfo?
+    public var mountedExternalVolumes: [MountedVolumeInfo] = []
+    public var isVaultConnected: Bool = false
+
+    // UI Navigation & Filters
+    public var selectedSection: SidebarSection = .allModels
+    public var selectedEntryIDs: Set<String> = []
+    public var searchText: String = ""
+    public var onlyLargeModels: Bool = false // > 10 GB
+    public var sortOrder: ModelSortOrder = .sizeDescending
+    public var showInspector: Bool = true
+
+    // Sheets & Alerts
+    public var showOnboarding: Bool = false
+    public var showTransferQueue: Bool = false
+    public var pendingRequest: PendingTransferRequest?
+    public var isPreparingPreFlight: Bool = false
+    public var bannerMessage: String?
+    public var errorAlertMessage: String?
+
+    // Activity & Transfers
+    public var isScanning: Bool = false
+    public var activeProgress: TransferProgress?
+    public var queuedModelNames: [String] = []
+    public var transferringEntryIDs: Set<String> = []
+    public var lastVerificationReport: VerificationReport?
+
+    public init() {
+        let loaded = AppConfig.load()
+        self.config = loaded
+        self.database = try? CatalogDatabase()
+        self.showOnboarding = !loaded.hasCompletedOnboarding
+
+        refreshVolumes()
+        installVolumeObservers()
+
+        Task {
+            await loadOfflineCache()
+            await refreshAll()
+        }
+    }
+
+    deinit {
+        for token in mountObservers {
+            NSWorkspace.shared.notificationCenter.removeObserver(token)
+        }
+    }
+
+    // MARK: - Computed Catalog
+
+    public var allEntries: [CatalogEntry] {
+        var byKey: [String: (local: LocalModel?, archive: ArchiveManifest?)] = [:]
+
+        for local in scanResult?.models ?? [] {
+            byKey[local.id] = (local, nil)
+        }
+        for manifest in archivedManifests {
+            if var existing = byKey[manifest.modelKey] {
+                if existing.archive == nil || manifest.archivedAt > existing.archive!.archivedAt {
+                    existing.archive = manifest
+                }
+                byKey[manifest.modelKey] = existing
+            } else {
+                byKey[manifest.modelKey] = (nil, manifest)
+            }
+        }
+
+        return byKey.map { key, pair in
+            CatalogEntry(
+                id: key,
+                providerId: pair.local?.providerId ?? pair.archive?.providerId ?? .custom,
+                displayName: pair.local?.displayName ?? pair.archive?.displayName ?? key,
+                local: pair.local,
+                archive: pair.archive,
+                isTransferring: transferringEntryIDs.contains(key)
+            )
+        }
+    }
+
+    public var filteredEntries: [CatalogEntry] {
+        var list = allEntries
+
+        switch selectedSection {
+        case .allModels:
+            break
+        case .localOnly:
+            list = list.filter { $0.local != nil }
+        case .archivedOnly:
+            list = list.filter { $0.state == .archivedOnly }
+        case .bothLocations:
+            list = list.filter { $0.state == .both }
+        case .orphaned:
+            list = list.filter { $0.isOrphaned }
+        case .provider(let providerId):
+            list = list.filter { $0.providerId == providerId }
+        }
+
+        if onlyLargeModels {
+            let tenGB: Int64 = 10 * 1024 * 1024 * 1024
+            list = list.filter { $0.displaySize >= tenGB }
+        }
+
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !query.isEmpty {
+            list = list.filter { entry in
+                entry.displayName.lowercased().contains(query)
+                    || entry.providerId.displayName.lowercased().contains(query)
+                    || (entry.metadata.category?.lowercased().contains(query) ?? false)
+                    || (entry.metadata.quantization?.lowercased().contains(query) ?? false)
+                    || (entry.local?.fullPath.lowercased().contains(query) ?? false)
+            }
+        }
+
+        list.sort { a, b in
+            switch sortOrder {
+            case .sizeDescending:
+                if a.displaySize != b.displaySize { return a.displaySize > b.displaySize }
+                return a.displayName.localizedCaseInsensitiveCompare(b.displayName) == .orderedAscending
+            case .nameAscending:
+                return a.displayName.localizedCaseInsensitiveCompare(b.displayName) == .orderedAscending
+            case .recentFirst:
+                let dA = a.lastActivityDate ?? .distantPast
+                let dB = b.lastActivityDate ?? .distantPast
+                return dA > dB
+            case .oldestFirst:
+                let dA = a.lastActivityDate ?? .distantFuture
+                let dB = b.lastActivityDate ?? .distantFuture
+                return dA < dB
+            case .provider:
+                if a.providerId != b.providerId {
+                    return a.providerId.displayName < b.providerId.displayName
+                }
+                return a.displaySize > b.displaySize
+            }
+        }
+
+        return list
+    }
+
+    public var selectedEntries: [CatalogEntry] {
+        let map = Dictionary(uniqueKeysWithValues: allEntries.map { ($0.id, $0) })
+        return selectedEntryIDs.compactMap { map[$0] }
+    }
+
+    public var primaryInspectedEntry: CatalogEntry? {
+        guard let firstId = selectedEntryIDs.first else { return nil }
+        return allEntries.first { $0.id == firstId }
+    }
+
+    public var activeProviders: [ProviderID] {
+        let present = Set(allEntries.map(\.providerId))
+        return ProviderID.allCases.filter { present.contains($0) }
+    }
+
+    public var totalLocalModelBytes: Int64 {
+        scanResult?.totalLocalAllocatedBytes ?? 0
+    }
+
+    public var totalArchivedBytes: Int64 {
+        archivedManifests.reduce(Int64(0)) { $0 + $1.totalBytes }
+    }
+
+    public var orphanedLocalBytes: Int64 {
+        allEntries.filter { $0.isOrphaned }.reduce(Int64(0)) { $0 + $1.reclaimableOnMac }
+    }
+
+    public func localBytes(for provider: ProviderID) -> Int64 {
+        allEntries.filter { $0.providerId == provider }.reduce(Int64(0)) { $0 + $1.sizeOnMac }
+    }
+
+    public func providerInstallStatus(_ provider: ProviderID) -> AppInstallStatus {
+        scanResult?.installStatuses[provider] ?? .unknown
+    }
+
+    public func batchReclaimableBytes(for entries: [CatalogEntry]) -> (reclaimable: Int64, sharedRetained: Int64) {
+        let locals = entries.compactMap(\.local)
+        let refs = scanResult?.ollamaBlobRefCounts ?? [:]
+        let result = ProviderRegistry.computeBatchReclaimableBytes(selected: locals, allOllamaRefCounts: refs)
+        return (result.reclaimableBytes, result.remainingSharedBytes)
+    }
+
+    // MARK: - Volume Monitoring
+
+    private func installVolumeObservers() {
+        let nc = NSWorkspace.shared.notificationCenter
+        let mountToken = nc.addObserver(forName: NSWorkspace.didMountNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in
+                self?.refreshVolumes()
+                await self?.syncVaultIndex()
+            }
+        }
+        let unmountToken = nc.addObserver(forName: NSWorkspace.didUnmountNotification, object: nil, queue: .main) { [weak self] _ in
+            Task { @MainActor in
+                self?.refreshVolumes()
+            }
+        }
+        mountObservers = [mountToken, unmountToken]
+    }
+
+    public func refreshVolumes() {
+        localDisk = VolumeInspector.inspect(path: PathHelpers.homeDirectory)
+        mountedExternalVolumes = VolumeInspector.listNetworkAndExternalVolumes()
+
+        if let vaultPath = config.vaultPath, !vaultPath.isEmpty {
+            let store = VaultStore(rootPath: vaultPath)
+            isVaultConnected = store.isAccessible
+            if isVaultConnected {
+                let probe = FileManager.default.fileExists(atPath: vaultPath)
+                    ? vaultPath
+                    : URL(fileURLWithPath: vaultPath).deletingLastPathComponent().path
+                vaultVolume = VolumeInspector.inspect(path: probe)
+            } else {
+                vaultVolume = nil
+                staleStagingEntries = []
+            }
+        } else {
+            isVaultConnected = false
+            vaultVolume = nil
+            staleStagingEntries = []
+        }
+    }
+
+    // MARK: - Scanning & Vault Sync
+
+    public func loadOfflineCache() async {
+        guard let db = database else { return }
+        if let manifests = try? await db.fetchAllManifests() {
+            archivedManifests = manifests
+        }
+        if let audits = try? await db.fetchAuditLog(limit: 200) {
+            auditRecords = audits
+        }
+    }
+
+    public func refreshAll(includeStrayScanIn: [String] = []) async {
+        isScanning = true
+        defer { isScanning = false }
+
+        for dir in includeStrayScanIn where !scannedStrayFolders.contains(dir) {
+            scannedStrayFolders.append(dir)
+        }
+
+        refreshVolumes()
+        let customFolders = config.customFolders
+        let strayFolders = scannedStrayFolders
+        let registry = self.registry
+        let result = await Task.detached(priority: .userInitiated) {
+            await registry.scanAll(customFolders: customFolders, includeStrayScanIn: strayFolders)
+        }.value
+        scanResult = result
+
+        await syncVaultIndex()
+        await refreshAuditLog()
+    }
+
+    public func syncVaultIndex() async {
+        guard let vaultPath = config.vaultPath, !vaultPath.isEmpty else { return }
+        let store = VaultStore(rootPath: vaultPath)
+        guard store.isAccessible else {
+            isVaultConnected = false
+            staleStagingEntries = []
+            return
+        }
+        isVaultConnected = true
+
+        // Walk .staging and read index/*.json off the main actor so SMB latency never freezes UI (F8)
+        let stagingResult = await Task.detached(priority: .utility) {
+            store.listStaleStagingEntries()
+        }.value
+        staleStagingEntries = stagingResult
+
+        do {
+            let index = try await Task.detached(priority: .utility) {
+                try store.loadManifestIndex()
+            }.value
+            archivedManifests = index.manifests
+            if !index.corruptFiles.isEmpty {
+                bannerMessage = "Warning: \(index.corruptFiles.count) unreadable archive index file(s) on share."
+            }
+            if let db = database {
+                try? await db.replaceAllManifests(index.manifests)
+            }
+        } catch VaultStoreError.vaultNotMounted {
+            archivedManifests = []
+        } catch {
+            bannerMessage = "Could not read share index: \(error.localizedDescription)"
+        }
+    }
+
+    public func refreshAuditLog() async {
+        guard let db = database else { return }
+        if let audits = try? await db.fetchAuditLog(limit: 200) {
+            auditRecords = audits
+        }
+    }
+
+    // MARK: - Config Mutations
+
+    public func saveConfig() {
+        do {
+            try config.save()
+            refreshVolumes()
+        } catch {
+            errorAlertMessage = "Failed to save settings: \(error.localizedDescription)"
+        }
+    }
+
+    public func setVaultFolder(url: URL) {
+        // If user selected a volume root like /Volumes/NAS, automatically place vault in /Volumes/NAS/ModelVault
+        let targetPath: String
+        if url.lastPathComponent == "ModelVault" || FileManager.default.fileExists(atPath: url.appendingPathComponent("vault.json").path) {
+            targetPath = url.path
+        } else {
+            targetPath = url.appendingPathComponent("ModelVault").path
+        }
+        config.vaultPath = targetPath
+        saveConfig()
+
+        let store = VaultStore(rootPath: targetPath)
+        do {
+            try store.ensureInitialized()
+            bannerMessage = "Connected to vault at \(targetPath)"
+        } catch {
+            errorAlertMessage = error.localizedDescription
+        }
+        Task { await syncVaultIndex() }
+    }
+
+    public func addCustomFolder(_ path: String) {
+        let normalized = PathHelpers.abbreviateHome(path)
+        guard !config.customFolders.contains(normalized) else { return }
+        config.customFolders.append(normalized)
+        saveConfig()
+        Task { await refreshAll() }
+    }
+
+    public func removeCustomFolder(_ path: String) {
+        config.customFolders.removeAll { $0 == path }
+        saveConfig()
+        Task { await refreshAll() }
+    }
+
+    // MARK: - Pre-Flight & Transfers
+
+    public func prepareArchive(entries: [CatalogEntry]) {
+        let localEntries = entries.filter { $0.local != nil }
+        guard !localEntries.isEmpty else { return }
+        guard let vaultPath = config.vaultPath, !vaultPath.isEmpty else {
+            errorAlertMessage = "Please choose a mounted network share in Settings or Onboarding first."
+            return
+        }
+        guard let db = database else { return }
+
+        isPreparingPreFlight = true
+        let locals = localEntries.compactMap(\.local)
+        let refs = scanResult?.ollamaBlobRefCounts ?? [:]
+        let options = TransferOptions(from: config)
+        let store = VaultStore(rootPath: vaultPath)
+        let engine = TransferEngine(vault: store, database: db)
+
+        Task {
+            let report = await engine.preflightArchive(models: locals, allOllamaRefCounts: refs, options: options, checkProcesses: true)
+            self.isPreparingPreFlight = false
+            self.pendingRequest = PendingTransferRequest(direction: .archive, entries: localEntries, report: report)
+        }
+    }
+
+    public func prepareRestore(entries: [CatalogEntry]) {
+        let archivedEntries = entries.filter { $0.archive != nil }
+        guard !archivedEntries.isEmpty else { return }
+        guard let vaultPath = config.vaultPath, !vaultPath.isEmpty else {
+            errorAlertMessage = "No network share configured."
+            return
+        }
+        guard let db = database else { return }
+
+        isPreparingPreFlight = true
+        let manifests = archivedEntries.compactMap(\.archive)
+        let options = TransferOptions(from: config)
+        let store = VaultStore(rootPath: vaultPath)
+        let engine = TransferEngine(vault: store, database: db)
+
+        Task {
+            let report = await engine.preflightRestore(manifests: manifests, options: options)
+            self.isPreparingPreFlight = false
+            self.pendingRequest = PendingTransferRequest(direction: .restore, entries: archivedEntries, report: report)
+        }
+    }
+
+    public func executePendingTransfer(_ request: PendingTransferRequest, optionsOverride: TransferOptions? = nil) {
+        pendingRequest = nil
+        guard let vaultPath = config.vaultPath, let db = database else { return }
+        let store = VaultStore(rootPath: vaultPath)
+        let engine = TransferEngine(vault: store, database: db)
+        let options = optionsOverride ?? TransferOptions(from: config)
+
+        showTransferQueue = true
+        let entries = request.entries
+        transferringEntryIDs = Set(entries.map(\.id))
+        queuedModelNames = entries.map(\.displayName)
+
+        activeTransferTask?.cancel()
+        activeTransferTask = Task {
+            var succeeded = 0
+            var failedMessages: [String] = []
+
+            for (index, entry) in entries.enumerated() {
+                if Task.isCancelled { break }
+                queuedModelNames = Array(entries.dropFirst(index + 1).map(\.displayName))
+
+                do {
+                    switch request.direction {
+                    case .archive:
+                        guard let local = entry.local else { continue }
+                        let resumeId = TransferEngine.resumeJobId(for: local)
+                        _ = try await engine.archive(model: local, options: options, jobId: resumeId) { progress in
+                            Task { @MainActor in
+                                self.activeProgress = progress
+                            }
+                        }
+                        succeeded += 1
+                    case .restore:
+                        guard let manifest = entry.archive else { continue }
+                        let restoredPath = try await engine.restore(manifest: manifest, options: options) { progress in
+                            Task { @MainActor in
+                                self.activeProgress = progress
+                            }
+                        }
+                        if manifest.providerId == .stray {
+                            // Track the restored stray target path itself — never its parent directory like `~` (F2)
+                            if !scannedStrayFolders.contains(restoredPath) {
+                                scannedStrayFolders.append(restoredPath)
+                            }
+                        }
+                        succeeded += 1
+                    default:
+                        break
+                    }
+                } catch {
+                    failedMessages.append("\(entry.displayName): \(error.localizedDescription)")
+                }
+                transferringEntryIDs.remove(entry.id)
+            }
+
+            activeProgress = nil
+            queuedModelNames = []
+            transferringEntryIDs.removeAll()
+            await refreshAll()
+
+            if !failedMessages.isEmpty {
+                errorAlertMessage = failedMessages.joined(separator: "\n\n")
+            } else if succeeded > 0 {
+                let verb = request.direction == .archive ? "Archived" : "Restored"
+                bannerMessage = "\(verb) \(succeeded) model(s) safely."
+            }
+        }
+    }
+
+    public func cancelActiveTransfer() {
+        activeTransferTask?.cancel()
+        activeTransferTask = nil
+        bannerMessage = "Cancelling transfer… local files will remain untouched."
+    }
+
+    public func verifyArchive(entry: CatalogEntry) {
+        guard let manifest = entry.archive, let vaultPath = config.vaultPath, let db = database else { return }
+        let store = VaultStore(rootPath: vaultPath)
+        let engine = TransferEngine(vault: store, database: db)
+
+        activeTransferTask?.cancel()
+        activeTransferTask = Task {
+            do {
+                let report = try await engine.verifyArchive(manifest: manifest) { progress in
+                    Task { @MainActor in
+                        self.activeProgress = progress
+                    }
+                }
+                activeProgress = nil
+                lastVerificationReport = report
+                await refreshAuditLog()
+                if report.isHealthy {
+                    bannerMessage = "Verified \(report.modelName): \(report.verifiedFileCount) files healthy (\(ByteFormatting.format(report.totalBytesVerified)))."
+                } else {
+                    errorAlertMessage = "Archive verification FAILED for \(report.modelName):\n" + report.mismatches.joined(separator: "\n")
+                }
+            } catch {
+                activeProgress = nil
+                errorAlertMessage = error.localizedDescription
+            }
+        }
+    }
+
+    public func freeLocalCopy(entry: CatalogEntry) {
+        guard let local = entry.local, let manifest = entry.archive, let vaultPath = config.vaultPath, let db = database else { return }
+        let store = VaultStore(rootPath: vaultPath)
+        let engine = TransferEngine(vault: store, database: db)
+        let mode = config.cleanupMode
+
+        Task {
+            do {
+                let reclaimed = try await engine.freeLocalSpaceIfArchived(model: local, manifest: manifest, cleanupMode: mode)
+                await refreshAll()
+                bannerMessage = "Verified archive and freed \(ByteFormatting.format(reclaimed)) on Mac."
+            } catch {
+                errorAlertMessage = error.localizedDescription
+            }
+        }
+    }
+
+    public func deleteArchive(entry: CatalogEntry) {
+        guard let manifest = entry.archive, let vaultPath = config.vaultPath, let db = database else { return }
+        let store = VaultStore(rootPath: vaultPath)
+        let engine = TransferEngine(vault: store, database: db)
+
+        Task {
+            do {
+                try await engine.deleteArchive(manifest: manifest)
+                await refreshAll()
+                bannerMessage = "Removed archive for \(entry.displayName) from network share."
+            } catch {
+                errorAlertMessage = error.localizedDescription
+            }
+        }
+    }
+
+    public func cleanStaleStaging(jobId: String) {
+        guard let vaultPath = config.vaultPath else { return }
+        let store = VaultStore(rootPath: vaultPath)
+        do {
+            try store.removeStagingEntry(jobId: jobId)
+            if let db = database {
+                Task { try? await db.clearCheckpoints(jobId: jobId) }
+            }
+            Task { await syncVaultIndex() }
+            bannerMessage = "Cleaned temporary staging folder \(jobId.prefix(8))."
+        } catch {
+            errorAlertMessage = error.localizedDescription
+        }
+    }
+
+    public func revealInFinder(path: String) {
+        let url = URL(fileURLWithPath: path)
+        NSWorkspace.shared.activateFileViewerSelecting([url])
+    }
+
+    public func pickFolder(title: String, startingAt: URL? = nil) -> URL? {
+        let panel = NSOpenPanel()
+        panel.title = title
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.canCreateDirectories = true
+        panel.directoryURL = startingAt
+        return panel.runModal() == .OK ? panel.url : nil
+    }
+}

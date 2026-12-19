@@ -1,0 +1,454 @@
+import Foundation
+
+public enum ProviderID: String, Codable, CaseIterable, Sendable, Hashable, Identifiable {
+    case huggingFace = "huggingface"
+    case ollama = "ollama"
+    case omlx = "omlx"
+    case comfyUI = "comfyui"
+    case mtplx = "mtplx"
+    case lmStudio = "lmstudio"
+    case llamaCpp = "llamacpp"
+    case whisper = "whisper"
+    case pytorch = "pytorch"
+    case jan = "jan"
+    case gpt4All = "gpt4all"
+    case drawThings = "drawthings"
+    case diffusionBee = "diffusionbee"
+    case custom = "custom"
+    case stray = "stray"
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .huggingFace: return "Hugging Face"
+        case .ollama: return "Ollama"
+        case .omlx: return "oMLX"
+        case .comfyUI: return "ComfyUI"
+        case .mtplx: return "MTPLX"
+        case .lmStudio: return "LM Studio"
+        case .llamaCpp: return "llama.cpp"
+        case .whisper: return "Whisper"
+        case .pytorch: return "PyTorch"
+        case .jan: return "Jan"
+        case .gpt4All: return "GPT4All"
+        case .drawThings: return "Draw Things"
+        case .diffusionBee: return "DiffusionBee"
+        case .custom: return "Custom Folder"
+        case .stray: return "Stray Models"
+        }
+    }
+
+    public var systemImage: String {
+        switch self {
+        case .huggingFace: return "face.smiling"
+        case .ollama: return "terminal"
+        case .omlx: return "cpu"
+        case .comfyUI: return "photo.stack"
+        case .mtplx: return "bolt.horizontal"
+        case .lmStudio: return "desktopcomputer"
+        case .llamaCpp: return "chevron.left.forwardslash.chevron.right"
+        case .whisper: return "waveform"
+        case .pytorch: return "flame"
+        case .jan: return "bubble.left.and.bubble.right"
+        case .gpt4All: return "sparkles"
+        case .drawThings: return "paintbrush"
+        case .diffusionBee: return "wand.and.stars"
+        case .custom: return "folder"
+        case .stray: return "magnifyingglass.circle"
+        }
+    }
+
+    /// Lower value = higher specificity when deduplicating overlapping roots.
+    public var specificityRank: Int {
+        switch self {
+        case .ollama: return 10
+        case .huggingFace: return 20
+        case .omlx: return 30
+        case .mtplx: return 35
+        case .comfyUI: return 40
+        case .lmStudio: return 45
+        case .llamaCpp: return 50
+        case .drawThings: return 55
+        case .diffusionBee: return 56
+        case .jan: return 57
+        case .gpt4All: return 58
+        case .whisper: return 60
+        case .pytorch: return 65
+        case .custom: return 80
+        case .stray: return 90
+        }
+    }
+}
+
+public enum AppInstallStatus: String, Codable, Sendable, Hashable {
+    case installed
+    case notInstalled
+    case unknown
+}
+
+public enum StorageState: String, Codable, Sendable, Hashable {
+    case localOnly
+    case archivedOnly
+    case both
+    case transferring
+
+    public var label: String {
+        switch self {
+        case .localOnly: return "On Mac"
+        case .archivedOnly: return "Archived"
+        case .both: return "On Mac + Archived"
+        case .transferring: return "Transferring"
+        }
+    }
+}
+
+public struct DiscoveredRoot: Codable, Sendable, Hashable, Identifiable {
+    public var id: String { "\(providerId.rawValue):\(canonicalPath)" }
+    public let providerId: ProviderID
+    public let path: String
+    public let canonicalPath: String
+    public let label: String
+    public let source: String // e.g., "default", "env:HF_HOME", "config:settings.json", "user"
+    public let isCustom: Bool
+
+    public init(
+        providerId: ProviderID,
+        path: String,
+        canonicalPath: String? = nil,
+        label: String,
+        source: String,
+        isCustom: Bool = false
+    ) {
+        self.providerId = providerId
+        self.path = path
+        self.canonicalPath = canonicalPath ?? URL(fileURLWithPath: path).resolvingSymlinksInPath().path
+        self.label = label
+        self.source = source
+        self.isCustom = isCustom
+    }
+}
+
+public struct ModelFileRecord: Codable, Sendable, Hashable {
+    /// Relative path inside the model's payload root (or provider root for Ollama).
+    public let relativePath: String
+    public let absolutePath: String?
+    public let sizeBytes: Int64
+    public let allocatedBytes: Int64
+    public let sha256: String?
+    public let modifiedAt: Date?
+    public let accessedAt: Date?
+    public let isSharedBlob: Bool
+
+    public init(
+        relativePath: String,
+        absolutePath: String? = nil,
+        sizeBytes: Int64,
+        allocatedBytes: Int64? = nil,
+        sha256: String? = nil,
+        modifiedAt: Date? = nil,
+        accessedAt: Date? = nil,
+        isSharedBlob: Bool = false
+    ) {
+        self.relativePath = relativePath
+        self.absolutePath = absolutePath
+        self.sizeBytes = sizeBytes
+        self.allocatedBytes = allocatedBytes ?? sizeBytes
+        self.sha256 = sha256
+        self.modifiedAt = modifiedAt
+        self.accessedAt = accessedAt
+        self.isSharedBlob = isSharedBlob
+    }
+}
+
+public struct SymlinkRecord: Codable, Sendable, Hashable {
+    public let linkPath: String
+    public let target: String
+
+    public init(linkPath: String, target: String) {
+        self.linkPath = linkPath
+        self.target = target
+    }
+}
+
+public struct ModelMetadata: Codable, Sendable, Hashable {
+    public var format: String?          // e.g. "GGUF", "SafeTensors", "MLX", "Ollama"
+    public var quantization: String?    // e.g. "Q4_K_M", "4-bit", "FP16"
+    public var parameterCount: String?  // e.g. "70B", "8B"
+    public var architecture: String?    // e.g. "llama", "qwen2", "flux"
+    public var category: String?        // e.g. "Checkpoints", "LoRA", "VAE", "LLM"
+    public var shardCount: Int?
+    public var sourceHost: String?
+    public var ollamaManifestRelativePath: String?
+    public var extraTags: [String]
+
+    public init(
+        format: String? = nil,
+        quantization: String? = nil,
+        parameterCount: String? = nil,
+        architecture: String? = nil,
+        category: String? = nil,
+        shardCount: Int? = nil,
+        sourceHost: String? = nil,
+        ollamaManifestRelativePath: String? = nil,
+        extraTags: [String] = []
+    ) {
+        self.format = format
+        self.quantization = quantization
+        self.parameterCount = parameterCount
+        self.architecture = architecture
+        self.category = category
+        self.shardCount = shardCount
+        self.sourceHost = sourceHost
+        self.ollamaManifestRelativePath = ollamaManifestRelativePath
+        self.extraTags = extraTags
+    }
+}
+
+public struct SafetyWarning: Codable, Sendable, Hashable, Identifiable {
+    public enum Severity: String, Codable, Sendable, Hashable {
+        case info
+        case warning
+        case blocking
+    }
+
+    public let id: String
+    public let severity: Severity
+    public let title: String
+    public let detail: String
+
+    public init(id: String = UUID().uuidString, severity: Severity, title: String, detail: String) {
+        self.id = id
+        self.severity = severity
+        self.title = title
+        self.detail = detail
+    }
+}
+
+public struct LocalModel: Codable, Sendable, Hashable, Identifiable {
+    /// Deterministic key across rescans: "<providerId>:<originalRootTilde>:<relativePath>"
+    public let id: String
+    public let providerId: ProviderID
+    public let displayName: String
+    public let rootPath: String
+    public let relativePath: String
+    public let fullPath: String
+    public let totalBytes: Int64
+    public let allocatedBytes: Int64
+    /// Bytes exclusively reclaimable if this model alone is removed locally.
+    public var reclaimableBytes: Int64
+    public let sharedBytes: Int64
+    public let fileCount: Int
+    public let files: [ModelFileRecord]
+    public let symlinks: [SymlinkRecord]
+    public let ollamaBlobDigests: [String]
+    public let modifiedAt: Date?
+    public let accessedAt: Date?
+    public var metadata: ModelMetadata
+    public var installStatus: AppInstallStatus
+    public var secondaryProviders: [ProviderID]
+    public var hasIncompleteFiles: Bool
+
+    public var isOrphaned: Bool {
+        installStatus == .notInstalled || providerId == .stray
+    }
+
+    public init(
+        id: String? = nil,
+        providerId: ProviderID,
+        displayName: String,
+        rootPath: String,
+        relativePath: String,
+        fullPath: String,
+        totalBytes: Int64,
+        allocatedBytes: Int64,
+        reclaimableBytes: Int64? = nil,
+        sharedBytes: Int64 = 0,
+        fileCount: Int,
+        files: [ModelFileRecord],
+        symlinks: [SymlinkRecord] = [],
+        ollamaBlobDigests: [String] = [],
+        modifiedAt: Date? = nil,
+        accessedAt: Date? = nil,
+        metadata: ModelMetadata = ModelMetadata(),
+        installStatus: AppInstallStatus = .unknown,
+        secondaryProviders: [ProviderID] = [],
+        hasIncompleteFiles: Bool = false
+    ) {
+        let normalizedRoot = PathHelpers.abbreviateHome(rootPath)
+        self.id = id ?? "\(providerId.rawValue):\(normalizedRoot):\(relativePath)"
+        self.providerId = providerId
+        self.displayName = displayName
+        self.rootPath = rootPath
+        self.relativePath = relativePath
+        self.fullPath = fullPath
+        self.totalBytes = totalBytes
+        self.allocatedBytes = allocatedBytes
+        self.reclaimableBytes = reclaimableBytes ?? allocatedBytes
+        self.sharedBytes = sharedBytes
+        self.fileCount = fileCount
+        self.files = files
+        self.symlinks = symlinks
+        self.ollamaBlobDigests = ollamaBlobDigests
+        self.modifiedAt = modifiedAt
+        self.accessedAt = accessedAt
+        self.metadata = metadata
+        self.installStatus = installStatus
+        self.secondaryProviders = secondaryProviders
+        self.hasIncompleteFiles = hasIncompleteFiles
+    }
+}
+
+public struct ArchiveManifest: Codable, Sendable, Hashable, Identifiable {
+    public static let currentSchemaVersion = 1
+
+    public var id: String { archiveId }
+    public let schemaVersion: Int
+    public let archiveId: String
+    /// Matches LocalModel.id for automatic correlation between local and archived copies.
+    public let modelKey: String
+    public let providerId: ProviderID
+    public let displayName: String
+    public let metadata: ModelMetadata
+    /// Stored tilde-relative when under $HOME (e.g. "~/.omlx/models") for portability.
+    public let originalRoot: String
+    public let originalRelativePath: String
+    public let archiveFolderRelativePath: String
+    public let archivedAt: Date
+    public let totalBytes: Int64
+    public let files: [ModelFileRecord]
+    public let symlinks: [SymlinkRecord]
+    public let ollamaBlobDigests: [String]
+    /// Whether the archived payload represents a single file (e.g. ComfyUI .safetensors) vs a directory.
+    public let isSingleFile: Bool
+
+    public init(
+        schemaVersion: Int = ArchiveManifest.currentSchemaVersion,
+        archiveId: String,
+        modelKey: String,
+        providerId: ProviderID,
+        displayName: String,
+        metadata: ModelMetadata,
+        originalRoot: String,
+        originalRelativePath: String,
+        archiveFolderRelativePath: String,
+        archivedAt: Date,
+        totalBytes: Int64,
+        files: [ModelFileRecord],
+        symlinks: [SymlinkRecord] = [],
+        ollamaBlobDigests: [String] = [],
+        isSingleFile: Bool = false
+    ) {
+        self.schemaVersion = schemaVersion
+        self.archiveId = archiveId
+        self.modelKey = modelKey
+        self.providerId = providerId
+        self.displayName = displayName
+        self.metadata = metadata
+        self.originalRoot = originalRoot
+        self.originalRelativePath = originalRelativePath
+        self.archiveFolderRelativePath = archiveFolderRelativePath
+        self.archivedAt = archivedAt
+        self.totalBytes = totalBytes
+        self.files = files
+        self.symlinks = symlinks
+        self.ollamaBlobDigests = ollamaBlobDigests
+        self.isSingleFile = isSingleFile
+    }
+}
+
+/// Unified UI/CLI item combining a local model, an archived manifest, or both.
+public struct CatalogEntry: Sendable, Hashable, Identifiable {
+    public let id: String
+    public let providerId: ProviderID
+    public let displayName: String
+    public let local: LocalModel?
+    public let archive: ArchiveManifest?
+    public let isTransferring: Bool
+
+    public var state: StorageState {
+        if isTransferring { return .transferring }
+        switch (local != nil, archive != nil) {
+        case (true, true): return .both
+        case (true, false): return .localOnly
+        case (false, true): return .archivedOnly
+        case (false, false): return .archivedOnly
+        }
+    }
+
+    public var sizeOnMac: Int64 { local?.allocatedBytes ?? 0 }
+    public var reclaimableOnMac: Int64 { local?.reclaimableBytes ?? 0 }
+    public var sizeInArchive: Int64 { archive?.totalBytes ?? 0 }
+    public var displaySize: Int64 { local?.allocatedBytes ?? archive?.totalBytes ?? 0 }
+    public var isOrphaned: Bool { local?.isOrphaned ?? false }
+    public var metadata: ModelMetadata { local?.metadata ?? archive?.metadata ?? ModelMetadata() }
+    public var lastActivityDate: Date? {
+        local?.accessedAt ?? local?.modifiedAt ?? archive?.archivedAt
+    }
+
+    public init(
+        id: String,
+        providerId: ProviderID,
+        displayName: String,
+        local: LocalModel?,
+        archive: ArchiveManifest?,
+        isTransferring: Bool = false
+    ) {
+        self.id = id
+        self.providerId = providerId
+        self.displayName = displayName
+        self.local = local
+        self.archive = archive
+        self.isTransferring = isTransferring
+    }
+}
+
+public struct ScanResult: Sendable {
+    public let models: [LocalModel]
+    public let roots: [DiscoveredRoot]
+    public let installStatuses: [ProviderID: AppInstallStatus]
+    public let ollamaBlobRefCounts: [String: Int]
+    public let scannedAt: Date
+    public let warnings: [SafetyWarning]
+
+    public var totalLocalAllocatedBytes: Int64 {
+        // Note: Ollama shared blobs shouldn't be double counted across models
+        var nonOllamaTotal: Int64 = 0
+        var seenOllamaBlobs = Set<String>()
+        var ollamaBlobBytes: Int64 = 0
+        var ollamaManifestBytes: Int64 = 0
+
+        for model in models {
+            if model.providerId == .ollama {
+                for file in model.files {
+                    if file.relativePath.hasPrefix("blobs/") {
+                        if seenOllamaBlobs.insert(file.relativePath).inserted {
+                            ollamaBlobBytes += file.allocatedBytes
+                        }
+                    } else {
+                        ollamaManifestBytes += file.allocatedBytes
+                    }
+                }
+            } else {
+                nonOllamaTotal += model.allocatedBytes
+            }
+        }
+        return nonOllamaTotal + ollamaBlobBytes + ollamaManifestBytes
+    }
+
+    public init(
+        models: [LocalModel],
+        roots: [DiscoveredRoot],
+        installStatuses: [ProviderID: AppInstallStatus],
+        ollamaBlobRefCounts: [String: Int],
+        scannedAt: Date = Date(),
+        warnings: [SafetyWarning] = []
+    ) {
+        self.models = models
+        self.roots = roots
+        self.installStatuses = installStatuses
+        self.ollamaBlobRefCounts = ollamaBlobRefCounts
+        self.scannedAt = scannedAt
+        self.warnings = warnings
+    }
+}

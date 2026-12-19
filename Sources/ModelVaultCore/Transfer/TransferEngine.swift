@@ -1,0 +1,1616 @@
+import Foundation
+import CryptoKit
+
+/// Lightweight monotonic-clock throttler (~4 UI updates/sec max) with smoothed instantaneous speed
+/// so multi-gigabyte chunk loops report smooth progress without adding measurable I/O overhead.
+private final class ChunkProgressThrottler: @unchecked Sendable {
+    private let lock = NSLock()
+    private let minIntervalNs: UInt64
+    private var lastEmitNs: UInt64 = 0
+    private var lastSampleNs: UInt64
+    private var bytesSinceLastSample: Int64 = 0
+    private var smoothedBytesPerSec: Double = 0
+    private var currentFileBytes: Int64 = 0
+
+    init(minIntervalMs: UInt64 = 250) {
+        self.minIntervalNs = minIntervalMs * 1_000_000
+        self.lastSampleNs = DispatchTime.now().uptimeNanoseconds
+    }
+
+    var currentSpeed: Double {
+        lock.lock()
+        defer { lock.unlock() }
+        return smoothedBytesPerSec
+    }
+
+    /// Creates a `@Sendable` per-chunk callback for `FileHasher` that throttles emissions to ~4/sec.
+    func makeChunkHandler(
+        baseDisplayBytes: Int64,
+        maxDisplayBytes: Int64,
+        displayScaleDivisor: Int64,
+        totalDisplayBytes: Int64,
+        remainingIOMultiplier: Double,
+        emit: @escaping @Sendable (_ displayBytes: Int64, _ bytesPerSec: Double, _ etaSeconds: Double?) -> Void
+    ) -> @Sendable (Int64) -> Void {
+        lock.lock()
+        currentFileBytes = 0
+        lock.unlock()
+
+        return { [self] delta in
+            let now = DispatchTime.now().uptimeNanoseconds
+            self.lock.lock()
+            self.currentFileBytes += delta
+            let currentInFile = self.currentFileBytes
+            self.bytesSinceLastSample += delta
+            let elapsedSinceEmit = now >= self.lastEmitNs ? (now - self.lastEmitNs) : self.minIntervalNs
+            if self.lastEmitNs != 0 && elapsedSinceEmit < self.minIntervalNs {
+                self.lock.unlock()
+                return
+            }
+
+            let elapsedSinceSampleNs = now > self.lastSampleNs ? (now - self.lastSampleNs) : 1
+            let elapsedSec = Double(elapsedSinceSampleNs) / 1_000_000_000.0
+            if elapsedSec >= 0.05 && self.bytesSinceLastSample > 0 {
+                let instant = Double(self.bytesSinceLastSample) / elapsedSec
+                self.smoothedBytesPerSec = self.smoothedBytesPerSec > 0
+                    ? (self.smoothedBytesPerSec * 0.65 + instant * 0.35)
+                    : instant
+                self.lastSampleNs = now
+                self.bytesSinceLastSample = 0
+            }
+            let speed = self.smoothedBytesPerSec
+            self.lastEmitNs = now
+            self.lock.unlock()
+
+            let scaled = displayScaleDivisor > 1 ? (currentInFile / displayScaleDivisor) : currentInFile
+            let displayBytes = min(maxDisplayBytes, baseDisplayBytes + scaled)
+            let remainingDisplay = max(0, totalDisplayBytes - displayBytes)
+            let eta: Double? = (speed > 0 && remainingDisplay > 0)
+                ? (Double(remainingDisplay) * remainingIOMultiplier) / speed
+                : nil
+            emit(displayBytes, speed, eta)
+        }
+    }
+}
+
+/// Transactional Swift actor executing safe, checksum-verified model archives, restores, and vault scrubs.
+public actor TransferEngine {
+    public let vault: VaultStore
+    public let database: CatalogDatabase
+    private let registry: ProviderRegistry
+    private let faultHook: any TransferFaultHook
+    private let sleepAssertion = SleepAssertion()
+
+    public static func resumeJobId(for model: LocalModel) -> String {
+        let digest = SHA256.hash(data: Data(model.id.utf8)).map { String(format: "%02x", $0) }.joined()
+        return "\(digest.prefix(16))-archive"
+    }
+
+    public init(
+        vault: VaultStore,
+        database: CatalogDatabase,
+        registry: ProviderRegistry = ProviderRegistry(),
+        faultHook: any TransferFaultHook = NoOpFaultHook()
+    ) {
+        self.vault = vault
+        self.database = database
+        self.registry = registry
+        self.faultHook = faultHook
+    }
+
+    // MARK: - Pre-Flight & Dry Run
+
+    public func preflightArchive(
+        models: [LocalModel],
+        allOllamaRefCounts: [String: Int],
+        options: TransferOptions = TransferOptions(),
+        checkProcesses: Bool = true
+    ) async -> PreFlightReport {
+        var warnings: [SafetyWarning] = []
+        var dryRun: [DryRunOperation] = []
+
+        if !vault.isAccessible {
+            warnings.append(SafetyWarning(
+                severity: .blocking,
+                title: "Network share is not mounted",
+                detail: "Cannot reach \(vault.rootURL.path). Mount your share in Finder first."
+            ))
+        } else if !vault.isWritable() {
+            warnings.append(SafetyWarning(
+                severity: .blocking,
+                title: "Network share is read-only",
+                detail: "You do not have write permission to \(vault.rootURL.path)."
+            ))
+        }
+
+        // Load existing vault manifests for duplicate detection (F4)
+        let existingArchiveByKey: [String: ArchiveManifest] = {
+            guard let manifests = try? vault.loadAllManifests() else { return [:] }
+            var map: [String: ArchiveManifest] = [:]
+            for m in manifests {
+                if let prev = map[m.modelKey] {
+                    if m.archivedAt > prev.archivedAt { map[m.modelKey] = m }
+                } else {
+                    map[m.modelKey] = m
+                }
+            }
+            return map
+        }()
+
+        // Compute transfer bytes (accounting for Ollama blobs already in NAS pool and resumed checkpoints)
+        var totalTransferBytes: Int64 = 0
+        var seenUploadOllamaBlobs = Set<String>()
+
+        for model in models {
+            if let existing = existingArchiveByKey[model.id] {
+                warnings.append(SafetyWarning(
+                    severity: .warning,
+                    title: "Archive already exists for \(model.displayName)",
+                    detail: "Archived on \(existing.archivedAt.formatted(date: .abbreviated, time: .shortened)). Re-archiving will replace the previous archive after the new copy is verified; if local files are unchanged, use \"Free Mac\" instead."
+                ))
+            }
+
+            if model.hasIncompleteFiles {
+                warnings.append(SafetyWarning(
+                    severity: .warning,
+                    title: "Incomplete files detected in \(model.displayName)",
+                    detail: "This model contains .incomplete/.part files or missing blobs. Archiving it will preserve its current incomplete state."
+                ))
+            }
+
+            let jobId = Self.resumeJobId(for: model)
+            let checkpoints = (try? await database.fetchCheckpoints(jobId: jobId)) ?? [:]
+            let stagingDir = vault.stagingDirectoryURL(for: jobId)
+            let stagingPayloadDir = stagingDir.appendingPathComponent("payload", isDirectory: true)
+            let stagingOllamaDir = stagingDir.appendingPathComponent("ollama-blobs", isDirectory: true)
+
+            if model.providerId == .ollama {
+                for file in model.files {
+                    if file.relativePath.hasPrefix("blobs/") {
+                        let blobName = String(file.relativePath.dropFirst("blobs/".count))
+                        let nasBlob = vault.ollamaBlobURL(for: blobName)
+                        let stagedBlob = stagingOllamaDir.appendingPathComponent(blobName)
+                        if FileManager.default.fileExists(atPath: nasBlob.path) {
+                            dryRun.append(DryRunOperation(
+                                verb: "DEDUP_SKIP",
+                                source: file.absolutePath,
+                                destination: nasBlob.path,
+                                bytes: file.sizeBytes,
+                                note: "Ollama blob already stored in NAS pool"
+                            ))
+                        } else if let cp = checkpoints[file.relativePath],
+                                  cp.verified,
+                                  cp.expectedSize == file.sizeBytes,
+                                  FileManager.default.fileExists(atPath: stagedBlob.path),
+                                  PathHelpers.fileAttributes(at: stagedBlob).size == file.sizeBytes {
+                            dryRun.append(DryRunOperation(
+                                verb: "RESUME_SKIP",
+                                source: file.absolutePath,
+                                destination: stagedBlob.path,
+                                bytes: file.sizeBytes,
+                                note: "Already staged & verified from interrupted transfer"
+                            ))
+                        } else if seenUploadOllamaBlobs.insert(blobName).inserted {
+                            totalTransferBytes += file.sizeBytes
+                            dryRun.append(DryRunOperation(
+                                verb: "COPY+VERIFY",
+                                source: file.absolutePath,
+                                destination: nasBlob.path,
+                                bytes: file.sizeBytes
+                            ))
+                        }
+                    } else {
+                        totalTransferBytes += file.sizeBytes
+                        dryRun.append(DryRunOperation(
+                            verb: "COPY+VERIFY",
+                            source: file.absolutePath,
+                            destination: "archives/ollama/.../payload/\(file.relativePath)",
+                            bytes: file.sizeBytes
+                        ))
+                    }
+                }
+            } else {
+                var modelRemainingBytes: Int64 = 0
+                for file in model.files {
+                    let stagedFile = stagingPayloadDir.appendingPathComponent(file.relativePath)
+                    if let cp = checkpoints[file.relativePath],
+                       cp.verified,
+                       cp.expectedSize == file.sizeBytes,
+                       FileManager.default.fileExists(atPath: stagedFile.path),
+                       PathHelpers.fileAttributes(at: stagedFile).size == file.sizeBytes {
+                        continue
+                    }
+                    modelRemainingBytes += file.sizeBytes
+                }
+                totalTransferBytes += modelRemainingBytes
+                let resumedBytes = max(0, model.totalBytes - modelRemainingBytes)
+                let resumeNote = resumedBytes > 0 ? " (resuming: \(ByteFormatting.format(resumedBytes)) already staged)" : ""
+                dryRun.append(DryRunOperation(
+                    verb: "COPY+VERIFY",
+                    source: model.fullPath,
+                    destination: "archives/\(model.providerId.rawValue)/...",
+                    bytes: modelRemainingBytes,
+                    note: "\(model.fileCount) files, \(model.symlinks.count) symlinks recorded in manifest\(resumeNote)"
+                ))
+            }
+
+            if checkProcesses {
+                let procNames = registry.provider(for: model.providerId)?.runningProcessNames ?? []
+                let pathsToCheck: [String]
+                if model.providerId == .ollama {
+                    pathsToCheck = Array(Set([model.fullPath] + model.files.compactMap(\.absolutePath)))
+                } else {
+                    pathsToCheck = [model.fullPath]
+                }
+                let check = await ProcessGuard.inspect(
+                    providerId: model.providerId,
+                    processNames: procNames,
+                    targetPaths: pathsToCheck,
+                    modelDisplayName: model.displayName
+                )
+                if !check.ollamaLoadedModels.isEmpty {
+                    warnings.append(SafetyWarning(
+                        severity: .warning,
+                        title: "\(model.displayName) is currently loaded in Ollama",
+                        detail: "Unload or stop Ollama before removing local weights to avoid inference errors."
+                    ))
+                } else if !check.openFileProcesses.isEmpty {
+                    warnings.append(SafetyWarning(
+                        severity: .warning,
+                        title: "Open file handles detected on \(model.displayName)",
+                        detail: "Processes holding files open: \(check.openFileProcesses.joined(separator: ", "))."
+                    ))
+                } else if !check.runningAppNames.isEmpty {
+                    warnings.append(SafetyWarning(
+                        severity: .info,
+                        title: "\(model.providerId.displayName) is currently running",
+                        detail: "Running process(es): \(check.runningAppNames.joined(separator: ", ")). Files do not appear locked."
+                    ))
+                }
+            }
+        }
+
+        let batch = ProviderRegistry.computeBatchReclaimableBytes(
+            selected: models,
+            allOllamaRefCounts: allOllamaRefCounts
+        )
+
+        if batch.remainingSharedBytes > 0 {
+            warnings.append(SafetyWarning(
+                severity: .info,
+                title: "Shared Ollama blobs will stay on Mac",
+                detail: "\(ByteFormatting.format(batch.remainingSharedBytes)) of Ollama blobs are still referenced by other unselected local models and will be kept safely on disk."
+            ))
+            dryRun.append(DryRunOperation(
+                verb: "KEEP_SHARED",
+                bytes: batch.remainingSharedBytes,
+                note: "Blobs still referenced by remaining local Ollama tags"
+            ))
+        }
+
+        if !options.keepLocalCopyOnArchive && batch.reclaimableBytes > 0 {
+            dryRun.append(DryRunOperation(
+                verb: options.cleanupMode == .moveToTrash ? "TRASH_LOCAL" : "DELETE_LOCAL",
+                bytes: batch.reclaimableBytes,
+                note: "Executed ONLY after F_NOCACHE SHA-256 verification and atomic commit"
+            ))
+        }
+
+        let probePath = FileManager.default.fileExists(atPath: vault.rootURL.path)
+            ? vault.rootURL.path
+            : vault.rootURL.deletingLastPathComponent().path
+        let available = PathHelpers.availableCapacityBytes(at: probePath)
+        let buffer = max(options.nasSafetyBufferBytes, totalTransferBytes / 20)
+        var freeAfter: Int64?
+        if let avail = available {
+            freeAfter = avail - totalTransferBytes
+            if avail < totalTransferBytes + buffer {
+                warnings.append(SafetyWarning(
+                    severity: .blocking,
+                    title: "Insufficient space on network share",
+                    detail: "Need \(ByteFormatting.format(totalTransferBytes)) plus \(ByteFormatting.format(buffer)) safety buffer, but only \(ByteFormatting.format(avail)) is available."
+                ))
+            }
+        }
+
+        return PreFlightReport(
+            direction: .archive,
+            modelNames: models.map(\.displayName),
+            totalTransferBytes: totalTransferBytes,
+            reclaimableLocalBytes: options.keepLocalCopyOnArchive ? 0 : batch.reclaimableBytes,
+            sharedLocalBytesRetained: batch.remainingSharedBytes,
+            targetAvailableBytes: available,
+            targetFreeAfterBytes: freeAfter,
+            requiredSafetyBufferBytes: buffer,
+            warnings: warnings,
+            dryRunOperations: dryRun
+        )
+    }
+
+    public func preflightRestore(
+        manifests: [ArchiveManifest],
+        options: TransferOptions = TransferOptions()
+    ) async -> PreFlightReport {
+        var warnings: [SafetyWarning] = []
+        var dryRun: [DryRunOperation] = []
+
+        if !vault.isAccessible {
+            warnings.append(SafetyWarning(
+                severity: .blocking,
+                title: "Network share is not mounted",
+                detail: "Mount \(vault.rootURL.path) to restore archived models."
+            ))
+        }
+
+        var totalTransferBytes: Int64 = 0
+        var bytesRequiredByVolume: [String: (probePath: String, bytes: Int64)] = [:]
+        var seenRestoreOllamaBlobs = Set<String>()
+
+        for manifest in manifests {
+            let destRoot = PathHelpers.expandTilde(manifest.originalRoot, home: options.restoreHomeDirectory)
+            let destPath = URL(fileURLWithPath: destRoot).appendingPathComponent(manifest.originalRelativePath).path
+            if FileManager.default.fileExists(atPath: destPath) {
+                warnings.append(SafetyWarning(
+                    severity: .warning,
+                    title: "Local copy already exists for \(manifest.displayName)",
+                    detail: "\(destPath) already exists and will be safely replaced after verification."
+                ))
+            }
+
+            // Compute actual bytes to restore (reusing existing local Ollama blobs & deduplicating within the batch)
+            let manifestBytesToRestore: Int64
+            if manifest.providerId == .ollama {
+                var needed: Int64 = 0
+                let localBlobsDir = URL(fileURLWithPath: destRoot).appendingPathComponent("blobs", isDirectory: true)
+                for file in manifest.files {
+                    if file.relativePath.hasPrefix("blobs/") {
+                        let blobName = String(file.relativePath.dropFirst("blobs/".count))
+                        let dedupKey = "\(destRoot)::\(blobName)"
+                        let localBlobURL = localBlobsDir.appendingPathComponent(blobName)
+                        if FileManager.default.fileExists(atPath: localBlobURL.path),
+                           PathHelpers.fileAttributes(at: localBlobURL).size == file.sizeBytes {
+                            if let expectedSHA = file.sha256 {
+                                if let liveHash = try? await FileHasher.hashFile(at: localBlobURL, bypassCache: false),
+                                   liveHash.sha256 == expectedSHA {
+                                    continue
+                                }
+                            } else {
+                                continue
+                            }
+                        }
+                        if seenRestoreOllamaBlobs.insert(dedupKey).inserted {
+                            needed += file.sizeBytes
+                        }
+                    } else {
+                        needed += file.sizeBytes
+                    }
+                }
+                manifestBytesToRestore = needed
+            } else {
+                manifestBytesToRestore = manifest.totalBytes
+            }
+
+            totalTransferBytes += manifestBytesToRestore
+
+            // Resolve nearest existing ancestor of destRoot so space is checked on the ACTUAL destination volume (F7)
+            let probePath = Self.nearestExistingAncestor(of: destRoot) ?? options.restoreHomeDirectory
+            let volumeKey = VolumeInspector.inspect(path: probePath)?.mountPath ?? probePath
+            let existingEntry = bytesRequiredByVolume[volumeKey]
+            bytesRequiredByVolume[volumeKey] = (probePath, (existingEntry?.bytes ?? 0) + manifestBytesToRestore)
+
+            dryRun.append(DryRunOperation(
+                verb: "RESTORE+VERIFY",
+                source: manifest.archiveFolderRelativePath,
+                destination: destPath,
+                bytes: manifestBytesToRestore,
+                note: "\(manifest.files.count) files, \(manifest.symlinks.count) symlinks to reconstruct"
+            ))
+        }
+
+        let buffer = options.localRestoreSafetyBufferBytes
+        var primaryAvail: Int64?
+        var primaryFreeAfter: Int64?
+
+        for (volumeMount, req) in bytesRequiredByVolume.sorted(by: { $0.key < $1.key }) {
+            if let avail = PathHelpers.availableCapacityBytes(at: req.probePath) {
+                let freeAfter = avail - req.bytes
+                if primaryFreeAfter == nil || freeAfter < primaryFreeAfter! {
+                    primaryAvail = avail
+                    primaryFreeAfter = freeAfter
+                }
+                if avail < req.bytes + buffer {
+                    warnings.append(SafetyWarning(
+                        severity: .blocking,
+                        title: "Insufficient disk space on \(volumeMount) to restore",
+                        detail: "Need \(ByteFormatting.format(req.bytes)) plus \(ByteFormatting.format(buffer)) safety buffer on \(volumeMount), but only \(ByteFormatting.format(avail)) is available."
+                    ))
+                }
+            }
+        }
+
+        return PreFlightReport(
+            direction: .restore,
+            modelNames: manifests.map(\.displayName),
+            totalTransferBytes: totalTransferBytes,
+            reclaimableLocalBytes: 0,
+            targetAvailableBytes: primaryAvail,
+            targetFreeAfterBytes: primaryFreeAfter,
+            requiredSafetyBufferBytes: buffer,
+            warnings: warnings,
+            dryRunOperations: dryRun
+        )
+    }
+
+    private static func pruneStaleStagedFiles(in rootDir: URL, keepingRelativePaths allowed: Set<String>) {
+        let fm = FileManager.default
+        guard let walk = try? PathHelpers.walkDirectory(rootURL: rootDir) else { return }
+        for file in walk.files where !allowed.contains(file.relativePath) {
+            if let abs = file.absolutePath {
+                try? fm.removeItem(atPath: abs)
+                var parent = URL(fileURLWithPath: abs).deletingLastPathComponent().standardizedFileURL
+                let stop = rootDir.standardizedFileURL
+                while parent.path != stop.path && parent.path.hasPrefix(stop.path + "/") {
+                    let contents = (try? fm.contentsOfDirectory(atPath: parent.path)) ?? []
+                    if contents.isEmpty {
+                        try? fm.removeItem(at: parent)
+                        parent = parent.deletingLastPathComponent()
+                    } else {
+                        break
+                    }
+                }
+            }
+        }
+    }
+
+    private static func nearestExistingAncestor(of path: String) -> String? {
+        let fm = FileManager.default
+        var current = URL(fileURLWithPath: path)
+        while !fm.fileExists(atPath: current.path) {
+            let parent = current.deletingLastPathComponent()
+            if parent.path == current.path { return nil }
+            current = parent
+        }
+        return current.path
+    }
+
+    // MARK: - Archive Transaction
+
+    /// Archives a single local model to the NAS with full SHA-256 verification and atomic commit before local cleanup.
+    public func archive(
+        model: LocalModel,
+        options: TransferOptions = TransferOptions(),
+        jobId explicitJobId: String? = nil,
+        onProgress: (@Sendable (TransferProgress) -> Void)? = nil
+    ) async throws -> ArchiveManifest {
+        let jobId = explicitJobId ?? Self.resumeJobId(for: model)
+        sleepAssertion.acquire(reason: "ModelVault archiving \(model.displayName)")
+        defer { sleepAssertion.release() }
+
+        let startedAt = Date()
+        let throttler = ChunkProgressThrottler(minIntervalMs: 250)
+        var totalTransferred: Int64 = 0
+        var totalReclaimed: Int64 = 0
+
+        @Sendable func emit(
+            phase: TransferPhase,
+            file: String? = nil,
+            completedFiles: Int = 0,
+            bytesProcessed: Int64 = 0,
+            totalBytes: Int64 = model.totalBytes,
+            speedOverride: Double? = nil,
+            etaOverride: Double? = nil,
+            message: String? = nil
+        ) {
+            let speed: Double
+            if let speedOverride {
+                speed = speedOverride
+            } else if throttler.currentSpeed > 0 {
+                speed = throttler.currentSpeed
+            } else {
+                let elapsed = max(0.01, Date().timeIntervalSince(startedAt))
+                speed = bytesProcessed > 0 ? Double(bytesProcessed) / elapsed : 0
+            }
+            let eta: Double?
+            if let etaOverride {
+                eta = etaOverride
+            } else if speed > 0 && totalBytes > bytesProcessed {
+                eta = (Double(totalBytes - bytesProcessed) * 2.0) / speed
+            } else {
+                eta = nil
+            }
+            onProgress?(TransferProgress(
+                jobId: jobId,
+                modelName: model.displayName,
+                providerId: model.providerId,
+                direction: .archive,
+                phase: phase,
+                currentFile: file,
+                completedFiles: completedFiles,
+                totalFiles: model.files.count,
+                bytesProcessed: bytesProcessed,
+                totalBytes: totalBytes,
+                bytesPerSecond: speed,
+                estimatedSecondsRemaining: eta,
+                message: message
+            ))
+        }
+
+        do {
+            // PHASE 1: Pre-Flight
+            emit(phase: .preFlight, message: "Checking mount, space, and file safety")
+            try vault.ensureInitialized()
+
+            let liveOllamaRefs = model.providerId == .ollama
+                ? OllamaProvider.liveLocalBlobRefCounts(in: model.rootPath)
+                : [:]
+            let preflight = await preflightArchive(
+                models: [model],
+                allOllamaRefCounts: liveOllamaRefs,
+                options: options,
+                checkProcesses: false
+            )
+            if preflight.hasBlockingIssues {
+                let blocking = preflight.warnings.filter { $0.severity == .blocking }
+                throw TransferError.preFlightBlocked(blocking)
+            }
+
+            // Prepare staging directory and prune any obsolete files left over from a prior interrupted attempt (F6, F15)
+            let stagingDir = vault.stagingDirectoryURL(for: jobId)
+            let stagingPayloadDir = stagingDir.appendingPathComponent("payload", isDirectory: true)
+            let stagingOllamaDir = stagingDir.appendingPathComponent("ollama-blobs", isDirectory: true)
+            try FileManager.default.createDirectory(at: stagingPayloadDir, withIntermediateDirectories: true)
+            let expectedPayloadRelPaths = Set(model.files.filter { !(model.providerId == .ollama && $0.relativePath.hasPrefix("blobs/")) }.map(\.relativePath))
+            Self.pruneStaleStagedFiles(in: stagingPayloadDir, keepingRelativePaths: expectedPayloadRelPaths)
+            if model.providerId == .ollama {
+                try FileManager.default.createDirectory(at: stagingOllamaDir, withIntermediateDirectories: true)
+                let expectedBlobNames = Set(model.files.compactMap { $0.relativePath.hasPrefix("blobs/") ? String($0.relativePath.dropFirst("blobs/".count)) : nil })
+                Self.pruneStaleStagedFiles(in: stagingOllamaDir, keepingRelativePaths: expectedBlobNames)
+            }
+
+            // Load existing resume checkpoints for this jobId (if resuming after disconnect)
+            let existingCheckpoints = try await database.fetchCheckpoints(jobId: jobId)
+
+            // PHASE 2 & 3: Per-file Staging (chunked copy + streaming SHA-256) + Immediate Independent Read-Back Verification (F_NOCACHE)
+            // Verifying and checkpointing each file immediately ensures mid-transfer disconnects resume from the exact next file (F1).
+            emit(phase: .staging, message: "Copying and verifying files on network share")
+            var stagedFiles: [(record: ModelFileRecord, stagedURL: URL, computedSHA: String, isPooledOllamaBlob: Bool, alreadyInPool: Bool)] = []
+            var verifiedRecords: [ModelFileRecord] = []
+            var copiedBytesSoFar: Int64 = 0
+            let requireUncached = options.verificationMode == .fullReadBackSHA256
+
+            func verifyStagedFile(
+                record: ModelFileRecord,
+                stagedURL: URL,
+                expectedSHA: String,
+                completedFiles: Int,
+                baseDisplayBytes: Int64,
+                maxDisplayBytes: Int64,
+                divisor: Int64
+            ) async throws {
+                try await faultHook.afterCopyBeforeVerify(relativePath: record.relativePath, destinationURL: stagedURL)
+                let actualAttrs = PathHelpers.fileAttributes(at: stagedURL)
+                if actualAttrs.size != record.sizeBytes {
+                    throw TransferError.sizeMismatch(
+                        file: record.relativePath,
+                        expected: record.sizeBytes,
+                        actual: actualAttrs.size
+                    )
+                }
+                if requireUncached {
+                    let verifyChunk = throttler.makeChunkHandler(
+                        baseDisplayBytes: baseDisplayBytes,
+                        maxDisplayBytes: maxDisplayBytes,
+                        displayScaleDivisor: divisor,
+                        totalDisplayBytes: model.totalBytes,
+                        remainingIOMultiplier: 2.0
+                    ) { displayBytes, speed, eta in
+                        emit(
+                            phase: .verifying,
+                            file: record.relativePath,
+                            completedFiles: completedFiles,
+                            bytesProcessed: displayBytes,
+                            speedOverride: speed,
+                            etaOverride: eta,
+                            message: "Verifying SHA-256 on share"
+                        )
+                    }
+                    let readBack = try await FileHasher.hashFile(at: stagedURL, bypassCache: true, onChunk: verifyChunk)
+                    if !readBack.uncachedReadUsed {
+                        throw TransferError.uncachedVerificationUnavailable(file: record.relativePath)
+                    }
+                    if readBack.sizeBytes != record.sizeBytes {
+                        throw TransferError.sizeMismatch(
+                            file: record.relativePath,
+                            expected: record.sizeBytes,
+                            actual: readBack.sizeBytes
+                        )
+                    }
+                    if readBack.sha256 != expectedSHA {
+                        throw TransferError.verificationFailed(
+                            file: record.relativePath,
+                            expected: expectedSHA,
+                            actual: readBack.sha256
+                        )
+                    }
+                }
+            }
+
+            for (idx, file) in model.files.enumerated() {
+                try Task.checkCancellation()
+
+                guard let srcPath = file.absolutePath, FileManager.default.fileExists(atPath: srcPath) else {
+                    throw TransferError.sourceMissing(file.absolutePath ?? file.relativePath)
+                }
+                let srcURL = URL(fileURLWithPath: srcPath)
+
+                // Handle Ollama deduplicated blob pool
+                if model.providerId == .ollama && file.relativePath.hasPrefix("blobs/") {
+                    let blobName = String(file.relativePath.dropFirst("blobs/".count))
+                    let poolURL = vault.ollamaBlobURL(for: blobName)
+                    if FileManager.default.fileExists(atPath: poolURL.path) {
+                        let poolAttrs = PathHelpers.fileAttributes(at: poolURL)
+                        if poolAttrs.size == file.sizeBytes {
+                            let expectedSHA = file.sha256 ?? (blobName.hasPrefix("sha256-") ? String(blobName.dropFirst("sha256-".count)) : "")
+                            if !expectedSHA.isEmpty {
+                                let verifiedPool = try await FileHasher.hashFile(at: poolURL, bypassCache: requireUncached)
+                                if requireUncached && !verifiedPool.uncachedReadUsed {
+                                    throw TransferError.uncachedVerificationUnavailable(file: file.relativePath)
+                                }
+                                if verifiedPool.sha256 == expectedSHA {
+                                    copiedBytesSoFar += file.sizeBytes
+                                    stagedFiles.append((file, poolURL, expectedSHA, true, true))
+                                    verifiedRecords.append(ModelFileRecord(
+                                        relativePath: file.relativePath,
+                                        absolutePath: nil,
+                                        sizeBytes: file.sizeBytes,
+                                        allocatedBytes: file.allocatedBytes,
+                                        sha256: expectedSHA,
+                                        modifiedAt: file.modifiedAt,
+                                        accessedAt: file.accessedAt,
+                                        isSharedBlob: file.isSharedBlob
+                                    ))
+                                    emit(phase: .staging, file: file.relativePath, completedFiles: idx + 1, bytesProcessed: copiedBytesSoFar, message: "Reused verified Ollama blob on share")
+                                    continue
+                                }
+                            }
+                        }
+                    }
+
+                    let dstURL = stagingOllamaDir.appendingPathComponent(blobName)
+                    if let cp = existingCheckpoints[file.relativePath],
+                       cp.verified,
+                       cp.expectedSize == file.sizeBytes,
+                       FileManager.default.fileExists(atPath: dstURL.path),
+                       PathHelpers.fileAttributes(at: dstURL).size == file.sizeBytes {
+                        // Confirm live local source file still matches checkpoint SHA-256 before reusing (F5)
+                        let liveSrc = try await FileHasher.hashFile(at: srcURL, bypassCache: false)
+                        if liveSrc.sha256 == cp.sha256 && liveSrc.sizeBytes == cp.expectedSize {
+                            try await verifyStagedFile(
+                                record: file,
+                                stagedURL: dstURL,
+                                expectedSHA: cp.sha256,
+                                completedFiles: idx,
+                                baseDisplayBytes: copiedBytesSoFar,
+                                maxDisplayBytes: copiedBytesSoFar + file.sizeBytes,
+                                divisor: 1
+                            )
+                            copiedBytesSoFar += file.sizeBytes
+                            stagedFiles.append((file, dstURL, cp.sha256, true, false))
+                            verifiedRecords.append(ModelFileRecord(
+                                relativePath: file.relativePath,
+                                absolutePath: nil,
+                                sizeBytes: file.sizeBytes,
+                                allocatedBytes: file.allocatedBytes,
+                                sha256: cp.sha256,
+                                modifiedAt: file.modifiedAt,
+                                accessedAt: file.accessedAt,
+                                isSharedBlob: file.isSharedBlob
+                            ))
+                            emit(phase: .staging, file: file.relativePath, completedFiles: idx + 1, bytesProcessed: copiedBytesSoFar, message: "Resumed verified blob")
+                            continue
+                        }
+                    }
+
+                    try await faultHook.beforeCopyFile(relativePath: file.relativePath, destinationURL: dstURL)
+                    let baseBytes = copiedBytesSoFar
+                    let midBytes = baseBytes + (file.sizeBytes / 2)
+                    let copyChunk = throttler.makeChunkHandler(
+                        baseDisplayBytes: baseBytes,
+                        maxDisplayBytes: midBytes,
+                        displayScaleDivisor: 2,
+                        totalDisplayBytes: model.totalBytes,
+                        remainingIOMultiplier: 2.0
+                    ) { displayBytes, speed, eta in
+                        emit(
+                            phase: .staging,
+                            file: file.relativePath,
+                            completedFiles: idx,
+                            bytesProcessed: displayBytes,
+                            speedOverride: speed,
+                            etaOverride: eta,
+                            message: "Copying blob to share"
+                        )
+                    }
+                    let copyRes = try await FileHasher.copyAndHash(
+                        from: srcURL,
+                        to: dstURL,
+                        bypassDestinationCache: requireUncached,
+                        bandwidthLimitMBps: options.bandwidthLimitMBps,
+                        onChunk: copyChunk
+                    )
+                    if requireUncached && !copyRes.uncachedWriteUsed {
+                        throw TransferError.uncachedVerificationUnavailable(file: file.relativePath)
+                    }
+                    totalTransferred += copyRes.sizeBytes
+
+                    // Verify against Ollama's embedded sha256 digest if present
+                    if let expectedBlobSHA = file.sha256, expectedBlobSHA != copyRes.sha256 {
+                        throw TransferError.verificationFailed(file: file.relativePath, expected: expectedBlobSHA, actual: copyRes.sha256)
+                    }
+
+                    emit(phase: .verifying, file: file.relativePath, completedFiles: idx, bytesProcessed: midBytes, message: "Verifying SHA-256 on share")
+                    try await verifyStagedFile(
+                        record: file,
+                        stagedURL: dstURL,
+                        expectedSHA: copyRes.sha256,
+                        completedFiles: idx,
+                        baseDisplayBytes: midBytes,
+                        maxDisplayBytes: baseBytes + copyRes.sizeBytes,
+                        divisor: 2
+                    )
+
+                    try await database.saveCheckpoint(FileCheckpoint(
+                        jobId: jobId,
+                        relativePath: file.relativePath,
+                        expectedSize: copyRes.sizeBytes,
+                        sha256: copyRes.sha256,
+                        verified: true
+                    ))
+                    copiedBytesSoFar = baseBytes + copyRes.sizeBytes
+                    stagedFiles.append((file, dstURL, copyRes.sha256, true, false))
+                    verifiedRecords.append(ModelFileRecord(
+                        relativePath: file.relativePath,
+                        absolutePath: nil,
+                        sizeBytes: file.sizeBytes,
+                        allocatedBytes: file.allocatedBytes,
+                        sha256: copyRes.sha256,
+                        modifiedAt: file.modifiedAt,
+                        accessedAt: file.accessedAt,
+                        isSharedBlob: file.isSharedBlob
+                    ))
+                    emit(phase: .staging, file: file.relativePath, completedFiles: idx + 1, bytesProcessed: copiedBytesSoFar)
+                    continue
+                }
+
+                // Standard payload file
+                let dstURL = stagingPayloadDir.appendingPathComponent(file.relativePath)
+
+                // Check resume checkpoint (verifying live source still matches checkpoint SHA-256) (F5)
+                if let cp = existingCheckpoints[file.relativePath],
+                   cp.verified,
+                   cp.expectedSize == file.sizeBytes,
+                   FileManager.default.fileExists(atPath: dstURL.path),
+                   PathHelpers.fileAttributes(at: dstURL).size == file.sizeBytes {
+                    let liveSrc = try await FileHasher.hashFile(at: srcURL, bypassCache: false)
+                    if liveSrc.sha256 == cp.sha256 && liveSrc.sizeBytes == cp.expectedSize {
+                        try await verifyStagedFile(
+                            record: file,
+                            stagedURL: dstURL,
+                            expectedSHA: cp.sha256,
+                            completedFiles: idx,
+                            baseDisplayBytes: copiedBytesSoFar,
+                            maxDisplayBytes: copiedBytesSoFar + file.sizeBytes,
+                            divisor: 1
+                        )
+                        copiedBytesSoFar += file.sizeBytes
+                        stagedFiles.append((file, dstURL, cp.sha256, false, false))
+                        verifiedRecords.append(ModelFileRecord(
+                            relativePath: file.relativePath,
+                            absolutePath: nil,
+                            sizeBytes: file.sizeBytes,
+                            allocatedBytes: file.allocatedBytes,
+                            sha256: cp.sha256,
+                            modifiedAt: file.modifiedAt,
+                            accessedAt: file.accessedAt,
+                            isSharedBlob: file.isSharedBlob
+                        ))
+                        emit(phase: .staging, file: file.relativePath, completedFiles: idx + 1, bytesProcessed: copiedBytesSoFar, message: "Resumed verified file")
+                        continue
+                    }
+                }
+
+                try await faultHook.beforeCopyFile(relativePath: file.relativePath, destinationURL: dstURL)
+                let baseBytes = copiedBytesSoFar
+                let midBytes = baseBytes + (file.sizeBytes / 2)
+                let copyChunk = throttler.makeChunkHandler(
+                    baseDisplayBytes: baseBytes,
+                    maxDisplayBytes: midBytes,
+                    displayScaleDivisor: 2,
+                    totalDisplayBytes: model.totalBytes,
+                    remainingIOMultiplier: 2.0
+                ) { displayBytes, speed, eta in
+                    emit(
+                        phase: .staging,
+                        file: file.relativePath,
+                        completedFiles: idx,
+                        bytesProcessed: displayBytes,
+                        speedOverride: speed,
+                        etaOverride: eta,
+                        message: "Copying file to share"
+                    )
+                }
+                let copyRes = try await FileHasher.copyAndHash(
+                    from: srcURL,
+                    to: dstURL,
+                    bypassDestinationCache: requireUncached,
+                    bandwidthLimitMBps: options.bandwidthLimitMBps,
+                    onChunk: copyChunk
+                )
+                if requireUncached && !copyRes.uncachedWriteUsed {
+                    throw TransferError.uncachedVerificationUnavailable(file: file.relativePath)
+                }
+                totalTransferred += copyRes.sizeBytes
+
+                emit(phase: .verifying, file: file.relativePath, completedFiles: idx, bytesProcessed: midBytes, message: "Verifying SHA-256 on share")
+                try await verifyStagedFile(
+                    record: file,
+                    stagedURL: dstURL,
+                    expectedSHA: copyRes.sha256,
+                    completedFiles: idx,
+                    baseDisplayBytes: midBytes,
+                    maxDisplayBytes: baseBytes + copyRes.sizeBytes,
+                    divisor: 2
+                )
+
+                try await database.saveCheckpoint(FileCheckpoint(
+                    jobId: jobId,
+                    relativePath: file.relativePath,
+                    expectedSize: copyRes.sizeBytes,
+                    sha256: copyRes.sha256,
+                    verified: true
+                ))
+
+                copiedBytesSoFar += copyRes.sizeBytes
+                stagedFiles.append((file, dstURL, copyRes.sha256, false, false))
+                verifiedRecords.append(ModelFileRecord(
+                    relativePath: file.relativePath,
+                    absolutePath: nil,
+                    sizeBytes: file.sizeBytes,
+                    allocatedBytes: file.allocatedBytes,
+                    sha256: copyRes.sha256,
+                    modifiedAt: file.modifiedAt,
+                    accessedAt: file.accessedAt,
+                    isSharedBlob: file.isSharedBlob
+                ))
+                emit(phase: .staging, file: file.relativePath, completedFiles: idx + 1, bytesProcessed: copiedBytesSoFar)
+            }
+
+            // PHASE 4: Atomic Commit on NAS
+            emit(phase: .committing, completedFiles: model.files.count, bytesProcessed: model.totalBytes, message: "Committing archive to vault")
+            let archiveId = UUID().uuidString.lowercased()
+            let shortId = String(archiveId.prefix(8))
+            let slug = PathHelpers.sanitizeSlug(model.displayName)
+            let archiveRelPath = "archives/\(model.providerId.rawValue)/\(slug)--\(shortId)"
+            let finalArchiveDir = vault.rootURL.appendingPathComponent(archiveRelPath, isDirectory: true)
+            let finalPayloadDir = finalArchiveDir.appendingPathComponent("payload", isDirectory: true)
+            let fm = FileManager.default
+
+            try fm.createDirectory(at: finalArchiveDir, withIntermediateDirectories: true)
+
+            // Move verified Ollama blobs into shared pool
+            if model.providerId == .ollama {
+                for item in stagedFiles where item.isPooledOllamaBlob && !item.alreadyInPool {
+                    let blobName = item.stagedURL.lastPathComponent
+                    let poolDest = vault.ollamaBlobURL(for: blobName)
+                    if !fm.fileExists(atPath: poolDest.path) {
+                        try fm.moveItem(at: item.stagedURL, to: poolDest)
+                    } else {
+                        try? fm.removeItem(at: item.stagedURL)
+                    }
+                }
+            }
+
+            // Move staged payload folder into final archive directory
+            if fm.fileExists(atPath: stagingPayloadDir.path) {
+                try fm.moveItem(at: stagingPayloadDir, to: finalPayloadDir)
+            }
+
+            let isSingleFile = !PathHelpers.isDirectory(at: URL(fileURLWithPath: model.fullPath))
+            let manifest = ArchiveManifest(
+                archiveId: archiveId,
+                modelKey: model.id,
+                providerId: model.providerId,
+                displayName: model.displayName,
+                metadata: model.metadata,
+                originalRoot: PathHelpers.abbreviateHome(model.rootPath),
+                originalRelativePath: model.relativePath,
+                archiveFolderRelativePath: archiveRelPath,
+                archivedAt: Date(),
+                totalBytes: model.totalBytes,
+                files: verifiedRecords,
+                symlinks: model.symlinks,
+                ollamaBlobDigests: model.ollamaBlobDigests,
+                isSingleFile: isSingleFile
+            )
+
+            try vault.writeManifestAtomically(manifest)
+            try await database.upsertManifest(manifest)
+
+            // Safely supersede any older archive for the same modelKey now that the new archive is committed (F4)
+            if let existingManifests = try? vault.loadAllManifests() {
+                for older in existingManifests where older.modelKey == manifest.modelKey && older.archiveId != manifest.archiveId {
+                    try? await deleteArchive(manifest: older)
+                }
+            }
+
+            // Clean up staging directory & checkpoints now that archive is committed
+            try? vault.removeStagingEntry(jobId: jobId)
+            try? await database.clearCheckpoints(jobId: jobId)
+
+            // PHASE 5: Provider-Aware Local Cleanup (ONLY after verified atomic commit + confirming local files did not change after scan/copy!)
+            if !options.keepLocalCopyOnArchive {
+                emit(phase: .cleaningLocal, completedFiles: model.files.count, bytesProcessed: model.totalBytes, message: "Verifying local files unchanged before freeing space")
+                try await verifyLocalMatchesArchivedContent(
+                    model: model,
+                    expectedFiles: verifiedRecords,
+                    expectedSymlinks: model.symlinks
+                )
+                totalReclaimed = try performLocalCleanup(model: model, mode: options.cleanupMode)
+            }
+
+            let cleanupNote = options.keepLocalCopyOnArchive
+                ? "kept local copy"
+                : (options.cleanupMode == .moveToTrash
+                    ? "moved local copy to Trash (empty Trash to reclaim space)"
+                    : "reclaimed \(ByteFormatting.format(totalReclaimed))")
+            try? await database.appendAudit(AuditRecord(
+                action: "archive",
+                modelName: model.displayName,
+                providerId: model.providerId.rawValue,
+                bytesTransferred: totalTransferred,
+                bytesReclaimed: totalReclaimed,
+                status: "completed",
+                detail: "Archived (\(archiveId.prefix(8))) with \(options.verificationMode.rawValue); \(cleanupNote)"
+            ))
+
+            emit(phase: .completed, completedFiles: model.files.count, bytesProcessed: model.totalBytes, message: "Archived safely")
+            return manifest
+
+        } catch is CancellationError {
+            try? await database.appendAudit(AuditRecord(
+                action: "archive",
+                modelName: model.displayName,
+                providerId: model.providerId.rawValue,
+                bytesTransferred: totalTransferred,
+                bytesReclaimed: 0,
+                status: "cancelled",
+                detail: "Cancelled by user. Local files untouched."
+            ))
+            emit(phase: .cancelled, message: "Cancelled — local files untouched")
+            throw TransferError.cancelled
+        } catch {
+            try? await database.appendAudit(AuditRecord(
+                action: "archive",
+                modelName: model.displayName,
+                providerId: model.providerId.rawValue,
+                bytesTransferred: totalTransferred,
+                bytesReclaimed: 0,
+                status: "failed",
+                detail: error.localizedDescription
+            ))
+            emit(phase: .failed, message: error.localizedDescription)
+            throw error
+        }
+    }
+
+    // MARK: - Restore Transaction
+
+    /// Restores an archived model from the NAS back to its original local location with SHA-256 verification.
+    public func restore(
+        manifest: ArchiveManifest,
+        options: TransferOptions = TransferOptions(),
+        jobId: String = UUID().uuidString,
+        onProgress: (@Sendable (TransferProgress) -> Void)? = nil
+    ) async throws -> String {
+        sleepAssertion.acquire(reason: "ModelVault restoring \(manifest.displayName)")
+        defer { sleepAssertion.release() }
+
+        let startedAt = Date()
+        let throttler = ChunkProgressThrottler(minIntervalMs: 250)
+        var totalTransferred: Int64 = 0
+
+        @Sendable func emit(
+            phase: TransferPhase,
+            file: String? = nil,
+            completedFiles: Int = 0,
+            bytesProcessed: Int64 = 0,
+            speedOverride: Double? = nil,
+            etaOverride: Double? = nil,
+            message: String? = nil
+        ) {
+            let speed: Double
+            if let speedOverride {
+                speed = speedOverride
+            } else if throttler.currentSpeed > 0 {
+                speed = throttler.currentSpeed
+            } else {
+                let elapsed = max(0.01, Date().timeIntervalSince(startedAt))
+                speed = bytesProcessed > 0 ? Double(bytesProcessed) / elapsed : 0
+            }
+            let eta: Double?
+            if let etaOverride {
+                eta = etaOverride
+            } else if speed > 0 && manifest.totalBytes > bytesProcessed {
+                eta = Double(manifest.totalBytes - bytesProcessed) / speed
+            } else {
+                eta = nil
+            }
+            onProgress?(TransferProgress(
+                jobId: jobId,
+                modelName: manifest.displayName,
+                providerId: manifest.providerId,
+                direction: .restore,
+                phase: phase,
+                currentFile: file,
+                completedFiles: completedFiles,
+                totalFiles: manifest.files.count,
+                bytesProcessed: bytesProcessed,
+                totalBytes: manifest.totalBytes,
+                bytesPerSecond: speed,
+                estimatedSecondsRemaining: eta,
+                message: message
+            ))
+        }
+
+        do {
+            emit(phase: .preFlight, message: "Checking local free space and archive availability")
+            let preflight = await preflightRestore(manifests: [manifest], options: options)
+            if preflight.hasBlockingIssues {
+                throw TransferError.preFlightBlocked(preflight.warnings.filter { $0.severity == .blocking })
+            }
+
+            let fm = FileManager.default
+            let expandedRoot = PathHelpers.expandTilde(manifest.originalRoot, home: options.restoreHomeDirectory)
+            let destRootURL = URL(fileURLWithPath: expandedRoot, isDirectory: true)
+            let finalDestURL = destRootURL.appendingPathComponent(manifest.originalRelativePath)
+            try fm.createDirectory(at: destRootURL, withIntermediateDirectories: true)
+
+            // Stage on the SAME local APFS volume so final rename is atomic and instant
+            let localStageDir = destRootURL.appendingPathComponent(".modelvault-restore-\(jobId)", isDirectory: true)
+            try fm.createDirectory(at: localStageDir, withIntermediateDirectories: true)
+            defer { try? fm.removeItem(at: localStageDir) }
+
+            let payloadURL = vault.payloadDirectoryURL(for: manifest)
+            var bytesSoFar: Int64 = 0
+
+            if manifest.providerId == .ollama {
+                // OLLAMA RESTORE: Place blobs into ~/.ollama/models/blobs FIRST, then write manifest atomically LAST
+                let localBlobsDir = destRootURL.appendingPathComponent("blobs", isDirectory: true)
+                try fm.createDirectory(at: localBlobsDir, withIntermediateDirectories: true)
+
+                var manifestFileRecord: ModelFileRecord?
+                emit(phase: .staging, message: "Restoring Ollama blobs from share")
+
+                for (idx, file) in manifest.files.enumerated() {
+                    try Task.checkCancellation()
+                    if file.relativePath.hasPrefix("blobs/") {
+                        let blobName = String(file.relativePath.dropFirst("blobs/".count))
+                        let localBlobURL = localBlobsDir.appendingPathComponent(blobName)
+
+                        // Skip if already present locally and verified!
+                        if fm.fileExists(atPath: localBlobURL.path),
+                           let expectedSHA = file.sha256 {
+                            let existing = try await FileHasher.hashFile(at: localBlobURL, bypassCache: false)
+                            if existing.sha256 == expectedSHA && existing.sizeBytes == file.sizeBytes {
+                                bytesSoFar += file.sizeBytes
+                                emit(phase: .staging, file: file.relativePath, completedFiles: idx + 1, bytesProcessed: bytesSoFar, message: "Blob already present locally")
+                                continue
+                            }
+                        }
+
+                        let srcBlob = vault.ollamaBlobURL(for: blobName)
+                        guard fm.fileExists(atPath: srcBlob.path) else {
+                            throw TransferError.sourceMissing(srcBlob.path)
+                        }
+                        let stagedBlob = localStageDir.appendingPathComponent(blobName)
+                        let baseBytes = bytesSoFar
+                        let restoreChunk = throttler.makeChunkHandler(
+                            baseDisplayBytes: baseBytes,
+                            maxDisplayBytes: baseBytes + file.sizeBytes,
+                            displayScaleDivisor: 1,
+                            totalDisplayBytes: manifest.totalBytes,
+                            remainingIOMultiplier: 1.0
+                        ) { displayBytes, speed, eta in
+                            emit(phase: .staging, file: file.relativePath, completedFiles: idx, bytesProcessed: displayBytes, speedOverride: speed, etaOverride: eta, message: "Restoring Ollama blob")
+                        }
+                        let copyRes = try await FileHasher.copyAndHash(from: srcBlob, to: stagedBlob, bandwidthLimitMBps: options.bandwidthLimitMBps, onChunk: restoreChunk)
+                        totalTransferred += copyRes.sizeBytes
+                        bytesSoFar += copyRes.sizeBytes
+
+                        if let expectedSHA = file.sha256, copyRes.sha256 != expectedSHA {
+                            throw TransferError.verificationFailed(file: file.relativePath, expected: expectedSHA, actual: copyRes.sha256)
+                        }
+
+                        if fm.fileExists(atPath: localBlobURL.path) {
+                            _ = try fm.replaceItemAt(localBlobURL, withItemAt: stagedBlob)
+                        } else {
+                            try fm.moveItem(at: stagedBlob, to: localBlobURL)
+                        }
+                        emit(phase: .staging, file: file.relativePath, completedFiles: idx + 1, bytesProcessed: bytesSoFar)
+                    } else {
+                        manifestFileRecord = file
+                    }
+                }
+
+                // Write manifest LAST so Ollama sees a complete model atomically
+                if let mf = manifestFileRecord {
+                    emit(phase: .committing, file: mf.relativePath, completedFiles: manifest.files.count, bytesProcessed: bytesSoFar, message: "Writing Ollama manifest")
+                    let srcManifest = payloadURL.appendingPathComponent(mf.relativePath)
+                    let stagedManifest = localStageDir.appendingPathComponent("manifest.json")
+                    let copyRes = try await FileHasher.copyAndHash(from: srcManifest, to: stagedManifest)
+                    if let expectedSHA = mf.sha256, copyRes.sha256 != expectedSHA {
+                        throw TransferError.verificationFailed(file: mf.relativePath, expected: expectedSHA, actual: copyRes.sha256)
+                    }
+                    try fm.createDirectory(at: finalDestURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+                    if fm.fileExists(atPath: finalDestURL.path) {
+                        _ = try fm.replaceItemAt(finalDestURL, withItemAt: stagedManifest)
+                    } else {
+                        try fm.moveItem(at: stagedManifest, to: finalDestURL)
+                    }
+                }
+            } else {
+                // STANDARD / HUGGINGFACE / COMFYUI / OMLX / MTPLX RESTORE
+                emit(phase: .staging, message: "Downloading and verifying model files")
+
+                for (idx, file) in manifest.files.enumerated() {
+                    try Task.checkCancellation()
+                    let srcFile = payloadURL.appendingPathComponent(file.relativePath)
+                    guard fm.fileExists(atPath: srcFile.path) else {
+                        throw TransferError.sourceMissing(srcFile.path)
+                    }
+                    let dstFile = localStageDir.appendingPathComponent(file.relativePath)
+                    let baseBytes = bytesSoFar
+                    let restoreChunk = throttler.makeChunkHandler(
+                        baseDisplayBytes: baseBytes,
+                        maxDisplayBytes: baseBytes + file.sizeBytes,
+                        displayScaleDivisor: 1,
+                        totalDisplayBytes: manifest.totalBytes,
+                        remainingIOMultiplier: 1.0
+                    ) { displayBytes, speed, eta in
+                        emit(phase: .staging, file: file.relativePath, completedFiles: idx, bytesProcessed: displayBytes, speedOverride: speed, etaOverride: eta, message: "Downloading and verifying model files")
+                    }
+                    let copyRes = try await FileHasher.copyAndHash(
+                        from: srcFile,
+                        to: dstFile,
+                        bandwidthLimitMBps: options.bandwidthLimitMBps,
+                        onChunk: restoreChunk
+                    )
+                    totalTransferred += copyRes.sizeBytes
+                    bytesSoFar += copyRes.sizeBytes
+
+                    if copyRes.sizeBytes != file.sizeBytes {
+                        throw TransferError.sizeMismatch(file: file.relativePath, expected: file.sizeBytes, actual: copyRes.sizeBytes)
+                    }
+                    if let expectedSHA = file.sha256, copyRes.sha256 != expectedSHA {
+                        throw TransferError.verificationFailed(file: file.relativePath, expected: expectedSHA, actual: copyRes.sha256)
+                    }
+
+                    emit(phase: .staging, file: file.relativePath, completedFiles: idx + 1, bytesProcessed: bytesSoFar)
+                }
+
+                // Reconstruct POSIX symlinks natively on local APFS (e.g. Hugging Face snapshots/* -> ../../blobs/*)
+                for symlink in manifest.symlinks {
+                    let linkURL = localStageDir.appendingPathComponent(symlink.linkPath)
+                    try fm.createDirectory(at: linkURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+                    if fm.fileExists(atPath: linkURL.path) || PathHelpers.isSymlink(at: linkURL) {
+                        try fm.removeItem(at: linkURL)
+                    }
+                    try fm.createSymbolicLink(atPath: linkURL.path, withDestinationPath: symlink.target)
+                }
+
+                // Atomic move into final destination
+                emit(phase: .committing, completedFiles: manifest.files.count, bytesProcessed: bytesSoFar, message: "Placing restored model into original location")
+                try fm.createDirectory(at: finalDestURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+
+                if manifest.isSingleFile, let singleFile = manifest.files.first {
+                    let stagedSingle = localStageDir.appendingPathComponent(singleFile.relativePath)
+                    if fm.fileExists(atPath: finalDestURL.path) {
+                        _ = try fm.replaceItemAt(finalDestURL, withItemAt: stagedSingle)
+                    } else {
+                        try fm.moveItem(at: stagedSingle, to: finalDestURL)
+                    }
+                } else {
+                    if fm.fileExists(atPath: finalDestURL.path) {
+                        try fm.removeItem(at: finalDestURL)
+                    }
+                    try fm.moveItem(at: localStageDir, to: finalDestURL)
+                }
+            }
+
+            // Optionally remove archive from NAS if user explicitly requested Move Back
+            if options.restoreBehavior == .moveRemoveArchive {
+                try await deleteArchive(manifest: manifest)
+            }
+
+            try? await database.appendAudit(AuditRecord(
+                action: "restore",
+                modelName: manifest.displayName,
+                providerId: manifest.providerId.rawValue,
+                bytesTransferred: totalTransferred,
+                bytesReclaimed: 0,
+                status: "completed",
+                detail: "Restored to \(finalDestURL.path)"
+            ))
+
+            emit(phase: .completed, completedFiles: manifest.files.count, bytesProcessed: manifest.totalBytes, message: "Restored successfully")
+            return finalDestURL.path
+
+        } catch is CancellationError {
+            emit(phase: .cancelled, message: "Restore cancelled")
+            throw TransferError.cancelled
+        } catch {
+            try? await database.appendAudit(AuditRecord(
+                action: "restore",
+                modelName: manifest.displayName,
+                providerId: manifest.providerId.rawValue,
+                bytesTransferred: totalTransferred,
+                bytesReclaimed: 0,
+                status: "failed",
+                detail: error.localizedDescription
+            ))
+            emit(phase: .failed, message: error.localizedDescription)
+            throw error
+        }
+    }
+
+    // MARK: - Vault Integrity Scrubbing & Safe Cleanup
+
+    /// Verifies every file of an archived model on the NAS against its manifest SHA-256 using F_NOCACHE.
+    public func verifyArchive(
+        manifest: ArchiveManifest,
+        onProgress: (@Sendable (TransferProgress) -> Void)? = nil
+    ) async throws -> VerificationReport {
+        let jobId = UUID().uuidString
+        let throttler = ChunkProgressThrottler(minIntervalMs: 250)
+        let payloadURL = vault.payloadDirectoryURL(for: manifest)
+        var mismatches: [String] = []
+        var totalBytes: Int64 = 0
+        var verifiedCount = 0
+        var uncachedUsed = true
+
+        for (idx, file) in manifest.files.enumerated() {
+            try Task.checkCancellation()
+            let targetURL: URL
+            if manifest.providerId == .ollama && file.relativePath.hasPrefix("blobs/") {
+                let blobName = String(file.relativePath.dropFirst("blobs/".count))
+                targetURL = vault.ollamaBlobURL(for: blobName)
+            } else {
+                targetURL = payloadURL.appendingPathComponent(file.relativePath)
+            }
+
+            guard FileManager.default.fileExists(atPath: targetURL.path) else {
+                mismatches.append("Missing file: \(file.relativePath)")
+                continue
+            }
+
+            let baseBytes = totalBytes
+            let verifyChunk = throttler.makeChunkHandler(
+                baseDisplayBytes: baseBytes,
+                maxDisplayBytes: baseBytes + file.sizeBytes,
+                displayScaleDivisor: 1,
+                totalDisplayBytes: manifest.totalBytes,
+                remainingIOMultiplier: 1.0
+            ) { displayBytes, speed, eta in
+                onProgress?(TransferProgress(
+                    jobId: jobId,
+                    modelName: manifest.displayName,
+                    providerId: manifest.providerId,
+                    direction: .verify,
+                    phase: .verifying,
+                    currentFile: file.relativePath,
+                    completedFiles: idx,
+                    totalFiles: manifest.files.count,
+                    bytesProcessed: displayBytes,
+                    totalBytes: manifest.totalBytes,
+                    bytesPerSecond: speed,
+                    estimatedSecondsRemaining: eta
+                ))
+            }
+            let res = try await FileHasher.hashFile(at: targetURL, bypassCache: true, onChunk: verifyChunk)
+            uncachedUsed = uncachedUsed && res.uncachedReadUsed
+            totalBytes += res.sizeBytes
+
+            if res.sizeBytes != file.sizeBytes {
+                mismatches.append("Size mismatch on \(file.relativePath): expected \(file.sizeBytes), got \(res.sizeBytes)")
+            } else if let expected = file.sha256, res.sha256 != expected {
+                mismatches.append("SHA-256 mismatch on \(file.relativePath): expected \(expected.prefix(12)), got \(res.sha256.prefix(12))")
+            } else {
+                verifiedCount += 1
+            }
+
+            let speed = throttler.currentSpeed
+            let remaining = max(0, manifest.totalBytes - totalBytes)
+            let eta: Double? = (speed > 0 && remaining > 0) ? Double(remaining) / speed : nil
+            onProgress?(TransferProgress(
+                jobId: jobId,
+                modelName: manifest.displayName,
+                providerId: manifest.providerId,
+                direction: .verify,
+                phase: .verifying,
+                currentFile: file.relativePath,
+                completedFiles: idx + 1,
+                totalFiles: manifest.files.count,
+                bytesProcessed: totalBytes,
+                totalBytes: manifest.totalBytes,
+                bytesPerSecond: speed,
+                estimatedSecondsRemaining: eta
+            ))
+        }
+
+        try? await database.appendAudit(AuditRecord(
+            action: "verify",
+            modelName: manifest.displayName,
+            providerId: manifest.providerId.rawValue,
+            bytesTransferred: 0,
+            bytesReclaimed: 0,
+            status: mismatches.isEmpty ? "completed" : "failed",
+            detail: mismatches.isEmpty
+                ? "Verified \(verifiedCount) files (\(ByteFormatting.format(totalBytes)))"
+                : mismatches.joined(separator: "; ")
+        ))
+
+        return VerificationReport(
+            archiveId: manifest.archiveId,
+            modelName: manifest.displayName,
+            verifiedFileCount: verifiedCount,
+            totalBytesVerified: totalBytes,
+            uncachedReadBackUsed: uncachedUsed,
+            mismatches: mismatches
+        )
+    }
+
+    /// Removes a local model copy ONLY after verifying BOTH that the NAS archive is intact
+    /// AND that the current local files still match the archived manifest byte-for-byte.
+    public func freeLocalSpaceIfArchived(
+        model: LocalModel,
+        manifest: ArchiveManifest,
+        cleanupMode: LocalCleanupMode = .deleteImmediatelyAfterVerify
+    ) async throws -> Int64 {
+        let report = try await verifyArchive(manifest: manifest)
+        guard report.isHealthy else {
+            throw TransferError.verificationFailed(
+                file: model.displayName,
+                expected: "healthy archive",
+                actual: report.mismatches.joined(separator: "; ")
+            )
+        }
+        // CRITICAL (F2): Confirm live local content still matches the archived manifest before deleting!
+        try await verifyLocalMatchesArchivedContent(
+            model: model,
+            expectedFiles: manifest.files,
+            expectedSymlinks: manifest.symlinks
+        )
+        let reclaimed = try performLocalCleanup(model: model, mode: cleanupMode)
+        let detail = cleanupMode == .moveToTrash
+            ? "Moved local copy to macOS Trash after verifying archive \(manifest.archiveId.prefix(8)) (empty Trash to reclaim space)"
+            : "Freed \(ByteFormatting.format(reclaimed)) after verifying archive \(manifest.archiveId.prefix(8))"
+        try? await database.appendAudit(AuditRecord(
+            action: "delete_local",
+            modelName: model.displayName,
+            providerId: model.providerId.rawValue,
+            bytesTransferred: 0,
+            bytesReclaimed: reclaimed,
+            status: "completed",
+            detail: detail
+        ))
+        return reclaimed
+    }
+
+    /// Deletes an archived model from the NAS (safely refcounting Ollama shared blobs on the NAS!).
+    public func deleteArchive(manifest: ArchiveManifest) async throws {
+        let fm = FileManager.default
+        let indexFile = vault.indexFileURL(for: manifest.archiveId)
+        let archiveDir = vault.archiveDirectoryURL(for: manifest)
+
+        // Remove index entry first so refcount calculations reflect remaining archives
+        if fm.fileExists(atPath: indexFile.path) {
+            try fm.removeItem(at: indexFile)
+        }
+        if fm.fileExists(atPath: archiveDir.path) {
+            try fm.removeItem(at: archiveDir)
+        }
+
+        // For Ollama, garbage-collect NAS blobs no longer referenced by any remaining archive
+        if manifest.providerId == .ollama {
+            let remainingRefs = try vault.ollamaArchiveBlobRefCounts()
+            for digest in Set(manifest.ollamaBlobDigests) {
+                if (remainingRefs[digest] ?? 0) == 0 {
+                    let blobURL = vault.ollamaBlobURL(for: digest)
+                    if fm.fileExists(atPath: blobURL.path) {
+                        try? fm.removeItem(at: blobURL)
+                    }
+                }
+            }
+        }
+
+        try await database.deleteManifest(archiveId: manifest.archiveId)
+        try? await database.appendAudit(AuditRecord(
+            action: "delete_archive",
+            modelName: manifest.displayName,
+            providerId: manifest.providerId.rawValue,
+            bytesTransferred: 0,
+            bytesReclaimed: 0,
+            status: "completed",
+            detail: "Removed archive \(manifest.archiveId.prefix(8)) from share"
+        ))
+    }
+
+    // MARK: - Provider-Aware Local Verification & Cleanup
+
+    /// Confirms that the live local files on disk still match the archived file list, symlinks, sizes, and SHA-256 hashes
+    /// before removing local files. Prevents data loss if a model was updated or new files were downloaded after scan/archive.
+    private func verifyLocalMatchesArchivedContent(
+        model: LocalModel,
+        expectedFiles: [ModelFileRecord],
+        expectedSymlinks: [SymlinkRecord]
+    ) async throws {
+        let fm = FileManager.default
+
+        if model.providerId == .ollama {
+            let rootURL = URL(fileURLWithPath: model.rootPath, isDirectory: true)
+            let manifestURL = URL(fileURLWithPath: model.fullPath)
+            guard fm.fileExists(atPath: manifestURL.path) else {
+                throw TransferError.localContentChanged(model: model.displayName, detail: "local manifest is missing")
+            }
+
+            for expected in expectedFiles {
+                let liveURL = rootURL.appendingPathComponent(expected.relativePath)
+                guard fm.fileExists(atPath: liveURL.path) else {
+                    throw TransferError.localContentChanged(model: model.displayName, detail: "missing local file \(expected.relativePath)")
+                }
+                let attrs = PathHelpers.fileAttributes(at: liveURL)
+                if attrs.size != expected.sizeBytes {
+                    throw TransferError.localContentChanged(model: model.displayName, detail: "\(expected.relativePath) size changed on disk")
+                }
+                if let expectedSHA = expected.sha256 {
+                    let liveHash = try await FileHasher.hashFile(at: liveURL, bypassCache: false)
+                    if liveHash.sha256 != expectedSHA {
+                        throw TransferError.localContentChanged(model: model.displayName, detail: "\(expected.relativePath) contents changed on disk")
+                    }
+                }
+            }
+            return
+        }
+
+        let targetURL = URL(fileURLWithPath: model.fullPath)
+        guard fm.fileExists(atPath: targetURL.path) else {
+            throw TransferError.localContentChanged(model: model.displayName, detail: "local path no longer exists")
+        }
+
+        if !PathHelpers.isDirectory(at: targetURL) {
+            guard expectedFiles.count == 1, let expected = expectedFiles.first else {
+                throw TransferError.localContentChanged(model: model.displayName, detail: "local single-file structure does not match archive")
+            }
+            let attrs = PathHelpers.fileAttributes(at: targetURL)
+            if attrs.size != expected.sizeBytes {
+                throw TransferError.localContentChanged(model: model.displayName, detail: "file size changed on disk")
+            }
+            if let expectedSHA = expected.sha256 {
+                let liveHash = try await FileHasher.hashFile(at: targetURL, bypassCache: false)
+                if liveHash.sha256 != expectedSHA {
+                    throw TransferError.localContentChanged(model: model.displayName, detail: "file contents changed on disk")
+                }
+            }
+            return
+        }
+
+        // Directory model: re-walk live directory to ensure no files/symlinks were added, removed, or modified
+        let liveWalk = try PathHelpers.walkDirectory(rootURL: targetURL)
+        let liveRelPaths = Set(liveWalk.files.map(\.relativePath))
+        let expectedRelPaths = Set(expectedFiles.map(\.relativePath))
+
+        if liveRelPaths != expectedRelPaths {
+            let added = liveRelPaths.subtracting(expectedRelPaths).sorted()
+            let removed = expectedRelPaths.subtracting(liveRelPaths).sorted()
+            var parts: [String] = []
+            if !added.isEmpty { parts.append("new local file(s): \(added.prefix(3).joined(separator: ", "))") }
+            if !removed.isEmpty { parts.append("missing local file(s): \(removed.prefix(3).joined(separator: ", "))") }
+            throw TransferError.localContentChanged(model: model.displayName, detail: parts.joined(separator: "; "))
+        }
+
+        if Set(liveWalk.symlinks) != Set(expectedSymlinks) {
+            throw TransferError.localContentChanged(model: model.displayName, detail: "symlinks changed on disk")
+        }
+
+        let expectedByPath = Dictionary(uniqueKeysWithValues: expectedFiles.map { ($0.relativePath, $0) })
+        for liveFile in liveWalk.files {
+            guard let expected = expectedByPath[liveFile.relativePath] else {
+                throw TransferError.localContentChanged(model: model.displayName, detail: "unexpected local file \(liveFile.relativePath)")
+            }
+            if liveFile.sizeBytes != expected.sizeBytes {
+                throw TransferError.localContentChanged(model: model.displayName, detail: "\(liveFile.relativePath) size changed on disk")
+            }
+            if let expectedSHA = expected.sha256, let abs = liveFile.absolutePath {
+                let liveHash = try await FileHasher.hashFile(at: URL(fileURLWithPath: abs), bypassCache: false)
+                if liveHash.sha256 != expectedSHA {
+                    throw TransferError.localContentChanged(model: model.displayName, detail: "\(liveFile.relativePath) contents changed on disk")
+                }
+            }
+        }
+    }
+
+    private func performLocalCleanup(model: LocalModel, mode: LocalCleanupMode) throws -> Int64 {
+        let fm = FileManager.default
+        var reclaimed: Int64 = 0
+        let freesSpaceImmediately = (mode == .deleteImmediatelyAfterVerify)
+
+        if model.providerId == .ollama {
+            // 1. Delete local manifest file FIRST
+            let manifestURL = URL(fileURLWithPath: model.fullPath)
+            if fm.fileExists(atPath: manifestURL.path) {
+                if freesSpaceImmediately {
+                    reclaimed += PathHelpers.fileAttributes(at: manifestURL).allocated
+                }
+                try removeOrTrash(url: manifestURL, mode: mode)
+                pruneEmptyParentDirectories(
+                    startingAt: manifestURL.deletingLastPathComponent(),
+                    stoppingAt: URL(fileURLWithPath: model.rootPath).appendingPathComponent("manifests")
+                )
+            }
+
+            // 2. Recompute LIVE local blob refcounts directly from disk!
+            let liveRefs = OllamaProvider.liveLocalBlobRefCounts(in: model.rootPath)
+            let blobsRoot = URL(fileURLWithPath: model.rootPath).appendingPathComponent("blobs")
+
+            // 3. Delete ONLY blobs with 0 remaining local references
+            for digest in Set(model.ollamaBlobDigests) {
+                if (liveRefs[digest] ?? 0) == 0 {
+                    let blobURL = blobsRoot.appendingPathComponent(digest)
+                    if fm.fileExists(atPath: blobURL.path) {
+                        if freesSpaceImmediately {
+                            reclaimed += PathHelpers.fileAttributes(at: blobURL).allocated
+                        }
+                        try removeOrTrash(url: blobURL, mode: mode)
+                    }
+                }
+            }
+            return reclaimed
+        }
+
+        // Standard directory or single-file local cleanup
+        let targetURL = URL(fileURLWithPath: model.fullPath)
+        if fm.fileExists(atPath: targetURL.path) {
+            if freesSpaceImmediately {
+                reclaimed = model.allocatedBytes
+            }
+            try removeOrTrash(url: targetURL, mode: mode)
+        }
+        return reclaimed
+    }
+
+    private func removeOrTrash(url: URL, mode: LocalCleanupMode) throws {
+        let fm = FileManager.default
+        switch mode {
+        case .deleteImmediatelyAfterVerify:
+            try fm.removeItem(at: url)
+        case .moveToTrash:
+            try fm.trashItem(at: url, resultingItemURL: nil)
+        }
+    }
+
+    private func pruneEmptyParentDirectories(startingAt dir: URL, stoppingAt stopDir: URL) {
+        let fm = FileManager.default
+        var current = dir.standardizedFileURL
+        let stop = stopDir.standardizedFileURL
+
+        while current.path != stop.path && current.path.hasPrefix(stop.path + "/") {
+            let contents = (try? fm.contentsOfDirectory(atPath: current.path)) ?? []
+            if contents.isEmpty {
+                try? fm.removeItem(at: current)
+                current = current.deletingLastPathComponent()
+            } else {
+                break
+            }
+        }
+    }
+}

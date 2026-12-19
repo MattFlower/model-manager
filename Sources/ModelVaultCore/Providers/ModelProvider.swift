@@ -1,0 +1,405 @@
+import Foundation
+
+/// Injectable environment context so providers can be tested deterministically against temporary directories.
+public struct ProviderEnvironment: Sendable {
+    public let homeDirectory: String
+    public let envVars: [String: String]
+    public let searchPaths: [String]
+    public let applicationDirectories: [String]
+    public let hostName: String
+
+    public init(
+        homeDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path,
+        envVars: [String: String] = ProcessInfo.processInfo.environment,
+        searchPaths: [String]? = nil,
+        applicationDirectories: [String]? = nil,
+        hostName: String = Host.current().localizedName ?? ProcessInfo.processInfo.hostName
+    ) {
+        self.homeDirectory = homeDirectory
+        self.envVars = envVars
+        if let searchPaths {
+            self.searchPaths = searchPaths
+        } else {
+            let pathEnv = envVars["PATH"] ?? "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"
+            var dirs = pathEnv.split(separator: ":").map(String.init)
+            let common = ["/opt/homebrew/bin", "/usr/local/bin", "\(homeDirectory)/.local/bin", "\(homeDirectory)/.cargo/bin"]
+            for c in common where !dirs.contains(c) {
+                dirs.append(c)
+            }
+            self.searchPaths = dirs
+        }
+        self.applicationDirectories = applicationDirectories ?? [
+            "/Applications",
+            "\(homeDirectory)/Applications"
+        ]
+        self.hostName = hostName
+    }
+
+    public func expand(_ path: String) -> String {
+        PathHelpers.expandTilde(path, home: homeDirectory)
+    }
+
+    public func hasExecutable(named names: [String]) -> Bool {
+        let fm = FileManager.default
+        for name in names {
+            for dir in searchPaths {
+                let candidate = URL(fileURLWithPath: dir).appendingPathComponent(name).path
+                if fm.isExecutableFile(atPath: candidate) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    public func hasAppBundle(named bundleNames: [String]) -> Bool {
+        let fm = FileManager.default
+        for appDir in applicationDirectories {
+            for bundle in bundleNames {
+                let candidate = URL(fileURLWithPath: appDir).appendingPathComponent(bundle).path
+                if fm.fileExists(atPath: candidate) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+}
+
+public protocol ModelProvider: Sendable {
+    var id: ProviderID { get }
+    var displayName: String { get }
+    var runningProcessNames: [String] { get }
+
+    func discoverRoots(env: ProviderEnvironment) async -> [DiscoveredRoot]
+    func detectInstallStatus(env: ProviderEnvironment) async -> AppInstallStatus
+    func scan(root: DiscoveredRoot, env: ProviderEnvironment, installStatus: AppInstallStatus) async throws -> [LocalModel]
+}
+
+/// Lightweight metadata sniffer that extracts quantization, format, parameter size, and architecture
+/// from filenames and small JSON config files without loading large weight files into memory.
+public enum MetadataSniffer {
+    private static let quantPatterns: [(pattern: String, label: String)] = [
+        ("q2_k", "Q2_K"), ("q3_k_s", "Q3_K_S"), ("q3_k_m", "Q3_K_M"), ("q3_k_l", "Q3_K_L"),
+        ("q4_k_s", "Q4_K_S"), ("q4_k_m", "Q4_K_M"), ("q4_0", "Q4_0"), ("q4_1", "Q4_1"),
+        ("q5_k_s", "Q5_K_S"), ("q5_k_m", "Q5_K_M"), ("q5_0", "Q5_0"), ("q5_1", "Q5_1"),
+        ("q6_k", "Q6_K"), ("q8_0", "Q8_0"), ("iq4_xs", "IQ4_XS"), ("iq3_xxs", "IQ3_XXS"),
+        ("bf16", "BF16"), ("fp16", "FP16"), ("fp8", "FP8"), ("f16", "FP16"), ("f32", "FP32"),
+        ("mxfp4", "MXFP4"), ("8bit", "8-bit"), ("6bit", "6-bit"), ("4bit", "4-bit"), ("3bit", "3-bit"), ("2bit", "2-bit"),
+        ("8-bit", "8-bit"), ("6-bit", "6-bit"), ("4-bit", "4-bit"), ("3-bit", "3-bit")
+    ]
+
+    public static func sniff(
+        name: String,
+        files: [ModelFileRecord],
+        directoryURL: URL? = nil,
+        defaultCategory: String? = nil,
+        hostName: String? = nil
+    ) -> ModelMetadata {
+        var meta = ModelMetadata(category: defaultCategory, sourceHost: hostName)
+
+        let weightFileNames = files
+            .map { URL(fileURLWithPath: $0.relativePath).lastPathComponent }
+            .filter { isModelWeightFile($0) }
+        let combinedWeightNames = ([name] + weightFileNames)
+            .joined(separator: " ")
+            .lowercased()
+
+        // Format detection
+        let extensions = Set(files.map { URL(fileURLWithPath: $0.relativePath).pathExtension.lowercased() })
+        if extensions.contains("gguf") {
+            meta.format = "GGUF"
+        } else if extensions.contains("safetensors") {
+            meta.format = combinedWeightNames.contains("mlx") ? "MLX SafeTensors" : "SafeTensors"
+        } else if extensions.contains("ckpt") {
+            meta.format = "Checkpoint"
+        } else if extensions.contains("onnx") {
+            meta.format = "ONNX"
+        } else if extensions.contains("pt") || extensions.contains("pth") {
+            meta.format = "PyTorch"
+        } else if extensions.contains("bin") {
+            meta.format = "Binary Weights"
+        }
+
+        // Quantization detection from model name and weight filenames only (never non-weight notes like .txt)
+        for (pattern, label) in quantPatterns {
+            if combinedWeightNames.contains(pattern) {
+                meta.quantization = label
+                break
+            }
+        }
+
+        // Parameter count regex (e.g. 70b, 32B, 8B, 7b, 1.5b, 0.5b, 8x7b, 235b)
+        if let regex = try? NSRegularExpression(pattern: #"(?:^|[^a-z0-9])(\d+(?:\.\d+)?(?:x\d+(?:\.\d+)?)?[bm])(?:$|[^a-z0-9])"#, options: .caseInsensitive) {
+            let ns = name as NSString
+            if let match = regex.firstMatch(in: name, range: NSRange(location: 0, length: ns.length)),
+               match.numberOfRanges > 1 {
+                let raw = ns.substring(with: match.range(at: 1)).uppercased()
+                if raw.hasSuffix("B") || raw.hasSuffix("M") {
+                    meta.parameterCount = raw
+                }
+            }
+        }
+
+        // Shard count: read exact referenced shards from *.index.json weight_map if present,
+        // or group split-named files (<prefix>-00001-of-0000N.<ext>) by base prefix so unrelated weights are never summed (F7).
+        if let indexFile = files.first(where: {
+            let lower = $0.relativePath.lowercased()
+            return lower.hasSuffix(".safetensors.index.json") || lower.hasSuffix(".bin.index.json")
+        }),
+           let indexURL = indexFile.absolutePath.map({ URL(fileURLWithPath: $0) })
+                ?? directoryURL?.appendingPathComponent(indexFile.relativePath),
+           let data = try? Data(contentsOf: indexURL),
+           let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let weightMap = json["weight_map"] as? [String: String] {
+            let uniqueShards = Set(weightMap.values)
+            if uniqueShards.count > 1 {
+                meta.shardCount = uniqueShards.count
+            }
+        }
+
+        if meta.shardCount == nil,
+           let splitRegex = try? NSRegularExpression(pattern: #"^(.+)-\d{5}-of-\d{5}\.(safetensors|gguf|bin)$"#, options: .caseInsensitive) {
+            var groups: [String: Int] = [:]
+            for file in files {
+                let baseName = URL(fileURLWithPath: file.relativePath).lastPathComponent
+                let ns = baseName as NSString
+                if let match = splitRegex.firstMatch(in: baseName, range: NSRange(location: 0, length: ns.length)),
+                   match.numberOfRanges >= 3 {
+                    let prefix = ns.substring(with: match.range(at: 1)).lowercased()
+                    let ext = ns.substring(with: match.range(at: 2)).lowercased()
+                    groups["\(prefix).\(ext)", default: 0] += 1
+                }
+            }
+            if let maxGroup = groups.values.max(), maxGroup > 1 {
+                meta.shardCount = maxGroup
+            }
+        }
+
+        // Read config.json if available and tiny (< 1 MB)
+        if let dir = directoryURL {
+            let configURL = findConfigJSON(in: dir, files: files)
+            if let configURL,
+               let attrs = try? configURL.resourceValues(forKeys: [.fileSizeKey]),
+               (attrs.fileSize ?? 0) < 1_048_576,
+               let data = try? Data(contentsOf: configURL),
+               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                if let modelType = json["model_type"] as? String {
+                    meta.architecture = modelType
+                } else if let archs = json["architectures"] as? [String], let first = archs.first {
+                    meta.architecture = first
+                }
+                if meta.quantization == nil, let quant = json["quantization"] as? [String: Any],
+                   let bits = quant["bits"] as? Int {
+                    meta.quantization = "\(bits)-bit"
+                } else if meta.quantization == nil, let quant = json["quantization_config"] as? [String: Any],
+                          let bits = quant["bits"] as? Int {
+                    meta.quantization = "\(bits)-bit"
+                }
+            }
+        }
+
+        return meta
+    }
+
+    private static func findConfigJSON(in directory: URL, files: [ModelFileRecord]) -> URL? {
+        let direct = directory.appendingPathComponent("config.json")
+        if FileManager.default.fileExists(atPath: direct.path) {
+            return direct
+        }
+        if let match = files.first(where: { URL(fileURLWithPath: $0.relativePath).lastPathComponent == "config.json" }),
+           let abs = match.absolutePath {
+            return URL(fileURLWithPath: abs)
+        }
+        return nil
+    }
+}
+
+/// Orchestrates all built-in and custom model providers, deduplicates overlapping roots,
+/// and computes Ollama shared-blob reference counts.
+public final class ProviderRegistry: Sendable {
+    public let providers: [any ModelProvider]
+
+    public init(providers: [any ModelProvider] = ProviderRegistry.defaultProviders()) {
+        self.providers = providers
+    }
+
+    public static func defaultProviders() -> [any ModelProvider] {
+        [
+            HuggingFaceProvider(),
+            OllamaProvider(),
+            OMLXProvider(),
+            ComfyUIProvider(),
+            MTPLXProvider(),
+            LMStudioProvider(),
+            LlamaCppProvider(),
+            WhisperProvider(),
+            PyTorchProvider(),
+            JanProvider(),
+            GPT4AllProvider(),
+            DrawThingsProvider(),
+            DiffusionBeeProvider()
+        ]
+    }
+
+    public func provider(for id: ProviderID) -> (any ModelProvider)? {
+        providers.first { $0.id == id }
+    }
+
+    public func scanAll(
+        env: ProviderEnvironment = ProviderEnvironment(),
+        customFolders: [String] = [],
+        includeStrayScanIn: [String] = []
+    ) async -> ScanResult {
+        var installStatuses: [ProviderID: AppInstallStatus] = [:]
+        var rawRoots: [DiscoveredRoot] = []
+        var warnings: [SafetyWarning] = []
+
+        for provider in providers {
+            let status = await provider.detectInstallStatus(env: env)
+            installStatuses[provider.id] = status
+            let roots = await provider.discoverRoots(env: env)
+            rawRoots.append(contentsOf: roots)
+        }
+
+        // Add user custom folders
+        let customProvider = CustomFolderProvider(folders: customFolders)
+        let customRoots = await customProvider.discoverRoots(env: env)
+        rawRoots.append(contentsOf: customRoots)
+
+        // Deduplicate roots pointing to the same canonical path; keep highest-specificity provider as owner
+        // and track secondary providers that also reference the same directory.
+        var groupedByCanonical: [String: [DiscoveredRoot]] = [:]
+        for root in rawRoots {
+            groupedByCanonical[root.canonicalPath, default: []].append(root)
+        }
+
+        var winningRoots: [(root: DiscoveredRoot, secondaryProviders: [ProviderID])] = []
+        for (_, group) in groupedByCanonical {
+            let sorted = group.sorted { a, b in
+                if a.providerId.specificityRank != b.providerId.specificityRank {
+                    return a.providerId.specificityRank < b.providerId.specificityRank
+                }
+                return a.path < b.path
+            }
+            guard let winner = sorted.first else { continue }
+            let secondaries = Array(Set(sorted.dropFirst().map(\.providerId).filter { $0 != winner.providerId }))
+                .sorted { $0.rawValue < $1.rawValue }
+            winningRoots.append((winner, secondaries))
+        }
+
+        // Scan each winning root
+        var allModels: [LocalModel] = []
+        var claimedCanonicalPaths = Set<String>()
+        var ollamaRefCounts: [String: Int] = [:]
+
+        for entry in winningRoots.sorted(by: { $0.root.providerId.specificityRank < $1.root.providerId.specificityRank }) {
+            let root = entry.root
+            claimedCanonicalPaths.insert(root.canonicalPath)
+
+            let providerObj: any ModelProvider
+            if root.providerId == .custom {
+                providerObj = customProvider
+            } else if let found = provider(for: root.providerId) {
+                providerObj = found
+            } else {
+                continue
+            }
+
+            let status = installStatuses[root.providerId] ?? .unknown
+            do {
+                var scanned = try await providerObj.scan(root: root, env: env, installStatus: status)
+                if !entry.secondaryProviders.isEmpty {
+                    for idx in scanned.indices {
+                        scanned[idx].secondaryProviders = entry.secondaryProviders
+                    }
+                }
+                if root.providerId == .ollama {
+                    for model in scanned {
+                        for digest in Set(model.ollamaBlobDigests) {
+                            ollamaRefCounts[digest, default: 0] += 1
+                        }
+                    }
+                }
+                allModels.append(contentsOf: scanned)
+            } catch {
+                warnings.append(SafetyWarning(
+                    severity: .warning,
+                    title: "Could not scan \(root.label)",
+                    detail: "\(root.path): \(error.localizedDescription)"
+                ))
+            }
+        }
+
+        // Optional stray model scan in requested directories, skipping already-claimed roots
+        if !includeStrayScanIn.isEmpty {
+            let strayScanner = StrayModelScanner(claimedRoots: claimedCanonicalPaths)
+            for dir in includeStrayScanIn {
+                let expanded = env.expand(dir)
+                if let strays = try? await strayScanner.scan(directory: expanded, env: env) {
+                    allModels.append(contentsOf: strays)
+                }
+            }
+        }
+
+        // Sort deterministically by allocated size descending, then name
+        allModels.sort {
+            if $0.allocatedBytes != $1.allocatedBytes {
+                return $0.allocatedBytes > $1.allocatedBytes
+            }
+            return $0.displayName.localizedCaseInsensitiveCompare($1.displayName) == .orderedAscending
+        }
+
+        return ScanResult(
+            models: allModels,
+            roots: winningRoots.map(\.root),
+            installStatuses: installStatuses,
+            ollamaBlobRefCounts: ollamaRefCounts,
+            warnings: warnings
+        )
+    }
+
+    /// Computes exact reclaimable bytes for a batch of selected models (crucial when multiple Ollama tags share blobs).
+    public static func computeBatchReclaimableBytes(
+        selected: [LocalModel],
+        allOllamaRefCounts: [String: Int]
+    ) -> (reclaimableBytes: Int64, remainingSharedBytes: Int64) {
+        var reclaimable: Int64 = 0
+        var stillShared: Int64 = 0
+
+        // Count how many selected Ollama models reference each blob
+        var selectedBlobUses: [String: Int] = [:]
+        var blobAllocatedSize: [String: Int64] = [:]
+
+        for model in selected {
+            if model.providerId == .ollama {
+                for file in model.files {
+                    if file.relativePath.hasPrefix("blobs/") {
+                        let digest = String(file.relativePath.dropFirst("blobs/".count))
+                        blobAllocatedSize[digest] = file.allocatedBytes
+                    } else {
+                        // Manifest file itself is always exclusively owned
+                        reclaimable += file.allocatedBytes
+                    }
+                }
+                for digest in Set(model.ollamaBlobDigests) {
+                    selectedBlobUses[digest, default: 0] += 1
+                }
+            } else {
+                reclaimable += model.allocatedBytes
+            }
+        }
+
+        for (digest, usedBySelection) in selectedBlobUses {
+            let totalRefs = allOllamaRefCounts[digest] ?? usedBySelection
+            let size = blobAllocatedSize[digest] ?? 0
+            if usedBySelection >= totalRefs {
+                reclaimable += size
+            } else {
+                stillShared += size
+            }
+        }
+
+        return (reclaimable, stillShared)
+    }
+}

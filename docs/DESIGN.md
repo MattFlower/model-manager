@@ -1,0 +1,83 @@
+# ModelVault — Native macOS Local AI Model Manager & Cold Archive
+
+- **Working Name:** ModelVault
+- **Platform:** Native macOS 15+ (Swift 6 + SwiftUI + AppKit)
+- **Archive Mode:** Cold archive (offload to free local SSD space; restore locally on demand)
+- **Storage Target:** Mounted macOS network volumes (SMB / NFS under `/Volumes/...`)
+- **Distribution:** Direct-signed (non-App-Store sandboxed) macOS app
+
+---
+
+## 1. Problem & Design Goals
+
+Local AI models quickly consume hundreds of gigabytes across fragmented locations — Hugging Face caches, Ollama's content-addressed blob store, oMLX directories, ComfyUI Desktop model folders, and orphaned directories left behind by uninstalled tools like `mtplx`. Moving them manually in Finder is slow, error-prone, and dangerous:
+
+- **Shared blobs break naive moves:** Deleting an Ollama model's blobs without reference-counting corrupts other local Ollama models sharing the same weights.
+- **Symlinks break on SMB:** Hugging Face caches rely on relative symlinks (`snapshots/* -> ../../blobs/*`), which many SMB servers mangle or reject.
+- **Partial transfers risk data loss:** Multi-gigabyte copies over Wi-Fi/SMB can drop mid-flight, stall on macOS sleep, or silently pass OS buffer caches before failing on the NAS.
+- **Uninstalled apps leave hidden bloat:** Tools like `mtplx` leave tens of gigabytes in `~/.mtplx/models` even after the app is gone.
+
+### Core Design Principles
+
+1. **Zero Data Loss (Verify Before Delete):** Never delete local files until every archived file has been copied to staging, independently read back from the NAS (bypassing macOS cache via `F_NOCACHE`), verified by SHA-256, and atomically committed.
+2. **Provider-Aware Semantics:** Each model ecosystem has an explicit adapter that understands its directory structure, configuration files, symlinks, and blob sharing.
+3. **Self-Describing, Offline-Browsable Vault:** The network share holds human-readable manifests so archives survive Mac wipes; a local SQLite mirror lets you browse archived models even when the NAS is disconnected.
+4. **Native macOS Ergonomics:** Lightweight SwiftUI UI, instant Finder integration, automatic `/Volumes` mount/unmount tracking, and sleep prevention during active transfers.
+
+---
+
+## 2. System Architecture
+
+The application is split into a pure, UI-independent Swift library (`ModelVaultCore`), a native SwiftUI macOS desktop app (`ModelVaultApp`), and a CLI (`ModelVaultCLI`) sharing the same core for scanning, diagnostics, and automation.
+
+```text
+ModelVault/
+├── Package.swift
+├── Sources/
+│   ├── ModelVaultCore/        # Pure Swift 6 domain, providers, transfer engine, vault store, catalog, guards
+│   ├── ModelVaultCLI/         # CLI utility (`modelvault scan`, `archive`, `restore`, `verify`)
+│   └── ModelVaultApp/         # Native macOS SwiftUI desktop app
+└── Tests/
+    └── ModelVaultCoreTests/   # Provider unit tests, refcounting, symlink roundtrips, fault-injection tests
+```
+
+---
+
+## 3. Provider Adapter Architecture
+
+Supported built-in providers:
+
+1. **Hugging Face Hub** (`$HF_HOME/hub`, `$HUGGINGFACE_HUB_CACHE`, `~/.cache/huggingface/hub`): groups `models--<org>--<repo>/`, preserves relative symlinks in `archive-manifest.json` instead of writing symlinks to SMB, flags `.incomplete` downloads.
+2. **Ollama** (`$OLLAMA_MODELS`, `~/.ollama/models`): content-addressed manifest + blob graph with global reference counting across all local manifests. Computes both Total Size and Reclaimable Size. Deduplicates archived blobs in NAS `ollama-blobs/`. Checks `127.0.0.1:11434/api/ps` when Ollama is running.
+3. **oMLX** (`~/.omlx/settings.json` custom dirs + `~/.omlx/models`): deduplicates overlapping roots with Hugging Face.
+4. **ComfyUI Desktop** (`~/Library/Application Support/ComfyUI/extra_models_config.yaml`, `~/ComfyUI-Shared/models`, `~/ComfyUI-Installs/*/models`, `~/Documents/ComfyUI/models`): preserves category tags (`checkpoints`, `loras`, `vae`, `controlnet`, etc.) and exact relative subpaths.
+5. **MTPLX** (`$MTPLX_MODEL_DIR`, `~/.mtplx/models`): checks installation status and marks leftover directories from uninstalled apps as **Orphaned / App Not Installed**.
+6. **Additional Built-Ins** (shown only when present): LM Studio (`~/.lmstudio/models`, `~/.cache/lm-studio/models`), `llama.cpp` (`~/Library/Caches/llama.cpp`), Whisper (`~/.cache/whisper`), PyTorch (`~/.cache/torch/hub/checkpoints`), Jan, GPT4All, Draw Things, DiffusionBee.
+7. **Custom Folders & Stray Model Finder**: user-added directories and optional heuristic scan grouping sharded `.safetensors` / `.gguf` / `.ckpt` / `.onnx` / `.mlmodelc` files.
+
+---
+
+## 4. Network Share Vault Layout
+
+```text
+/Volumes/<Share>/ModelVault/
+├── vault.json
+├── .staging/<transfer-uuid>/
+├── index/<archive-uuid>.json
+├── ollama-blobs/sha256-<digest>
+└── archives/<provider-id>/<slug>--<short-uuid>/
+    ├── archive-manifest.json
+    └── payload/
+```
+
+---
+
+## 5. Safe Transactional Transfer Protocol
+
+1. **Pre-Flight:** Volume mounted & writable, free-space buffer check (`max(5 GB, 5%)` NAS; `10 GB` local restore), running process & open-file check, duplicate check.
+2. **Sleep Prevention:** `IOPMAssertionCreateWithName` (`kIOPMAssertionTypePreventUserIdleSystemSleep`).
+3. **Staging:** Sequential chunked copy (4–8 MB chunks) with streaming `CryptoKit.SHA256`, ignoring `.DS_Store` / `._*`, persisting per-file resume checkpoints in SQLite.
+4. **Read-Back Verification:** Independent read-back from NAS with `F_NOCACHE` verifying exact byte size and SHA-256 against source. Any mismatch aborts immediately without touching local files.
+5. **Atomic Commit:** Move staged files into final archive / `ollama-blobs/`, write `archive-manifest.json` and `index/<uuid>.json` via write-temp-and-rename.
+6. **Local Cleanup:** Direct verified delete by default (optional Trash mode); for Ollama, delete local manifest first and only blobs whose remaining local refcount is `0`.
+7. **Restore:** Stage to local APFS temp dir -> verify SHA-256 -> reconstruct symlinks / place Ollama blobs before manifest -> atomic rename. Keeps NAS archive copy by default (optional move-back).

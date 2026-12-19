@@ -1,0 +1,112 @@
+import Foundation
+import Testing
+@testable import ModelVaultCore
+
+@Suite("Provider Discovery & Refcounting")
+struct ProviderTests {
+    @Test("Scans Hugging Face, Ollama, oMLX, ComfyUI, and uninstalled MTPLX accurately")
+    func scansAllMajorProviders() async throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+
+        try sandbox.installFakeBinary("ollama")
+        try sandbox.installFakeBinary("omlx")
+        try sandbox.installFakeApp("ComfyUI.app")
+        // Intentionally do NOT install mtplx to verify orphaned detection!
+
+        try sandbox.createHuggingFaceModel()
+        _ = try sandbox.createOllamaSharedBlobFixtures()
+        try sandbox.createComfyUIFixtures()
+        try sandbox.createOMLXAndMTPLXFixtures()
+
+        let registry = ProviderRegistry()
+        let result = await registry.scanAll(env: sandbox.environment())
+
+        // Hugging Face
+        let hfModels = result.models.filter { $0.providerId == .huggingFace }
+        #expect(hfModels.count == 1)
+        #expect(hfModels[0].displayName == "meta-llama/Llama-3.3-8B-Instruct")
+        #expect(hfModels[0].symlinks.count == 2)
+        #expect(hfModels[0].files.count == 3) // 2 blobs + refs/main (.DS_Store ignored!)
+        #expect(hfModels[0].metadata.architecture == "llama")
+
+        // Ollama shared-blob accounting
+        let ollamaModels = result.models.filter { $0.providerId == .ollama }
+        #expect(ollamaModels.count == 2)
+        for m in ollamaModels {
+            #expect(m.sharedBytes > 0)
+            #expect(m.reclaimableBytes < m.allocatedBytes)
+        }
+
+        // Batch reclaimable math: selecting BOTH Ollama models makes the shared blob reclaimable!
+        let singleBatch = ProviderRegistry.computeBatchReclaimableBytes(
+            selected: [ollamaModels[0]],
+            allOllamaRefCounts: result.ollamaBlobRefCounts
+        )
+        let bothBatch = ProviderRegistry.computeBatchReclaimableBytes(
+            selected: ollamaModels,
+            allOllamaRefCounts: result.ollamaBlobRefCounts
+        )
+        #expect(singleBatch.remainingSharedBytes > 0)
+        #expect(bothBatch.remainingSharedBytes == 0)
+        #expect(bothBatch.reclaimableBytes > singleBatch.reclaimableBytes)
+
+        // ComfyUI categories
+        let comfyModels = result.models.filter { $0.providerId == .comfyUI }
+        #expect(comfyModels.count == 2)
+        let categories = Set(comfyModels.compactMap { $0.metadata.category })
+        #expect(categories == ["Checkpoint", "LoRA"])
+
+        // oMLX installed + shard count
+        let omlxModels = result.models.filter { $0.providerId == .omlx }
+        #expect(omlxModels.count == 1)
+        #expect(omlxModels[0].installStatus == .installed)
+        #expect(omlxModels[0].metadata.shardCount == 2)
+
+        // MTPLX uninstalled -> orphaned!
+        let mtplxModels = result.models.filter { $0.providerId == .mtplx }
+        #expect(mtplxModels.count == 1)
+        #expect(mtplxModels[0].installStatus == .notInstalled)
+        #expect(mtplxModels[0].isOrphaned == true)
+    }
+
+    @Test("Deduplicates overlapping roots when oMLX settings.json points to Hugging Face hub")
+    func deduplicatesOverlappingRoots() async throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+
+        try sandbox.createHuggingFaceModel()
+        let hfHubPath = sandbox.homeURL.appendingPathComponent(".cache/huggingface/hub").path
+        let settingsJSON = "{\"model_dir\": \"\(hfHubPath)\"}"
+        try sandbox.writeFile(".omlx/settings.json", data: Data(settingsJSON.utf8))
+
+        let registry = ProviderRegistry()
+        let result = await registry.scanAll(env: sandbox.environment())
+
+        let hfModels = result.models.filter { $0.providerId == .huggingFace }
+        let omlxModels = result.models.filter { $0.providerId == .omlx }
+        #expect(hfModels.count == 1)
+        #expect(omlxModels.isEmpty)
+        #expect(hfModels[0].secondaryProviders.contains(.omlx))
+    }
+
+    @Test("Stray model scanner groups sharded safetensors without splitting shards and skips claimed roots")
+    func strayScannerGroupsShardsAndSkipsClaimed() async throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+
+        try sandbox.createHuggingFaceModel()
+        try sandbox.writeFile("Downloads/my-sharded-llm/model.safetensors.index.json", data: Data("{}".utf8))
+        try sandbox.writeFile("Downloads/my-sharded-llm/model-00001-of-00002.safetensors", data: Data(repeating: 0x11, count: 80_000))
+        try sandbox.writeFile("Downloads/my-sharded-llm/model-00002-of-00002.safetensors", data: Data(repeating: 0x22, count: 80_000))
+
+        let hfCanonical = sandbox.homeURL.appendingPathComponent(".cache/huggingface/hub").resolvingSymlinksInPath().path
+        let scanner = StrayModelScanner(claimedRoots: [hfCanonical], minimumSingleFileBytes: 100_000)
+        let strays = try await scanner.scan(directory: sandbox.homeURL.path, env: sandbox.environment())
+
+        #expect(strays.count == 1)
+        #expect(strays[0].displayName == "my-sharded-llm")
+        #expect(strays[0].fileCount == 3)
+        #expect(strays[0].providerId == .stray)
+    }
+}

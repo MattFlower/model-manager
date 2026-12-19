@@ -1,0 +1,238 @@
+import Foundation
+
+public struct CustomFolderProvider: ModelProvider {
+    public let id: ProviderID = .custom
+    public let displayName = "Custom Folder"
+    public let runningProcessNames: [String] = []
+    public let folders: [String]
+
+    public init(folders: [String]) {
+        self.folders = folders
+    }
+
+    public func discoverRoots(env: ProviderEnvironment) async -> [DiscoveredRoot] {
+        let candidates = folders.map { folder in
+            let expanded = env.expand(folder)
+            let name = URL(fileURLWithPath: expanded).lastPathComponent
+            return (expanded, "Custom (\(name))", "user")
+        }
+        return dedupeExistingDirectories(candidates, providerId: .custom, isCustom: true)
+    }
+
+    public func detectInstallStatus(env: ProviderEnvironment) async -> AppInstallStatus {
+        .unknown
+    }
+
+    public func scan(root: DiscoveredRoot, env: ProviderEnvironment, installStatus: AppInstallStatus) async throws -> [LocalModel] {
+        try scanDirectoryPerModel(
+            root: root,
+            providerId: .custom,
+            defaultCategory: "Custom Model",
+            env: env,
+            installStatus: .unknown,
+            maxOrgDepth: 2
+        )
+    }
+}
+
+/// Heuristic scanner for finding unclaimed/stray model files in user-chosen directories
+/// (e.g. ~/Downloads or external scratch folders) while respecting already-claimed provider roots
+/// and never splitting sharded model directories apart.
+public struct StrayModelScanner: Sendable {
+    public let claimedRoots: Set<String>
+    public let minimumSingleFileBytes: Int64
+    public let maxDepth: Int
+
+    public init(
+        claimedRoots: Set<String>,
+        minimumSingleFileBytes: Int64 = 50 * 1024 * 1024, // 50 MB default threshold for stray files
+        maxDepth: Int = 4
+    ) {
+        self.claimedRoots = claimedRoots
+        self.minimumSingleFileBytes = minimumSingleFileBytes
+        self.maxDepth = maxDepth
+    }
+
+    public func scan(directory: String, env: ProviderEnvironment) async throws -> [LocalModel] {
+        let fm = FileManager.default
+        let rootURL = URL(fileURLWithPath: directory)
+        guard fm.fileExists(atPath: rootURL.path) else { return [] }
+
+        let rootCanonical = rootURL.resolvingSymlinksInPath().path
+        if isInsideClaimedRoot(rootCanonical) { return [] }
+
+        // Support scanning a specific restored single-file stray target directly without scanning its parent directory (F2)
+        if !PathHelpers.isDirectory(at: rootURL) {
+            let name = rootURL.lastPathComponent
+            guard isModelWeightFile(name) else { return [] }
+            let attrs = PathHelpers.fileAttributes(at: rootURL)
+            guard attrs.size >= minimumSingleFileBytes else { return [] }
+            let rec = ModelFileRecord(
+                relativePath: name,
+                absolutePath: rootURL.path,
+                sizeBytes: attrs.size,
+                allocatedBytes: attrs.allocated,
+                modifiedAt: attrs.modified,
+                accessedAt: attrs.accessed
+            )
+            let meta = MetadataSniffer.sniff(
+                name: name,
+                files: [rec],
+                defaultCategory: "Stray Model",
+                hostName: env.hostName
+            )
+            return [LocalModel(
+                providerId: .stray,
+                displayName: name,
+                rootPath: rootURL.deletingLastPathComponent().path,
+                relativePath: name,
+                fullPath: rootURL.path,
+                totalBytes: attrs.size,
+                allocatedBytes: attrs.allocated,
+                fileCount: 1,
+                files: [rec],
+                modifiedAt: attrs.modified,
+                accessedAt: attrs.accessed,
+                metadata: meta,
+                installStatus: .unknown
+            )]
+        }
+
+        var found: [LocalModel] = []
+
+        func walk(_ dirURL: URL, depth: Int) throws {
+            guard depth <= maxDepth else { return }
+            let canonical = dirURL.resolvingSymlinksInPath().path
+            if isInsideClaimedRoot(canonical) { return }
+
+            guard let entries = try? fm.contentsOfDirectory(
+                at: dirURL,
+                includingPropertiesForKeys: [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey],
+                options: [.skipsHiddenFiles]
+            ) else { return }
+
+            // Check if this directory itself is a sharded model folder:
+            // At depth 0, ONLY match an explicit shard index file (*.safetensors.index.json / *.bin.index.json)
+            // so a general folder like ~/Downloads with a loose config.json + .gguf is NEVER grouped as one model (F3, F12).
+            let names = entries.map(\.lastPathComponent)
+            let hasExplicitShardIndex = names.contains(where: { $0.hasSuffix(".safetensors.index.json") || $0.hasSuffix(".bin.index.json") })
+            let isShardedFolder = hasExplicitShardIndex || (
+                depth > 0 && names.contains("config.json") && names.contains(where: { isModelWeightFile($0) })
+            )
+
+            if isShardedFolder {
+                let walkResult = try PathHelpers.walkDirectory(rootURL: dirURL)
+                if walkResult.totalBytes >= minimumSingleFileBytes {
+                    let effectiveRoot = depth == 0 ? dirURL.deletingLastPathComponent().path : rootURL.path
+                    let rel = depth == 0 ? dirURL.lastPathComponent : PathHelpers.relativePath(of: dirURL, under: rootURL)
+                    let meta = MetadataSniffer.sniff(
+                        name: dirURL.lastPathComponent,
+                        files: walkResult.files,
+                        directoryURL: dirURL,
+                        defaultCategory: "Stray Model",
+                        hostName: env.hostName
+                    )
+                    found.append(LocalModel(
+                        providerId: .stray,
+                        displayName: dirURL.lastPathComponent,
+                        rootPath: effectiveRoot,
+                        relativePath: rel,
+                        fullPath: dirURL.path,
+                        totalBytes: walkResult.totalBytes,
+                        allocatedBytes: walkResult.allocatedBytes,
+                        fileCount: walkResult.files.count,
+                        files: walkResult.files,
+                        symlinks: walkResult.symlinks,
+                        modifiedAt: walkResult.latestModified,
+                        accessedAt: walkResult.latestAccessed,
+                        metadata: meta,
+                        installStatus: .unknown,
+                        hasIncompleteFiles: walkResult.hasIncomplete
+                    ))
+                }
+                return
+            }
+
+            // Otherwise check individual files and recurse into subdirectories
+            for item in entries {
+                let name = item.lastPathComponent
+                if PathHelpers.isIgnoredSystemFile(name: name) || PathHelpers.isSymlink(at: item) { continue }
+
+                if PathHelpers.isDirectory(at: item) {
+                    // Skip macOS app bundles, git repos, node_modules, build dirs
+                    let skipDirs: Set<String> = ["node_modules", ".git", ".build", "DerivedData", "Library"]
+                    if name.hasSuffix(".app") || skipDirs.contains(name) { continue }
+                    if name.hasSuffix(".mlmodelc") {
+                        let walkResult = try PathHelpers.walkDirectory(rootURL: item)
+                        if walkResult.totalBytes >= minimumSingleFileBytes {
+                            let rel = PathHelpers.relativePath(of: item, under: rootURL)
+                            let meta = ModelMetadata(format: "CoreML", category: "Stray Model", sourceHost: env.hostName)
+                            found.append(LocalModel(
+                                providerId: .stray,
+                                displayName: name,
+                                rootPath: rootURL.path,
+                                relativePath: rel,
+                                fullPath: item.path,
+                                totalBytes: walkResult.totalBytes,
+                                allocatedBytes: walkResult.allocatedBytes,
+                                fileCount: walkResult.files.count,
+                                files: walkResult.files,
+                                modifiedAt: walkResult.latestModified,
+                                accessedAt: walkResult.latestAccessed,
+                                metadata: meta,
+                                installStatus: .unknown
+                            ))
+                        }
+                        continue
+                    }
+                    try walk(item, depth: depth + 1)
+                } else if isModelWeightFile(name) {
+                    let attrs = PathHelpers.fileAttributes(at: item)
+                    guard attrs.size >= minimumSingleFileBytes else { continue }
+                    let rel = PathHelpers.relativePath(of: item, under: rootURL)
+                    let rec = ModelFileRecord(
+                        relativePath: name,
+                        absolutePath: item.path,
+                        sizeBytes: attrs.size,
+                        allocatedBytes: attrs.allocated,
+                        modifiedAt: attrs.modified,
+                        accessedAt: attrs.accessed
+                    )
+                    let meta = MetadataSniffer.sniff(
+                        name: name,
+                        files: [rec],
+                        defaultCategory: "Stray Model",
+                        hostName: env.hostName
+                    )
+                    found.append(LocalModel(
+                        providerId: .stray,
+                        displayName: name,
+                        rootPath: rootURL.path,
+                        relativePath: rel,
+                        fullPath: item.path,
+                        totalBytes: attrs.size,
+                        allocatedBytes: attrs.allocated,
+                        fileCount: 1,
+                        files: [rec],
+                        modifiedAt: attrs.modified,
+                        accessedAt: attrs.accessed,
+                        metadata: meta,
+                        installStatus: .unknown
+                    ))
+                }
+            }
+        }
+
+        try walk(rootURL, depth: 0)
+        return found
+    }
+
+    private func isInsideClaimedRoot(_ canonicalPath: String) -> Bool {
+        for claimed in claimedRoots {
+            if canonicalPath == claimed || canonicalPath.hasPrefix(claimed + "/") {
+                return true
+            }
+        }
+        return false
+    }
+}
