@@ -76,6 +76,13 @@ public struct HuggingFaceProvider: ModelProvider {
                 meta.shardCount = meta.shardCount ?? symlinkMeta.shardCount
             }
 
+            let isStub = Self.isMetadataOnlyStub(
+                modelURL: entryURL,
+                files: walk.files,
+                symlinks: walk.symlinks,
+                totalBytes: walk.totalBytes
+            )
+
             models.append(LocalModel(
                 providerId: .huggingFace,
                 displayName: displayName,
@@ -93,11 +100,55 @@ public struct HuggingFaceProvider: ModelProvider {
                 accessedAt: walk.latestAccessed,
                 metadata: meta,
                 installStatus: installStatus,
-                hasIncompleteFiles: walk.hasIncomplete
+                hasIncompleteFiles: walk.hasIncomplete,
+                isMetadataStub: isStub
             ))
         }
 
         return models
+    }
+
+    /// Identifies tiny Hugging Face cache entries (e.g. refs/main + config.json + .no_exist markers or dangling symlinks)
+    /// that contain no actual model weights. Any entry >= 5 MB is never classified as a stub.
+    public static func isMetadataOnlyStub(
+        modelURL: URL,
+        files: [ModelFileRecord],
+        symlinks: [SymlinkRecord],
+        totalBytes: Int64
+    ) -> Bool {
+        // Safety backstop: never hide anything >= 5 MB as a metadata stub
+        if totalBytes >= 5 * 1024 * 1024 {
+            return false
+        }
+
+        let fm = FileManager.default
+        let minRealWeightBytes: Int64 = 1024
+
+        // Check regular weight files (excluding .no_exist/ negative-cache markers)
+        for file in files {
+            if file.relativePath.hasPrefix(".no_exist/") { continue }
+            let fileName = URL(fileURLWithPath: file.relativePath).lastPathComponent
+            if isModelWeightOrIncompleteWeightFile(fileName) && file.sizeBytes >= minRealWeightBytes {
+                return false
+            }
+        }
+
+        // Check snapshot symlinks pointing to real non-empty blob weights
+        for sym in symlinks {
+            if sym.linkPath.hasPrefix(".no_exist/") { continue }
+            let linkName = URL(fileURLWithPath: sym.linkPath).lastPathComponent
+            guard isModelWeightOrIncompleteWeightFile(linkName) else { continue }
+            let linkURL = modelURL.appendingPathComponent(sym.linkPath)
+            let resolvedURL = linkURL.resolvingSymlinksInPath()
+            if fm.fileExists(atPath: resolvedURL.path) {
+                let attrs = PathHelpers.fileAttributes(at: resolvedURL)
+                if attrs.size >= minRealWeightBytes {
+                    return false
+                }
+            }
+        }
+
+        return true
     }
 
     public static func parseRepoDisplayName(_ folderName: String) -> String {

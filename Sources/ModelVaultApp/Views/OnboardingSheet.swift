@@ -75,7 +75,7 @@ struct OnboardingSheet: View {
                         .font(.callout)
                 }
             } else {
-                Text("Found **\(state.allEntries.count) model(s)** using **\(ByteFormatting.format(state.totalLocalModelBytes))** on your Mac.")
+                Text("Found **\(state.nonStubEntries.count) model(s)** using **\(ByteFormatting.format(state.totalLocalModelBytes))** on your Mac.")
                     .font(.callout)
 
                 if state.orphanedLocalBytes > 0 {

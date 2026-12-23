@@ -3,6 +3,7 @@ import ModelVaultCore
 
 struct ModelListView: View {
     @Environment(AppState.self) private var state
+    @State private var confirmTrashAllStubs = false
 
     var body: some View {
         @Bindable var bindableState = state
@@ -13,12 +14,30 @@ struct ModelListView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(state.selectedSection.title)
                         .font(.title3.weight(.semibold))
-                    Text("\(state.filteredEntries.count) model(s)")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    HStack(spacing: 6) {
+                        Text("\(state.filteredEntries.count) model(s)")
+                        if state.selectedSection != .metadataStubs && !state.showMetadataStubs && !state.metadataStubEntries.isEmpty {
+                            Text("• \(state.metadataStubEntries.count) metadata stub(s) hidden")
+                        }
+                    }
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
                 }
 
                 Spacer()
+
+                if state.selectedSection == .metadataStubs && !state.metadataStubEntries.isEmpty {
+                    Button(role: .destructive) {
+                        confirmTrashAllStubs = true
+                    } label: {
+                        Label("Move All Stubs to Trash…", systemImage: "trash")
+                    }
+                    .controlSize(.small)
+                } else if !state.metadataStubEntries.isEmpty {
+                    Toggle("Show Stubs (\(state.metadataStubEntries.count))", isOn: $bindableState.showMetadataStubs)
+                        .toggleStyle(.button)
+                        .controlSize(.small)
+                }
 
                 Toggle("> 10 GB", isOn: $bindableState.onlyLargeModels)
                     .toggleStyle(.button)
@@ -35,6 +54,18 @@ struct ModelListView: View {
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 10)
+            .confirmationDialog(
+                "Move \(state.metadataStubEntries.count) Metadata Stub(s) to Trash?",
+                isPresented: $confirmTrashAllStubs,
+                titleVisibility: .visible
+            ) {
+                Button("Move \(state.metadataStubEntries.count) Stub(s) to Trash", role: .destructive) {
+                    state.trashMetadataStubs(state.metadataStubEntries)
+                }
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("These tiny Hugging Face cache entries contain only metadata/config files and no model weights. They will be moved safely to macOS Trash.")
+            }
 
             Divider()
 
@@ -155,6 +186,9 @@ private struct ModelRowView: View {
                     }
                     if let cat = entry.metadata.category, entry.providerId == .comfyUI {
                         pill(cat, color: .teal)
+                    }
+                    if entry.isMetadataStub {
+                        pill("Metadata Stub", color: .secondary)
                     }
                     if entry.isOrphaned {
                         pill("App Not Installed", color: .orange)

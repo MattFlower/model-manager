@@ -36,7 +36,7 @@ struct ModelVaultCLI {
         modelvault-cli — Local AI Model Discovery & Safe Cold-Archive CLI
 
         Usage:
-          modelvault-cli scan [--json] [--stray <dir>] [--custom <dir>]
+          modelvault-cli scan [--json] [--include-stubs] [--stray <dir>] [--custom <dir>]
           modelvault-cli vault-status --vault <path>
           modelvault-cli verify --vault <path>
         """)
@@ -44,6 +44,7 @@ struct ModelVaultCLI {
 
     static func runScan(args: [String]) async throws {
         var asJSON = false
+        var includeStubs = false
         var strayDirs: [String] = []
         var customDirs: [String] = []
         var i = 0
@@ -51,6 +52,8 @@ struct ModelVaultCLI {
             switch args[i] {
             case "--json":
                 asJSON = true
+            case "--include-stubs":
+                includeStubs = true
             case "--stray" where i + 1 < args.count:
                 i += 1
                 strayDirs.append(args[i])
@@ -70,24 +73,32 @@ struct ModelVaultCLI {
             includeStrayScanIn: strayDirs
         )
 
+        let stubModels = scan.models.filter(\.isMetadataStub)
+        let visibleModels = includeStubs ? scan.models : scan.models.filter { !$0.isMetadataStub }
+
         if asJSON {
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
             encoder.dateEncodingStrategy = .iso8601
-            let data = try encoder.encode(scan.models)
+            let data = try encoder.encode(visibleModels)
             print(String(data: data, encoding: .utf8) ?? "[]")
             return
         }
 
-        print("Discovered \(scan.models.count) local model(s) across \(scan.roots.count) root(s)")
-        print("Total local disk usage: \(ByteFormatting.format(scan.totalLocalAllocatedBytes))\n")
+        print("Discovered \(visibleModels.count) local model(s) across \(scan.roots.count) root(s)")
+        print("Total local disk usage: \(ByteFormatting.format(scan.totalLocalAllocatedBytes))")
+        if !includeStubs && !stubModels.isEmpty {
+            let stubBytes = stubModels.reduce(Int64(0)) { $0 + $1.allocatedBytes }
+            print("Hidden \(stubModels.count) Hugging Face metadata stub(s) (\(ByteFormatting.format(stubBytes))); pass --include-stubs to show them.")
+        }
+        print("")
 
-        if scan.models.isEmpty {
+        if visibleModels.isEmpty {
             print("No local models found in standard locations.")
             return
         }
 
-        let grouped = Dictionary(grouping: scan.models, by: \.providerId)
+        let grouped = Dictionary(grouping: visibleModels, by: \.providerId)
         for providerId in ProviderID.allCases {
             guard let items = grouped[providerId], !items.isEmpty else { continue }
             let status = scan.installStatuses[providerId] ?? .unknown

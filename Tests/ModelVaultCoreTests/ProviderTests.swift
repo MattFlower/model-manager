@@ -109,4 +109,36 @@ struct ProviderTests {
         #expect(strays[0].fileCount == 3)
         #expect(strays[0].providerId == .stray)
     }
+
+    @Test("Identifies Hugging Face metadata-only stubs (config-only, .no_exist, dangling symlinks) without hiding real weights")
+    func detectsHuggingFaceMetadataStubs() async throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+
+        // 1. Real model with valid resolved 64KB safetensors weight blob
+        try sandbox.createHuggingFaceModel(org: "meta-llama", repo: "Real-Model-8B")
+
+        // 2. Classic 8 KB metadata-only stub (refs/main + config.json blob)
+        try sandbox.writeFile(".cache/huggingface/hub/models--mlx-community--Qwen4-Stub/refs/main", data: Data("rev1\n".utf8))
+        try sandbox.writeFile(".cache/huggingface/hub/models--mlx-community--Qwen4-Stub/blobs/cfg123", data: Data("{\"model_type\":\"qwen\"}".utf8))
+
+        // 3. Stub with 0-byte .no_exist/*.gguf marker AND dangling .gguf symlink
+        let ggufStub = sandbox.homeURL.appendingPathComponent(".cache/huggingface/hub/models--AtomicChat--FLUX-GGUF-Stub", isDirectory: true)
+        try sandbox.writeFile(".cache/huggingface/hub/models--AtomicChat--FLUX-GGUF-Stub/refs/main", data: Data("rev2\n".utf8))
+        try sandbox.writeFile(".cache/huggingface/hub/models--AtomicChat--FLUX-GGUF-Stub/.no_exist/rev2/model-Q6_K.gguf", data: Data())
+        let snapDir = ggufStub.appendingPathComponent("snapshots/rev2", isDirectory: true)
+        try FileManager.default.createDirectory(at: snapDir, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(
+            atPath: snapDir.appendingPathComponent("dangling-Q8_0.gguf").path,
+            withDestinationPath: "../../blobs/missing-blob"
+        )
+
+        let registry = ProviderRegistry()
+        let result = await registry.scanAll(env: sandbox.environment())
+        let byName = Dictionary(uniqueKeysWithValues: result.models.map { ($0.displayName, $0) })
+
+        #expect(byName["meta-llama/Real-Model-8B"]?.isMetadataStub == false)
+        #expect(byName["mlx-community/Qwen4-Stub"]?.isMetadataStub == true)
+        #expect(byName["AtomicChat/FLUX-GGUF-Stub"]?.isMetadataStub == true)
+    }
 }

@@ -9,6 +9,7 @@ public enum SidebarSection: Hashable, Identifiable {
     case archivedOnly
     case bothLocations
     case orphaned
+    case metadataStubs
     case provider(ProviderID)
 
     public var id: String {
@@ -18,6 +19,7 @@ public enum SidebarSection: Hashable, Identifiable {
         case .archivedOnly: return "archived"
         case .bothLocations: return "both"
         case .orphaned: return "orphaned"
+        case .metadataStubs: return "metadata-stubs"
         case .provider(let p): return "provider:\(p.rawValue)"
         }
     }
@@ -29,6 +31,7 @@ public enum SidebarSection: Hashable, Identifiable {
         case .archivedOnly: return "Archived on Share"
         case .bothLocations: return "On Mac + Archived"
         case .orphaned: return "Orphaned / Uninstalled"
+        case .metadataStubs: return "Metadata Stubs"
         case .provider(let p): return p.displayName
         }
     }
@@ -79,6 +82,7 @@ public final class AppState {
     public var selectedEntryIDs: Set<String> = []
     public var searchText: String = ""
     public var onlyLargeModels: Bool = false // > 10 GB
+    public var showMetadataStubs: Bool = false
     public var sortOrder: ModelSortOrder = .sizeDescending
     public var showInspector: Bool = true
 
@@ -149,22 +153,40 @@ public final class AppState {
         }
     }
 
+    public var metadataStubEntries: [CatalogEntry] {
+        allEntries.filter { $0.isMetadataStub && $0.archive == nil }
+    }
+
+    public var nonStubEntries: [CatalogEntry] {
+        allEntries.filter { !($0.isMetadataStub && $0.archive == nil) }
+    }
+
     public var filteredEntries: [CatalogEntry] {
         var list = allEntries
 
         switch selectedSection {
         case .allModels:
-            break
+            if !showMetadataStubs {
+                list = list.filter { !($0.isMetadataStub && $0.archive == nil) }
+            }
         case .localOnly:
             list = list.filter { $0.local != nil }
+            if !showMetadataStubs {
+                list = list.filter { !($0.isMetadataStub && $0.archive == nil) }
+            }
         case .archivedOnly:
             list = list.filter { $0.state == .archivedOnly }
         case .bothLocations:
             list = list.filter { $0.state == .both }
         case .orphaned:
-            list = list.filter { $0.isOrphaned }
+            list = list.filter { $0.isOrphaned && !($0.isMetadataStub && $0.archive == nil) }
+        case .metadataStubs:
+            list = list.filter { $0.isMetadataStub && $0.archive == nil }
         case .provider(let providerId):
             list = list.filter { $0.providerId == providerId }
+            if !showMetadataStubs {
+                list = list.filter { !($0.isMetadataStub && $0.archive == nil) }
+            }
         }
 
         if onlyLargeModels {
@@ -607,6 +629,48 @@ public final class AppState {
             bannerMessage = "Cleaned temporary staging folder \(jobId.prefix(8))."
         } catch {
             errorAlertMessage = error.localizedDescription
+        }
+    }
+
+    /// Moves local metadata-only Hugging Face cache stubs (zero model weights) to macOS Trash.
+    public func trashMetadataStubs(_ entries: [CatalogEntry]) {
+        let validStubs = entries.filter { $0.isMetadataStub && $0.archive == nil && $0.local != nil }
+        guard !validStubs.isEmpty else { return }
+
+        Task {
+            var trashedCount = 0
+            var failures: [String] = []
+            for entry in validStubs {
+                guard let local = entry.local else { continue }
+                let url = URL(fileURLWithPath: local.fullPath)
+                do {
+                    if FileManager.default.fileExists(atPath: url.path) {
+                        try FileManager.default.trashItem(at: url, resultingItemURL: nil)
+                        trashedCount += 1
+                    }
+                    if let db = database {
+                        try? await db.appendAudit(AuditRecord(
+                            action: "trash_stub",
+                            modelName: entry.displayName,
+                            providerId: entry.providerId.rawValue,
+                            bytesTransferred: 0,
+                            bytesReclaimed: 0,
+                            status: "completed",
+                            detail: "Moved metadata-only cache stub to macOS Trash"
+                        ))
+                    }
+                } catch {
+                    failures.append("\(entry.displayName): \(error.localizedDescription)")
+                }
+            }
+
+            selectedEntryIDs.subtract(validStubs.map(\.id))
+            await refreshAll()
+            if !failures.isEmpty {
+                errorAlertMessage = failures.joined(separator: "\n")
+            } else if trashedCount > 0 {
+                bannerMessage = "Moved \(trashedCount) metadata stub(s) to macOS Trash."
+            }
         }
     }
 

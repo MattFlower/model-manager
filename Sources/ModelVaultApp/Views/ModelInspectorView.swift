@@ -58,6 +58,16 @@ struct ModelInspectorView: View {
                 }
             }
 
+            if entry.isMetadataStub {
+                Label("Metadata-only Hugging Face cache stub (no model weights). Safe to ignore or move to Trash.", systemImage: "doc.text.magnifyingglass")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .padding(8)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(.secondary.opacity(0.12))
+                    .clipShape(RoundedRectangle(cornerRadius: 6))
+            }
+
             if entry.isOrphaned {
                 Label("Owning app does not appear installed — safe candidate for offloading.", systemImage: "exclamationmark.triangle.fill")
                     .font(.caption)
@@ -82,6 +92,15 @@ struct ModelInspectorView: View {
 
     private func actionsSection(_ entry: CatalogEntry) -> some View {
         VStack(spacing: 8) {
+            if entry.isMetadataStub && entry.archive == nil && entry.local != nil {
+                Button(role: .destructive) {
+                    state.trashMetadataStubs([entry])
+                } label: {
+                    Label("Move Metadata Stub to Trash", systemImage: "trash")
+                        .frame(maxWidth: .infinity)
+                }
+            }
+
             if entry.local != nil {
                 Button {
                     state.prepareArchive(entries: [entry])

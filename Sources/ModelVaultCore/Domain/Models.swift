@@ -248,6 +248,8 @@ public struct LocalModel: Codable, Sendable, Hashable, Identifiable {
     public var installStatus: AppInstallStatus
     public var secondaryProviders: [ProviderID]
     public var hasIncompleteFiles: Bool
+    /// True for tiny cache entries (e.g. Hugging Face metadata/config/.no_exist stubs) that contain no actual model weights.
+    public var isMetadataStub: Bool
 
     public var isOrphaned: Bool {
         installStatus == .notInstalled || providerId == .stray
@@ -273,7 +275,8 @@ public struct LocalModel: Codable, Sendable, Hashable, Identifiable {
         metadata: ModelMetadata = ModelMetadata(),
         installStatus: AppInstallStatus = .unknown,
         secondaryProviders: [ProviderID] = [],
-        hasIncompleteFiles: Bool = false
+        hasIncompleteFiles: Bool = false,
+        isMetadataStub: Bool = false
     ) {
         let normalizedRoot = PathHelpers.abbreviateHome(rootPath)
         self.id = id ?? "\(providerId.rawValue):\(normalizedRoot):\(relativePath)"
@@ -296,6 +299,7 @@ public struct LocalModel: Codable, Sendable, Hashable, Identifiable {
         self.installStatus = installStatus
         self.secondaryProviders = secondaryProviders
         self.hasIncompleteFiles = hasIncompleteFiles
+        self.isMetadataStub = isMetadataStub
     }
 }
 
@@ -381,6 +385,7 @@ public struct CatalogEntry: Sendable, Hashable, Identifiable {
     public var sizeInArchive: Int64 { archive?.totalBytes ?? 0 }
     public var displaySize: Int64 { local?.allocatedBytes ?? archive?.totalBytes ?? 0 }
     public var isOrphaned: Bool { local?.isOrphaned ?? false }
+    public var isMetadataStub: Bool { local?.isMetadataStub ?? false }
     public var metadata: ModelMetadata { local?.metadata ?? archive?.metadata ?? ModelMetadata() }
     public var lastActivityDate: Date? {
         local?.accessedAt ?? local?.modifiedAt ?? archive?.archivedAt

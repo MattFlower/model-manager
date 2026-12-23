@@ -111,13 +111,13 @@ struct ContentView: View {
                     sidebarRow(
                         section: .allModels,
                         icon: "square.grid.2x2",
-                        count: state.allEntries.count,
+                        count: state.showMetadataStubs ? state.allEntries.count : state.nonStubEntries.count,
                         bytes: nil
                     )
                     sidebarRow(
                         section: .localOnly,
                         icon: "laptopcomputer",
-                        count: state.allEntries.filter { $0.local != nil }.count,
+                        count: (state.showMetadataStubs ? state.allEntries : state.nonStubEntries).filter { $0.local != nil }.count,
                         bytes: state.totalLocalModelBytes
                     )
                     sidebarRow(
@@ -135,10 +135,19 @@ struct ContentView: View {
                     sidebarRow(
                         section: .orphaned,
                         icon: "exclamationmark.triangle",
-                        count: state.allEntries.filter { $0.isOrphaned }.count,
+                        count: state.nonStubEntries.filter { $0.isOrphaned }.count,
                         bytes: state.orphanedLocalBytes > 0 ? state.orphanedLocalBytes : nil,
                         accent: .orange
                     )
+                    if !state.metadataStubEntries.isEmpty {
+                        sidebarRow(
+                            section: .metadataStubs,
+                            icon: "doc.text.magnifyingglass",
+                            count: state.metadataStubEntries.count,
+                            bytes: nil,
+                            accent: .secondary
+                        )
+                    }
                 }
 
                 Section("Providers") {
