@@ -25,7 +25,10 @@ let package = Package(
         ),
         .executableTarget(
             name: "ModelVaultApp",
-            dependencies: ["ModelVaultCore"]
+            dependencies: ["ModelVaultCore"],
+            resources: [
+                .copy("Resources/AppIcon.icns")
+            ]
         ),
         .testTarget(
             name: "ModelVaultCoreTests",

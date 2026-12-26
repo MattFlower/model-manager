@@ -12,9 +12,16 @@ struct OnboardingSheet: View {
 
         VStack(alignment: .leading, spacing: 18) {
             HStack(spacing: 12) {
-                Image(systemName: "externaldrive.badge.checkmark")
-                    .font(.largeTitle)
-                    .foregroundStyle(Color.accentColor)
+                if let appIcon = AppIcon.image {
+                    Image(nsImage: appIcon)
+                        .resizable()
+                        .interpolation(.high)
+                        .frame(width: 52, height: 52)
+                } else {
+                    Image(systemName: "externaldrive.badge.checkmark")
+                        .font(.largeTitle)
+                        .foregroundStyle(Color.accentColor)
+                }
                 VStack(alignment: .leading, spacing: 2) {
                     Text("Welcome to ModelVault")
                         .font(.title2.weight(.bold))

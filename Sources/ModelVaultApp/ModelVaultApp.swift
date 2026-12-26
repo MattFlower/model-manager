@@ -1,9 +1,30 @@
 import SwiftUI
+import AppKit
 import ModelVaultCore
+
+enum AppIcon {
+    static var image: NSImage? {
+        if let url = Bundle.main.url(forResource: "AppIcon", withExtension: "icns"),
+           let image = NSImage(contentsOf: url) {
+            return image
+        }
+        if let url = Bundle.module.url(forResource: "AppIcon", withExtension: "icns"),
+           let image = NSImage(contentsOf: url) {
+            return image
+        }
+        return nil
+    }
+}
 
 @main
 struct ModelVaultApp: App {
     @State private var appState = AppState()
+
+    init() {
+        if let icon = AppIcon.image {
+            NSApplication.shared.applicationIconImage = icon
+        }
+    }
 
     var body: some Scene {
         WindowGroup("ModelVault") {
