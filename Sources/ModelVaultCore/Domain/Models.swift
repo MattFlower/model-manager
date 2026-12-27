@@ -359,6 +359,41 @@ public struct ArchiveManifest: Codable, Sendable, Hashable, Identifiable {
         self.ollamaBlobDigests = ollamaBlobDigests
         self.isSingleFile = isSingleFile
     }
+
+    /// True if this Hugging Face archive holds only a link to some of its files. A restored copy then works only where
+    /// those files still exist. Older versions archived every repo with weights in the shared store this way.
+    public var isIncomplete: Bool { !linksToUnarchivedFiles.isEmpty }
+
+    /// The links of a Hugging Face archive that lead out of the repo folder, to files the archive doesn't hold.
+    public var linksToUnarchivedFiles: [SymlinkRecord] {
+        unarchivedFiles(inRoot: PathHelpers.expandTilde(originalRoot)).map(\.link)
+    }
+
+    /// True if restoring this incomplete archive and archiving it again saves the missing files. Only links from `blobs/`
+    /// to the shared store, which is what Hugging Face creates, are archived as files.
+    public var isFixedByArchivingAgain: Bool {
+        let hubPath = PathHelpers.expandTilde(originalRoot)
+        return isIncomplete && unarchivedFiles(inRoot: hubPath).allSatisfy { link, path in
+            link.linkPath.hasPrefix("blobs/") && HuggingFaceSharedBlobStore.isStoreFile(path, hubPath: hubPath)
+        }
+    }
+
+    /// `linksToUnarchivedFiles` with the path each link leads to when the repo folder is in `root`.
+    func unarchivedFiles(inRoot root: String) -> [(link: SymlinkRecord, path: String)] {
+        guard providerId == .huggingFace else { return [] }
+        // The repo folder may not exist here, so ".." can only be resolved by name.
+        func resolve(_ path: String) -> [Substring] {
+            path.split(separator: "/").reduce(into: []) { parts, part in
+                if part == ".." { _ = parts.popLast() } else if part != "." { parts.append(part) }
+            }
+        }
+        let repoPath = root + "/" + originalRelativePath
+        let repo = resolve(repoPath)
+        return symlinks.compactMap { link in
+            let target = resolve(link.target.hasPrefix("/") ? link.target : "\(repoPath)/\(link.linkPath)/../\(link.target)")
+            return target.starts(with: repo) ? nil : (link, "/" + target.joined(separator: "/"))
+        }
+    }
 }
 
 /// Unified UI/CLI item combining a local model, an archived manifest, or both.

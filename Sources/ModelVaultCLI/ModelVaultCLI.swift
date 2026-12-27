@@ -143,6 +143,15 @@ struct ModelVaultCLI {
         if !stale.isEmpty {
             print("Stale staging directories: \(stale.count)")
         }
+        let incomplete = index.manifests.filter(\.isIncomplete)
+        if !incomplete.isEmpty {
+            print("Incomplete archives: \(incomplete.count)")
+            for manifest in incomplete {
+                let advice = manifest.isFixedByArchivingAgain
+                    ? " Restore it on a Mac that still has those files, then archive it again." : ""
+                print("  [WARN] \(sanitizeSingleLine(manifest.displayName)): holds only links to \(manifest.linksToUnarchivedFiles.count) of its files.\(advice)")
+            }
+        }
         if !index.corruptFiles.isEmpty {
             fputs("Corrupt/unreadable index files: \(index.corruptFiles.count)\n", stderr)
             for item in index.corruptFiles {

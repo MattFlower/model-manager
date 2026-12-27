@@ -362,10 +362,11 @@ public final class ProviderRegistry: Sendable {
     }
 
     /// Computes exact reclaimable bytes for a batch of selected models (crucial when several Ollama tags or
-    /// Hugging Face repos share blobs).
+    /// Hugging Face repos share blobs). Hugging Face shared blobs in `keptBlobPaths` stay whatever their reference count.
     public static func computeBatchReclaimableBytes(
         selected: [LocalModel],
-        sharedBlobRefCounts: [String: Int]
+        sharedBlobRefCounts: [String: Int],
+        keptBlobPaths: Set<String> = []
     ) -> (reclaimableBytes: Int64, remainingSharedBytes: Int64) {
         var reclaimable: Int64 = 0
         var stillShared: Int64 = 0
@@ -390,8 +391,8 @@ public final class ProviderRegistry: Sendable {
                 }
             } else {
                 reclaimable += model.allocatedBytes
-                for file in model.files where file.isSharedBlob {
-                    guard let path = file.absolutePath else { continue }
+                for file in model.files {
+                    guard let path = file.absolutePath, file.isSharedBlob || keptBlobPaths.contains(path) else { continue }
                     reclaimable -= file.allocatedBytes
                     blobAllocatedSize[path] = max(blobAllocatedSize[path] ?? 0, file.allocatedBytes)
                     selectedBlobUses[path, default: 0] += 1
@@ -402,7 +403,7 @@ public final class ProviderRegistry: Sendable {
         for (digest, usedBySelection) in selectedBlobUses {
             let totalRefs = sharedBlobRefCounts[digest] ?? usedBySelection
             let size = blobAllocatedSize[digest] ?? 0
-            if usedBySelection >= totalRefs {
+            if usedBySelection >= totalRefs && !keptBlobPaths.contains(digest) {
                 reclaimable += size
             } else {
                 stillShared += size

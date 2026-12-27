@@ -79,15 +79,30 @@ struct ModelInspectorView: View {
             }
 
             if entry.local?.hasIncompleteFiles == true {
-                Label("Contains incomplete or missing files.", systemImage: "exclamationmark.octagon.fill")
-                    .font(.caption)
-                    .foregroundStyle(.red)
-                    .padding(8)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(.red.opacity(0.12))
-                    .clipShape(RoundedRectangle(cornerRadius: 6))
+                problemLabel("Contains incomplete or missing files.")
+            }
+
+            if let archive = entry.archive, archive.isIncomplete {
+                problemLabel("The archive holds only links to some of this model's files.\(repairAdvice(for: archive, hasLocalCopy: entry.local != nil))")
             }
         }
+    }
+
+    private func repairAdvice(for archive: ArchiveManifest, hasLocalCopy: Bool) -> String {
+        guard archive.isFixedByArchivingAgain else { return "" }
+        return hasLocalCopy
+            ? " Archive the model again to replace it."
+            : " Restore it on a Mac that still has those files, then archive it again."
+    }
+
+    private func problemLabel(_ text: String) -> some View {
+        Label(text, systemImage: "exclamationmark.octagon.fill")
+            .font(.caption)
+            .foregroundStyle(.red)
+            .padding(8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(.red.opacity(0.12))
+            .clipShape(RoundedRectangle(cornerRadius: 6))
     }
 
     private func actionsSection(_ entry: CatalogEntry) -> some View {

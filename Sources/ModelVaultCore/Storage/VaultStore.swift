@@ -46,6 +46,14 @@ public struct VaultIndexLoadResult: Sendable {
         self.manifests = manifests
         self.corruptFiles = corruptFiles
     }
+
+    /// All manifests. Throws if any of them couldn't be read, for callers that must not overlook an archive.
+    func everyManifest() throws -> [ArchiveManifest] {
+        if let bad = corruptFiles.first {
+            throw VaultStoreError.invalidManifest("\(bad.fileName): \(bad.errorDescription)")
+        }
+        return manifests
+    }
 }
 
 public enum VaultStoreError: Error, LocalizedError {
@@ -167,6 +175,10 @@ public struct VaultStore: Sendable {
     /// Loads valid manifests from `index/`. Throws if the vault is missing or not initialized.
     public func loadAllManifests() throws -> [ArchiveManifest] {
         try loadManifestIndex().manifests
+    }
+
+    func loadEveryManifest() throws -> [ArchiveManifest] {
+        try loadManifestIndex().everyManifest()
     }
 
     public func indexFileURL(for archiveId: String) -> URL {

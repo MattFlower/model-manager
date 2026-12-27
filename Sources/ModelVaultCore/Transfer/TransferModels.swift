@@ -222,6 +222,7 @@ public enum TransferError: Error, LocalizedError {
     case sizeMismatch(file: String, expected: Int64, actual: Int64)
     case uncachedVerificationUnavailable(file: String)
     case localContentChanged(model: String, detail: String)
+    case archiveIncomplete(model: String)
     case ioFailure(path: String, underlying: String)
     case cancelled
 
@@ -243,6 +244,8 @@ public enum TransferError: Error, LocalizedError {
             return "Could not enable F_NOCACHE uncached verification for \(file). Local copy was NOT touched."
         case .localContentChanged(let model, let detail):
             return "Local files for \(model) changed since scanning/archiving (\(detail)). Local copy was NOT deleted to prevent data loss."
+        case .archiveIncomplete(let model):
+            return "The archive of \(model) holds only links to some of its files, so it can't stand in for the local copy. Local copy was NOT deleted."
         case .ioFailure(let path, let underlying):
             return "I/O error on \(path): \(underlying)"
         case .cancelled:

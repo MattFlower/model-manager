@@ -196,6 +196,9 @@ private struct ModelRowView: View {
                     if entry.local?.hasIncompleteFiles == true {
                         pill("Incomplete", color: .red)
                     }
+                    if entry.archive?.isIncomplete == true {
+                        pill("Archive Incomplete", color: .red)
+                    }
                 }
 
                 HStack(spacing: 8) {
