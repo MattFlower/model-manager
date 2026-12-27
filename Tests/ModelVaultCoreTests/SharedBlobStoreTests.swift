@@ -87,6 +87,35 @@ struct SharedBlobStoreTests {
             return try await engine.freeLocalSpaceIfArchived(model: model, manifest: manifest)
         }
 
+        /// Saves an archive like versions before shared-store support did: with the repo's links, but not the stored files
+        /// they lead to. `links` replaces the repo's own links.
+        @discardableResult
+        func archiveLinksOnly(_ model: LocalModel, links: [SymlinkRecord]? = nil) throws -> ArchiveManifest {
+            try vault.ensureInitialized()
+            let walk = try PathHelpers.walkDirectory(rootURL: URL(fileURLWithPath: model.fullPath))
+            let manifest = ArchiveManifest(
+                archiveId: UUID().uuidString.lowercased(),
+                modelKey: model.id,
+                providerId: .huggingFace,
+                displayName: model.displayName,
+                metadata: model.metadata,
+                originalRoot: PathHelpers.abbreviateHome(model.rootPath),
+                originalRelativePath: model.relativePath,
+                archiveFolderRelativePath: "archives/huggingface/old-\(model.relativePath)",
+                archivedAt: Date(timeIntervalSince1970: 1_700_000_000),
+                totalBytes: walk.totalBytes,
+                files: walk.files,
+                symlinks: links ?? walk.symlinks
+            )
+            for file in walk.files {
+                let copy = vault.payloadDirectoryURL(for: manifest).appendingPathComponent(file.relativePath)
+                try FileManager.default.createDirectory(at: copy.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try FileManager.default.copyItem(atPath: try #require(file.absolutePath), toPath: copy.path)
+            }
+            try vault.writeManifestAtomically(manifest)
+            return manifest
+        }
+
         func snapshotContents(_ repo: String) throws -> Data {
             try Data(contentsOf: hub.appendingPathComponent("models--org--\(repo)/snapshots/rev1/model-Q8_0.gguf"))
         }
@@ -431,5 +460,262 @@ struct SharedBlobStoreTests {
         #expect(model.hasIncompleteFiles)
         #expect(model.isMetadataStub)
         #expect(model.symlinks.count == 2)
+    }
+
+    // MARK: - Archives that hold only links to their weights (MM-2)
+
+    private static let etag = SyntheticSandbox.sha256Hex(weights)
+
+    @Test("Cleanup keeps a stored file that a links-only archive needs, so that archive can still be restored")
+    func cleanupKeepsBlobNeededByArchive() async throws {
+        let fixture = try Fixture(repos: ["A", "B"])
+        defer { fixture.sandbox.cleanup() }
+        let models = await fixture.scan().models.sorted { $0.displayName < $1.displayName }
+        try #require(models.count == 2)
+        let oldArchive = try fixture.archiveLinksOnly(models[0])
+        try FileManager.default.removeItem(atPath: models[0].fullPath)
+
+        let scan = await fixture.scan()
+        let model = try #require(scan.models.first)
+        let report = await fixture.engine.preflightArchive(
+            models: [model], sharedBlobRefCounts: scan.sharedBlobRefCounts, options: fixture.options, checkProcesses: false
+        )
+        let blobBytes = PathHelpers.fileAttributes(at: fixture.storeBlob).allocated
+        #expect(report.warnings.contains { $0.severity == .warning && $0.title.contains("org/A") })
+        #expect(report.sharedLocalBytesRetained == blobBytes)
+        #expect(report.reclaimableLocalBytes == model.allocatedBytes - blobBytes)
+
+        #expect(try await fixture.freeLocalCopy(of: model) == report.reclaimableLocalBytes)
+        #expect(!FileManager.default.fileExists(atPath: model.fullPath))
+        #expect(fixture.storeBlobExists)
+
+        _ = try await fixture.engine.restore(manifest: oldArchive, options: fixture.options)
+        #expect(try fixture.snapshotContents("A") == Self.weights)
+    }
+
+    @Test("An archive keeps a stored file wherever its link is and however it leads there", arguments: [
+        (link: "blobs/etag", target: "../../blobs/c3/\(xetHash)", keeps: true),
+        (link: "blobs/etag", target: "./../../models--org--A/../blobs/c3/\(xetHash)", keeps: true),
+        (link: "blobs/etag", target: "../../models--org--B/blobs/\(etag)", keeps: true),
+        (link: "snapshots/rev1/direct.gguf", target: "../../../blobs/c3/\(xetHash)", keeps: true),
+        (link: "snapshots/shard", target: "../../blobs/c3", keeps: true),
+        (link: "blobs/etag", target: "../../blobs/aa/\(String(repeating: "aa", count: 32))", keeps: false),
+        (link: "snapshots/rev1/model.gguf", target: "../../blobs/\(etag)", keeps: false),
+    ])
+    func archivedLinkKeepsBlob(link: String, target: String, keeps: Bool) async throws {
+        let fixture = try Fixture(repos: ["A", "B"])
+        defer { fixture.sandbox.cleanup() }
+        let models = await fixture.scan().models.sorted { $0.displayName < $1.displayName }
+        try #require(models.count == 2)
+        try fixture.archiveLinksOnly(models[0], links: [SymlinkRecord(linkPath: link, target: target)])
+        try FileManager.default.removeItem(atPath: models[0].fullPath)
+
+        _ = try await fixture.freeLocalCopy(of: models[1])
+        #expect(!FileManager.default.fileExists(atPath: models[1].fullPath))
+        #expect(fixture.storeBlobExists == keeps)
+    }
+
+    @Test("Cleanup keeps the stored file when an archive's index file can't be read")
+    func unreadableArchiveKeepsBlob() async throws {
+        let fixture = try Fixture(repos: ["Solo"])
+        defer { fixture.sandbox.cleanup() }
+        try fixture.vault.ensureInitialized()
+        try Data("{".utf8).write(to: fixture.vault.indexFileURL(for: "damaged"))
+
+        let scan = await fixture.scan()
+        let model = try #require(scan.models.first)
+        let report = await fixture.engine.preflightArchive(
+            models: [model], sharedBlobRefCounts: scan.sharedBlobRefCounts, options: fixture.options, checkProcesses: false
+        )
+        #expect(report.warnings.contains { $0.title == "Shared Hugging Face files will stay on Mac" })
+        #expect(try await fixture.freeLocalCopy(of: model) == report.reclaimableLocalBytes)
+        #expect(!FileManager.default.fileExists(atPath: model.fullPath))
+        #expect(fixture.storeBlobExists)
+    }
+
+    @Test("A links-only archive fails verification, can't free the local copy, and is fixed by archiving again")
+    func linksOnlyArchiveIsNotHealthy() async throws {
+        let fixture = try Fixture(repos: ["Solo"])
+        defer { fixture.sandbox.cleanup() }
+        let model = try #require(await fixture.scan().models.first)
+        let oldArchive = try fixture.archiveLinksOnly(model)
+
+        #expect(oldArchive.linksToUnarchivedFiles.map(\.linkPath) == ["blobs/\(Self.etag)"])
+        let report = try await fixture.engine.verifyArchive(manifest: oldArchive)
+        #expect(report.mismatches.count == 1)
+        #expect(report.mismatches.first?.contains("blobs/\(Self.etag)") == true)
+
+        var refused = false
+        do {
+            _ = try await fixture.engine.freeLocalSpaceIfArchived(model: model, manifest: oldArchive)
+        } catch TransferError.archiveIncomplete {
+            refused = true
+        }
+        #expect(refused)
+        #expect(try fixture.snapshotContents("Solo") == Self.weights)
+
+        // The new archive holds the weights and replaces the old one, which then no longer keeps the stored file.
+        let newArchive = try await fixture.engine.archive(model: model, options: fixture.options)
+        #expect(!newArchive.isIncomplete)
+        #expect(try fixture.vault.loadAllManifests().map(\.archiveId) == [newArchive.archiveId])
+        #expect(try await fixture.engine.verifyArchive(manifest: newArchive).isHealthy)
+        #expect(!fixture.storeBlobExists)
+    }
+
+    @Test("Restoring a links-only archive warns, and never replaces a local copy when the linked files are gone")
+    func restoringLinksOnlyArchive() async throws {
+        let fixture = try Fixture(repos: ["Solo"])
+        defer { fixture.sandbox.cleanup() }
+        let fm = FileManager.default
+        let model = try #require(await fixture.scan().models.first)
+        let archive = try fixture.archiveLinksOnly(model)
+        func severities() async -> [SafetyWarning.Severity] {
+            await fixture.engine.preflightRestore(manifests: [archive], options: fixture.options).warnings.map(\.severity)
+        }
+        #expect(await severities() == [.warning, .warning]) // Incomplete archive, and a local copy exists.
+
+        // The local copy now holds the weights itself, and the stored file is gone.
+        let blob = URL(fileURLWithPath: model.fullPath).appendingPathComponent("blobs/\(Self.etag)")
+        try fm.removeItem(at: blob)
+        try fm.moveItem(at: fixture.storeBlob, to: blob)
+        #expect(await severities() == [.blocking])
+        await #expect(throws: TransferError.self) {
+            _ = try await fixture.engine.restore(manifest: archive, options: fixture.options)
+        }
+        #expect(try fixture.snapshotContents("Solo") == Self.weights)
+
+        // A folder in the stored file's place is no substitute, nor is a link that leads back into the local copy.
+        try fm.createDirectory(at: fixture.storeBlob, withIntermediateDirectories: false)
+        #expect(await severities() == [.blocking])
+        try fm.removeItem(at: fixture.storeBlob)
+        try fm.createSymbolicLink(at: fixture.storeBlob, withDestinationURL: blob)
+        #expect(await severities() == [.blocking])
+
+        try fm.removeItem(atPath: model.fullPath)
+        #expect(await severities() == [.warning])
+    }
+
+    enum SnapshotFolder: CaseIterable {
+        case file, nestedFile, linkToFile, empty, emptySubfolder, brokenLink, linkIntoLocalCopy, linkedFolder, folderInLocalCopy
+        // The local copy is itself a link. Restoring replaces only that link, so paths through it stop working.
+        case folderInLinkedLocalCopy, linkThroughLinkedLocalCopy, linkThroughHardLinkToLocalCopy
+        case fileAsFolder, fileAsFolderWithDot // "file/" and "file/." can't be opened.
+        var works: Bool {
+            [.file, .nestedFile, .linkToFile, .folderInLinkedLocalCopy, .linkThroughHardLinkToLocalCopy].contains(self)
+        }
+    }
+
+    @Test("Restoring a link to a folder elsewhere needs every entry in it to lead to a file that will remain", arguments: SnapshotFolder.allCases)
+    func restoringLinkToSnapshotFolder(contents: SnapshotFolder) async throws {
+        let fixture = try Fixture(repos: ["Solo"])
+        defer { fixture.sandbox.cleanup() }
+        let fm = FileManager.default
+        let model = try #require(await fixture.scan().models.first)
+        let localFile = URL(fileURLWithPath: model.fullPath).appendingPathComponent("refs/main")
+        let other = try fixture.sandbox.writeFile("other/model.safetensors", data: Self.weights)
+        let folder = fixture.sandbox.homeURL.appendingPathComponent("elsewhere/rev1")
+        try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+        let entry = folder.appendingPathComponent("entry")
+        var localCopy = URL(fileURLWithPath: model.fullPath)
+        let hardLink = fixture.sandbox.homeURL.appendingPathComponent("alias") // To the link itself, so it remains.
+        if [.folderInLinkedLocalCopy, .linkThroughLinkedLocalCopy, .linkThroughHardLinkToLocalCopy].contains(contents) {
+            let moved = fixture.sandbox.homeURL.appendingPathComponent("moved")
+            try fm.moveItem(at: localCopy, to: moved)
+            try fm.createSymbolicLink(at: localCopy, withDestinationURL: moved)
+            try #require(linkat(AT_FDCWD, model.fullPath, AT_FDCWD, hardLink.path, 0) == 0)
+            localCopy = moved
+        }
+        switch contents {
+        case .file: try Self.weights.write(to: entry)
+        case .nestedFile: try fixture.sandbox.writeFile("elsewhere/rev1/sub/entry", data: Self.weights)
+        case .linkToFile: try fm.createSymbolicLink(at: entry, withDestinationURL: other)
+        case .empty: break
+        case .emptySubfolder: try fm.createDirectory(at: entry, withIntermediateDirectories: false)
+        case .brokenLink: try fm.createSymbolicLink(atPath: entry.path, withDestinationPath: "gone")
+        case .linkIntoLocalCopy, .linkThroughLinkedLocalCopy: try fm.createSymbolicLink(at: entry, withDestinationURL: localFile)
+        case .linkThroughHardLinkToLocalCopy:
+            try fm.createSymbolicLink(at: entry, withDestinationURL: hardLink.appendingPathComponent("refs/main"))
+        case .fileAsFolder: try fm.createSymbolicLink(atPath: entry.path, withDestinationPath: other.path + "/")
+        case .fileAsFolderWithDot: try fm.createSymbolicLink(atPath: entry.path, withDestinationPath: other.path + "/.")
+        case .linkedFolder: try fm.createSymbolicLink(at: entry, withDestinationURL: other.deletingLastPathComponent())
+        case .folderInLocalCopy, .folderInLinkedLocalCopy:
+            let localFolder = localCopy.appendingPathComponent("old-snapshot")
+            try fm.createDirectory(at: localFolder, withIntermediateDirectories: false)
+            try fm.createSymbolicLink(at: localFolder.appendingPathComponent("entry"), withDestinationURL: other)
+            try fm.removeItem(at: folder)
+            try fm.createSymbolicLink(at: folder, withDestinationURL: localFolder)
+        }
+
+        func isBlocked(_ linkPath: String) async throws -> Bool {
+            let archive = try fixture.archiveLinksOnly(model, links: [SymlinkRecord(linkPath: linkPath, target: folder.path)])
+            defer { try? fm.removeItem(at: fixture.vault.archiveDirectoryURL(for: archive)) }
+            return await fixture.engine.preflightRestore(manifests: [archive], options: fixture.options).hasBlockingIssues
+        }
+        #expect(try await isBlocked("snapshots/rev1") == !contents.works)
+        #expect(try await isBlocked("blobs/etag")) // Hugging Face keeps only files there.
+        #expect(try await isBlocked("./blobs/etag"))
+    }
+
+    @Test("Pre-flight promises no shared bytes when the archive index can't be listed")
+    func unlistableIndexKeepsBlobInPreflight() async throws {
+        let fixture = try Fixture(repos: ["Solo"])
+        let fm = FileManager.default
+        let index = fixture.vault.indexRootURL
+        defer {
+            try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: index.path)
+            fixture.sandbox.cleanup()
+        }
+        let scan = await fixture.scan()
+        let model = try #require(scan.models.first)
+        func retained() async -> Int64 {
+            await fixture.engine.preflightArchive(
+                models: [model], sharedBlobRefCounts: scan.sharedBlobRefCounts, options: fixture.options, checkProcesses: false
+            ).sharedLocalBytesRetained
+        }
+        #expect(await retained() == 0) // There is no vault yet, so no archive can need the file.
+        try fixture.vault.ensureInitialized()
+        #expect(await retained() == 0)
+        try fm.setAttributes([.posixPermissions: 0o000], ofItemAtPath: index.path)
+        #expect(await retained() == PathHelpers.fileAttributes(at: fixture.storeBlob).allocated)
+    }
+
+    @Test("Restoring over a repo keeps the stored file it leaves unused if another repo's links-only archive needs it")
+    func restoreKeepsBlobNeededByArchive() async throws {
+        let fixture = try Fixture(repos: ["A", "B"])
+        defer { fixture.sandbox.cleanup() }
+        let models = await fixture.scan().models.sorted { $0.displayName < $1.displayName }
+        try #require(models.count == 2)
+        let oldArchive = try fixture.archiveLinksOnly(models[0])
+        try FileManager.default.removeItem(atPath: models[0].fullPath)
+
+        var options = fixture.options
+        options.keepLocalCopyOnArchive = true
+        let fullArchive = try await fixture.engine.archive(model: models[1], options: options)
+        _ = try await fixture.engine.restore(manifest: fullArchive, options: options)
+        #expect(try fixture.snapshotContents("B") == Self.weights)
+        #expect(fixture.storeBlobExists)
+
+        _ = try await fixture.engine.restore(manifest: oldArchive, options: options)
+        #expect(try fixture.snapshotContents("A") == Self.weights)
+    }
+
+    @Test("Only links that lead out of a Hugging Face repo folder make an archive incomplete", arguments: [
+        (provider: ProviderID.huggingFace, link: "snapshots/rev1/a.gguf", target: "../../blobs/etag", incomplete: false, fixable: false),
+        (.huggingFace, "snapshots/rev1/a.gguf", "/hub/models--org--A/blobs/etag", false, false),
+        (.huggingFace, "blobs/etag", "../../models--org--A/blobs/other", false, false),
+        (.huggingFace, "blobs/etag", "../../blobs/c3/\(xetHash)", true, true),
+        (.huggingFace, "snapshots/rev1/a.gguf", "../../../blobs/c3/\(xetHash)", true, false),
+        (.huggingFace, "blobs/etag", "../../models--org--A2/blobs/etag", true, false),
+        (.huggingFace, "blobs/etag", "/elsewhere/weights", true, false),
+        (.omlx, "model.safetensors", "../../elsewhere/weights", false, false),
+    ])
+    func incompleteArchives(provider: ProviderID, link: String, target: String, incomplete: Bool, fixable: Bool) {
+        let archive = ArchiveManifest(
+            archiveId: "id", modelKey: "key", providerId: provider, displayName: "org/A", metadata: ModelMetadata(),
+            originalRoot: "/hub", originalRelativePath: "models--org--A", archiveFolderRelativePath: "archives/a",
+            archivedAt: Date(), totalBytes: 0, files: [], symlinks: [SymlinkRecord(linkPath: link, target: target)]
+        )
+        #expect(archive.isIncomplete == incomplete)
+        #expect(archive.isFixedByArchivingAgain == fixable)
     }
 }

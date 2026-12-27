@@ -124,10 +124,10 @@ public actor TransferEngine {
         }
 
         // Load existing vault manifests for duplicate detection (F4)
+        let index = Result { try vault.loadManifestIndex() }
         let existingArchiveByKey: [String: ArchiveManifest] = {
-            guard let manifests = try? vault.loadAllManifests() else { return [:] }
             var map: [String: ArchiveManifest] = [:]
-            for m in manifests {
+            for m in (try? index.get())?.manifests ?? [] {
                 if let prev = map[m.modelKey] {
                     if m.archivedAt > prev.archivedAt { map[m.modelKey] = m }
                 } else {
@@ -143,10 +143,13 @@ public actor TransferEngine {
 
         for model in models {
             if let existing = existingArchiveByKey[model.id] {
+                let advice = existing.isIncomplete
+                    ? "It's missing some of the model's files. Re-archiving will replace it after the new copy is verified."
+                    : "Re-archiving will replace the previous archive after the new copy is verified; if local files are unchanged, use \"Free Mac\" instead."
                 warnings.append(SafetyWarning(
                     severity: .warning,
                     title: "Archive already exists for \(model.displayName)",
-                    detail: "Archived on \(existing.archivedAt.formatted(date: .abbreviated, time: .shortened)). Re-archiving will replace the previous archive after the new copy is verified; if local files are unchanged, use \"Free Mac\" instead."
+                    detail: "Archived on \(existing.archivedAt.formatted(date: .abbreviated, time: .shortened)). \(advice)"
                 ))
             }
 
@@ -270,16 +273,19 @@ public actor TransferEngine {
             }
         }
 
+        let kept = Self.sharedBlobsKeptForArchives(whenArchiving: models, index: index)
+        warnings += kept.warnings
         let batch = ProviderRegistry.computeBatchReclaimableBytes(
             selected: models,
-            sharedBlobRefCounts: sharedBlobRefCounts
+            sharedBlobRefCounts: sharedBlobRefCounts,
+            keptBlobPaths: kept.paths
         )
 
         if batch.remainingSharedBytes > 0 {
             warnings.append(SafetyWarning(
                 severity: .info,
                 title: "Shared blobs will stay on Mac",
-                detail: "\(ByteFormatting.format(batch.remainingSharedBytes)) is still used outside this selection (by other local models, or by hard links to the same files) and will stay on disk."
+                detail: "\(ByteFormatting.format(batch.remainingSharedBytes)) is still used outside this selection (by other local models, by archives that don't hold their own copy, or by hard links to the same files) and will stay on disk."
             ))
             dryRun.append(DryRunOperation(
                 verb: "KEEP_SHARED",
@@ -327,6 +333,49 @@ public actor TransferEngine {
         )
     }
 
+    /// The shared files of `models` that cleanup will keep because an archive in the vault needs them, by path.
+    private static func sharedBlobsKeptForArchives(
+        whenArchiving models: [LocalModel],
+        index: Result<VaultIndexLoadResult, any Error>
+    ) -> (paths: Set<String>, warnings: [SafetyWarning]) {
+        let sources = models.filter { !sharedStoreBlobs(of: $0).isEmpty }
+        guard !sources.isEmpty else { return ([], []) }
+
+        let archives: [ArchiveManifest]
+        do {
+            archives = try index.get().everyManifest()
+        } catch VaultStoreError.vaultNotMounted {
+            return ([], []) // There is no vault yet, so there are no archives.
+        } catch {
+            return (Set(sources.flatMap { sharedStoreBlobs(of: $0) }.map(\.path)), [SafetyWarning(
+                severity: .warning,
+                title: "Shared Hugging Face files will stay on Mac",
+                detail: "Part of the archive index on the share can't be read. An archive listed there might need the shared files, so none will be deleted."
+            )])
+        }
+
+        var paths: Set<String> = []
+        var warnings: [SafetyWarning] = []
+        let replacedKeys = Set(models.map(\.id)) // Archiving these again makes their old archives go away.
+        for archive in archives where archive.isIncomplete && !replacedKeys.contains(archive.modelKey) {
+            let needed = sources.reduce(into: Set<String>()) { needed, model in
+                let repoURL = URL(fileURLWithPath: model.fullPath)
+                let blobs = HuggingFaceSharedBlobStore.storeBlobs(in: model.files, ofRepoAt: repoURL, neededBy: archive)
+                needed.formUnion(blobs.map(\.path))
+            }
+            guard !needed.isEmpty else { continue }
+            paths.formUnion(needed)
+            let advice = archive.isFixedByArchivingAgain
+                ? " To fix the archive, restore \(archive.displayName) and archive it again." : ""
+            warnings.append(SafetyWarning(
+                severity: .warning,
+                title: "The archive of \(archive.displayName) needs files on this Mac",
+                detail: "It holds only links to \(needed.count) shared file(s) of this selection, so those will stay on disk.\(advice)"
+            ))
+        }
+        return (paths, warnings)
+    }
+
     public func preflightRestore(
         manifests: [ArchiveManifest],
         options: TransferOptions = TransferOptions()
@@ -349,7 +398,27 @@ public actor TransferEngine {
         for manifest in manifests {
             let destRoot = PathHelpers.expandTilde(manifest.originalRoot, home: options.restoreHomeDirectory)
             let destPath = URL(fileURLWithPath: destRoot).appendingPathComponent(manifest.originalRelativePath).path
-            if FileManager.default.fileExists(atPath: destPath) {
+            let hasLocalCopy = FileManager.default.fileExists(atPath: destPath)
+            let unarchived = manifest.unarchivedFiles(inRoot: destRoot)
+            let missingCount = unarchived.filter { !Self.willWork($0.link, leadingTo: $0.path, afterReplacing: destPath) }.count
+            let wouldReplaceWithIncomplete = hasLocalCopy && missingCount > 0
+            if missingCount > 0 {
+                warnings.append(SafetyWarning(
+                    severity: wouldReplaceWithIncomplete ? .blocking : .warning,
+                    title: wouldReplaceWithIncomplete
+                        ? "Restoring \(manifest.displayName) would replace the local copy with an incomplete one"
+                        : "\(manifest.displayName) will be incomplete after restoring",
+                    detail: "The archive holds only links to \(unarchived.count) file(s), and \(missingCount) of those are not on this Mac."
+                ))
+            } else if !unarchived.isEmpty {
+                let advice = manifest.isFixedByArchivingAgain ? " Archive it again afterwards to save them." : ""
+                warnings.append(SafetyWarning(
+                    severity: .warning,
+                    title: "The archive of \(manifest.displayName) is incomplete",
+                    detail: "It holds only links to \(unarchived.count) file(s). Those are still on this Mac, so the restored model will work.\(advice)"
+                ))
+            }
+            if hasLocalCopy && !wouldReplaceWithIncomplete {
                 warnings.append(SafetyWarning(
                     severity: .warning,
                     title: "Local copy already exists for \(manifest.displayName)",
@@ -439,6 +508,64 @@ public actor TransferEngine {
             warnings: warnings,
             dryRunOperations: dryRun
         )
+    }
+
+    /// Whether an archived link will work once the local copy at `repoPath` has been replaced. It must lead to a file
+    /// without going through that copy. A link that isn't in `blobs/` may also lead to a folder, such as a whole
+    /// snapshot, if every entry in it leads to such a file.
+    private static func willWork(_ link: SymlinkRecord, leadingTo path: String, afterReplacing repoPath: String) -> Bool {
+        guard let target = resolve(path, avoiding: repoPath) else { return false }
+        guard PathHelpers.isDirectory(at: target) else { return true }
+        let isBlobLink = URL(fileURLWithPath: "/" + link.linkPath).standardizedFileURL.path.hasPrefix("/blobs/")
+        guard !isBlobLink,
+              let entries = FileManager.default.enumerator(at: target, includingPropertiesForKeys: nil)?.allObjects as? [URL] else {
+            return false
+        }
+        // Entries of real folders are listed too. A linked folder's are not, so that counts as not working.
+        let leaves = entries.filter { PathHelpers.isSymlink(at: $0) || !PathHelpers.isDirectory(at: $0) }
+        return !leaves.isEmpty && leaves.allSatisfy { leaf in
+            guard let file = resolve(leaf.path, avoiding: repoPath) else { return false }
+            return !PathHelpers.isDirectory(at: file)
+        }
+    }
+
+    /// Where `path` leads after following every link, or nil if that's nowhere or the way there goes through `avoided`.
+    private static func resolve(_ path: String, avoiding avoided: String) -> URL? {
+        let fm = FileManager.default
+        func identity(_ url: URL) -> [Int]? {
+            guard let attributes = try? fm.attributesOfItem(atPath: url.path) else { return nil }
+            return [attributes[.systemNumber] as? Int ?? 0, attributes[.systemFileNumber] as? Int ?? 0]
+        }
+        // A link can have hard links elsewhere, which are the same item, so the folder it's in counts too.
+        let avoidedURL = URL(fileURLWithPath: avoided)
+        let avoidedItem = identity(avoidedURL)
+        let avoidedParent = identity(avoidedURL.deletingLastPathComponent().resolvingSymlinksInPath())
+        // The parts of a path, last one first. A slash at the end means the same as "/.": only a folder can be there.
+        func parts(_ path: String) -> [String] {
+            (path.hasSuffix("/") ? path + "." : path).split(separator: "/").map(String.init).reversed()
+        }
+        var remaining = parts(path)
+        var location = URL(fileURLWithPath: "/")
+        var linksFollowed = 0
+
+        while let part = remaining.popLast() {
+            guard PathHelpers.isDirectory(at: location) else { return nil }
+            if part == "." { continue }
+            if part == ".." { location.deleteLastPathComponent(); continue }
+            let next = location.appendingPathComponent(part)
+            guard let item = identity(next), item != avoidedItem || identity(location) != avoidedParent else { return nil }
+            guard PathHelpers.isSymlink(at: next) else {
+                location = next
+                continue
+            }
+            linksFollowed += 1
+            guard linksFollowed <= Int(MAXSYMLINKS), let target = try? fm.destinationOfSymbolicLink(atPath: next.path) else {
+                return nil
+            }
+            if target.hasPrefix("/") { location = URL(fileURLWithPath: "/") }
+            remaining += parts(target)
+        }
+        return location
     }
 
     private static func pruneStaleStagedFiles(in rootDir: URL, keepingRelativePaths allowed: Set<String>) {
@@ -1224,7 +1351,9 @@ public actor TransferEngine {
                     if fm.fileExists(atPath: finalDestURL.path) {
                         if manifest.providerId == .huggingFace {
                             let replaced = try HuggingFaceSharedBlobStore.walkRepo(at: finalDestURL)
-                            displacedBlobs = HuggingFaceSharedBlobStore.storeBlobsUsedOnly(byRepoAt: finalDestURL, files: replaced.files)
+                            displacedBlobs = HuggingFaceSharedBlobStore.storeBlobsUsedOnly(
+                                byRepoAt: finalDestURL, files: replaced.files, archives: vault.loadEveryManifest
+                            )
                         }
                         try fm.removeItem(at: finalDestURL)
                     }
@@ -1354,6 +1483,10 @@ public actor TransferEngine {
             ))
         }
 
+        for link in manifest.linksToUnarchivedFiles {
+            mismatches.append("Not in archive: \(link.linkPath) is only a link to \(link.target)")
+        }
+
         try? await database.appendAudit(AuditRecord(
             action: "verify",
             modelName: manifest.displayName,
@@ -1383,6 +1516,9 @@ public actor TransferEngine {
         manifest: ArchiveManifest,
         cleanupMode: LocalCleanupMode = .deleteImmediatelyAfterVerify
     ) async throws -> Int64 {
+        guard !manifest.isIncomplete else {
+            throw TransferError.archiveIncomplete(model: model.displayName)
+        }
         let report = try await verifyArchive(manifest: manifest)
         guard report.isHealthy else {
             throw TransferError.verificationFailed(
@@ -1590,10 +1726,12 @@ public actor TransferEngine {
         let targetURL = URL(fileURLWithPath: model.fullPath)
         if fm.fileExists(atPath: targetURL.path) {
             // Hugging Face weights can live outside the repo folder, in the shared store: remove the repo's links
-            // first, then only the shared files that nothing links to any more.
+            // first, then only the shared files that nothing links to any more, in the cache or from an archive.
             let storeBlobs = Self.sharedStoreBlobs(of: model)
             let removableBlobs = storeBlobs.isEmpty
-                ? [] : HuggingFaceSharedBlobStore.storeBlobsUsedOnly(byRepoAt: targetURL, files: model.files)
+                ? [] : HuggingFaceSharedBlobStore.storeBlobsUsedOnly(
+                    byRepoAt: targetURL, files: model.files, archives: vault.loadEveryManifest
+                )
             if freesSpaceImmediately {
                 let storePaths = Set(storeBlobs.map(\.path))
                 reclaimed = model.files.reduce(model.allocatedBytes) { bytes, file in

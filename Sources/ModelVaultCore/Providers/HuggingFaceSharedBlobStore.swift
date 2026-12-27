@@ -64,24 +64,63 @@ enum HuggingFaceSharedBlobStore {
         })
     }
 
-    /// The shared files of a walked repo that no other repo in the cache links to, so they may be deleted with it.
+    /// The shared files of a walked repo that no other repo in the cache and no archive links to, so they may be
+    /// deleted with it.
     ///
     /// `.refs` may leave out a repo, so this checks every link of every repo on disk. Call it before removing the repo,
-    /// while links that go through it can still be followed. If part of the cache can't be read, no file qualifies.
-    static func storeBlobsUsedOnly(byRepoAt repoURL: URL, files: [ModelFileRecord]) -> Set<URL> {
+    /// while links that go through it can still be followed. If part of the cache or any archive can't be read, no file
+    /// qualifies.
+    static func storeBlobsUsedOnly(
+        byRepoAt repoURL: URL,
+        files: [ModelFileRecord],
+        archives: () throws -> [ArchiveManifest]
+    ) -> Set<URL> {
         let blobs = storeBlobs(in: files, ofRepoAt: repoURL)
-        guard !blobs.isEmpty, let linkedElsewhere = try? filesLinked(fromReposOtherThan: repoURL) else { return [] }
+        guard !blobs.isEmpty,
+              let usedElsewhere = try? filesLinked(
+                  from: otherRepos(than: repoURL), linkTargets: linkTargets(of: archives(), inHubOf: repoURL)
+              ) else { return [] }
         return blobs.filter { blob in
             guard let file = try? fileStatus(blob.path, followLinks: false) else { return false }
-            return !linkedElsewhere.contains(FileIdentity(file))
+            return !usedElsewhere.contains(FileIdentity(file))
         }
     }
 
-    /// Every file that a link leads to, anywhere in the other folders (models, datasets, spaces) of the hub folder that
-    /// holds `repoURL`. Links to folders are followed too. Throws if anything can't be read.
-    private static func filesLinked(fromReposOtherThan repoURL: URL) throws -> Set<FileIdentity> {
-        let fm = FileManager.default
+    /// The shared files of a walked repo that `archive` links to but doesn't hold. If that can't be established, all of
+    /// the repo's shared files.
+    static func storeBlobs(in files: [ModelFileRecord], ofRepoAt repoURL: URL, neededBy archive: ArchiveManifest) -> Set<URL> {
+        let blobs = storeBlobs(in: files, ofRepoAt: repoURL)
+        let targets = linkTargets(of: [archive], inHubOf: repoURL)
+        guard !blobs.isEmpty, !targets.isEmpty else { return [] }
+        guard let needed = try? filesLinked(from: [], linkTargets: targets) else { return blobs }
+        return blobs.filter { blob in
+            guard let file = try? fileStatus(blob.path, followLinks: false) else { return true }
+            return needed.contains(FileIdentity(file))
+        }
+    }
+
+    /// Where the archives' links to files they don't hold lead in the hub folder that holds `repoURL`. That may not be
+    /// the hub an archive came from, but a stored file is named after its contents, so this one has the same data.
+    private static func linkTargets(of archives: [ArchiveManifest], inHubOf repoURL: URL) -> [String] {
+        let hubPath = repoURL.deletingLastPathComponent().path
+        return archives.flatMap { $0.unarchivedFiles(inRoot: hubPath) }.map(\.path)
+    }
+
+    /// The other folders (models, datasets, spaces) of the hub folder that holds `repoURL`.
+    private static func otherRepos(than repoURL: URL) throws -> [String] {
         let hubURL = repoURL.deletingLastPathComponent()
+        let ownEntry = FileIdentity(try fileStatus(repoURL.path, followLinks: false))
+        return try FileManager.default.contentsOfDirectory(atPath: hubURL.path).filter { $0 != "blobs" }.compactMap { name in
+            let path = hubURL.appendingPathComponent(name).path
+            guard let entry = try reachableFileStatus(path, followLinks: false) else { return nil }
+            return FileIdentity(entry) == ownEntry ? nil : path
+        }
+    }
+
+    /// Every file that a link anywhere in `folders` leads to, and every file at or under `linkTargets`. Links to folders
+    /// are followed too. Throws if anything can't be read.
+    private static func filesLinked(from folders: [String], linkTargets: [String]) throws -> Set<FileIdentity> {
+        let fm = FileManager.default
         var linked: Set<FileIdentity> = []
         var foldersToRead: [(path: String, viaLink: Bool)] = []
         // Whether each folder was reached through a link. Links can form loops, so a folder is read again only when
@@ -103,13 +142,8 @@ enum HuggingFaceSharedBlobStore {
             }
         }
 
-        let ownEntry = FileIdentity(try fileStatus(repoURL.path, followLinks: false))
-        for name in try fm.contentsOfDirectory(atPath: hubURL.path) where name != "blobs" {
-            let path = hubURL.appendingPathComponent(name).path
-            if let entry = try reachableFileStatus(path, followLinks: false), FileIdentity(entry) != ownEntry {
-                try visit(path, viaLink: false)
-            }
-        }
+        for path in folders { try visit(path, viaLink: false) }
+        for path in linkTargets { try visit(path, viaLink: true) }
         while let folder = foldersToRead.popLast() {
             for name in try fm.contentsOfDirectory(atPath: folder.path) {
                 try visit(folder.path + "/" + name, viaLink: folder.viaLink)
@@ -143,6 +177,12 @@ enum HuggingFaceSharedBlobStore {
         let blobURL = storeURL.appendingPathComponent(entry)
         guard let file = try? fileStatus(blobURL.path, followLinks: false), isRegularFile(file) else { return nil }
         return blobURL
+    }
+
+    /// Whether `path` is where the hub's shared store would keep a file. Looks only at the path, not at the disk.
+    static func isStoreFile(_ path: String, hubPath: String) -> Bool {
+        let store = URL(fileURLWithPath: hubPath).appendingPathComponent("blobs")
+        return storeEntry(URL(fileURLWithPath: path).pathComponents, in: store.pathComponents) != nil
     }
 
     /// `<xx>/<xet-hash>` if `path` is exactly that inside `store`, otherwise nil.
