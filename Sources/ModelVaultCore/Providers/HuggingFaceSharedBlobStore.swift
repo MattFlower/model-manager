@@ -64,6 +64,46 @@ enum HuggingFaceSharedBlobStore {
         })
     }
 
+    /// The shared files of a walked repo that no other repo in the cache links to, so they may be deleted with it.
+    ///
+    /// `.refs` may leave out a repo, so this checks the `blobs/` links of every repo on disk. Call it before removing
+    /// the repo, while links that go through it can still be followed. If part of the cache can't be read, no file
+    /// qualifies.
+    static func storeBlobsUsedOnly(byRepoAt repoURL: URL, files: [ModelFileRecord]) -> Set<URL> {
+        let blobs = storeBlobs(in: files, ofRepoAt: repoURL)
+        guard !blobs.isEmpty, let linkedElsewhere = try? filesLinked(fromReposOtherThan: repoURL) else { return [] }
+        return blobs.filter { blob in
+            guard let file = try? fileStatus(blob.path, followLinks: false) else { return false }
+            return !linkedElsewhere.contains(FileIdentity(file))
+        }
+    }
+
+    /// Every file that a `blobs/` link leads to, in all repos (models, datasets, spaces) that share a hub folder with
+    /// `repoURL`. Throws if any of them can't be read.
+    private static func filesLinked(fromReposOtherThan repoURL: URL) throws -> Set<FileIdentity> {
+        let fm = FileManager.default
+        let hubURL = repoURL.deletingLastPathComponent()
+        let ownIdentity = FileIdentity(try fileStatus(repoURL.path, followLinks: true))
+        var linked: Set<FileIdentity> = []
+
+        for name in try fm.contentsOfDirectory(atPath: hubURL.path) where name != "blobs" {
+            let folderURL = hubURL.appendingPathComponent(name)
+            let blobsURL = folderURL.appendingPathComponent("blobs")
+            guard let folder = try reachableFileStatus(folderURL.path), FileIdentity(folder) != ownIdentity,
+                  let blobsFolder = try reachableFileStatus(blobsURL.path), blobsFolder.st_mode & S_IFMT == S_IFDIR else {
+                continue
+            }
+            for entry in try fm.contentsOfDirectory(atPath: blobsURL.path) {
+                let path = blobsURL.appendingPathComponent(entry).path
+                if let link = try reachableFileStatus(path, followLinks: false), link.st_mode & S_IFMT == S_IFLNK,
+                   let target = try reachableFileStatus(path) {
+                    linked.insert(FileIdentity(target))
+                }
+            }
+        }
+        return linked
+    }
+
     /// `holderCount` for every shared blob of `models`, keyed like `ScanResult.sharedBlobRefCounts`.
     static func holderCounts(for models: [LocalModel]) -> [String: Int] {
         let paths = Set(models.flatMap(\.files).filter(\.isSharedBlob).compactMap(\.absolutePath))
@@ -104,7 +144,7 @@ enum HuggingFaceSharedBlobStore {
 
     /// Deletes a shared file with `remove` if no repo links to it any more, and returns the bytes that freed.
     ///
-    /// Call this after removing the repo's own link. Any doubt (unknown store version, missing or unreadable
+    /// Call this after removing the repo's own link, for files from `storeBlobsUsedOnly`. Any doubt (unknown store version, missing or unreadable
     /// `.refs`, lock held by a download that is about to link the file) keeps the file.
     static func removeIfUnreferenced(_ blobURL: URL, remove: (URL) throws -> Void) -> Int64 {
         let lock = open(blobURL.path + ".lock", O_WRONLY | O_CREAT | O_NOFOLLOW, 0o666)
@@ -175,7 +215,27 @@ enum HuggingFaceSharedBlobStore {
         return info
     }
 
+    /// `fileStatus`, or nil if nothing is there. Throws only if that can't be established.
+    private static func reachableFileStatus(_ path: String, followLinks: Bool = true) throws -> stat? {
+        do {
+            return try fileStatus(path, followLinks: followLinks)
+        } catch let error as POSIXError where [.ENOENT, .ENOTDIR, .ELOOP].contains(error.code) {
+            return nil
+        }
+    }
+
     private static func isRegularFile(_ info: stat) -> Bool {
         info.st_mode & S_IFMT == S_IFREG
+    }
+
+    /// Tells whether two paths are the same file, however they are spelled.
+    private struct FileIdentity: Hashable {
+        let device: dev_t
+        let inode: ino_t
+
+        init(_ info: stat) {
+            device = info.st_dev
+            inode = info.st_ino
+        }
     }
 }

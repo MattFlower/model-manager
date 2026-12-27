@@ -1224,7 +1224,7 @@ public actor TransferEngine {
                     if fm.fileExists(atPath: finalDestURL.path) {
                         if manifest.providerId == .huggingFace {
                             let replaced = try HuggingFaceSharedBlobStore.walkRepo(at: finalDestURL)
-                            displacedBlobs = HuggingFaceSharedBlobStore.storeBlobs(in: replaced.files, ofRepoAt: finalDestURL)
+                            displacedBlobs = HuggingFaceSharedBlobStore.storeBlobsUsedOnly(byRepoAt: finalDestURL, files: replaced.files)
                         }
                         try fm.removeItem(at: finalDestURL)
                     }
@@ -1592,6 +1592,8 @@ public actor TransferEngine {
             // Hugging Face weights can live outside the repo folder, in the shared store: remove the repo's links
             // first, then only the shared files that nothing links to any more.
             let storeBlobs = Self.sharedStoreBlobs(of: model)
+            let removableBlobs = storeBlobs.isEmpty
+                ? [] : HuggingFaceSharedBlobStore.storeBlobsUsedOnly(byRepoAt: targetURL, files: model.files)
             if freesSpaceImmediately {
                 let storePaths = Set(storeBlobs.map(\.path))
                 reclaimed = model.files.reduce(model.allocatedBytes) { bytes, file in
@@ -1599,7 +1601,7 @@ public actor TransferEngine {
                 }
             }
             try removeOrTrash(url: targetURL, mode: mode)
-            reclaimed += removeUnreferencedSharedBlobs(storeBlobs, mode: mode)
+            reclaimed += removeUnreferencedSharedBlobs(removableBlobs, mode: mode)
         }
         return reclaimed
     }
