@@ -124,7 +124,7 @@ struct ModelListView: View {
                         Text("\(ByteFormatting.format(batch.reclaimable)) reclaimable on Mac")
                             .foregroundStyle(.secondary)
                         if batch.sharedRetained > 0 {
-                            Text("• \(ByteFormatting.format(batch.sharedRetained)) shared Ollama blobs kept")
+                            Text("• \(ByteFormatting.format(batch.sharedRetained)) shared blobs kept")
                                 .foregroundStyle(.orange)
                         }
                     }

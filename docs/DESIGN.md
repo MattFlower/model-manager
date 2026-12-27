@@ -48,6 +48,7 @@ ModelVault/
 Supported built-in providers:
 
 1. **Hugging Face Hub** (`$HF_HOME/hub`, `$HUGGINGFACE_HUB_CACHE`, `~/.cache/huggingface/hub`): groups `models--<org>--<repo>/`, preserves relative symlinks in `archive-manifest.json` instead of writing symlinks to SMB, flags `.incomplete` downloads.
+   - **Shared blob store** (`huggingface_hub` 1.32+): Xet downloads live once at `hub/blobs/<xx>/<xet-hash>`, and a repo's `blobs/<etag>` is a symlink to that file. These blobs are scanned, archived and verified as files of the repo, and restored as regular repo-local blobs. A blob used by another repo, or hard-linked from elsewhere, is not counted as reclaimable.
 2. **Ollama** (`$OLLAMA_MODELS`, `~/.ollama/models`): content-addressed manifest + blob graph with global reference counting across all local manifests. Computes both Total Size and Reclaimable Size. Deduplicates archived blobs in NAS `ollama-blobs/`. Checks `127.0.0.1:11434/api/ps` when Ollama is running.
 3. **oMLX** (`~/.omlx/settings.json` custom dirs + `~/.omlx/models`): deduplicates overlapping roots with Hugging Face.
 4. **ComfyUI Desktop** (`~/Library/Application Support/ComfyUI/extra_models_config.yaml`, `~/ComfyUI-Shared/models`, `~/ComfyUI-Installs/*/models`, `~/Documents/ComfyUI/models`): preserves category tags (`checkpoints`, `loras`, `vae`, `controlnet`, etc.) and exact relative subpaths.
@@ -79,5 +80,5 @@ Supported built-in providers:
 3. **Staging:** Sequential chunked copy (4–8 MB chunks) with streaming `CryptoKit.SHA256`, ignoring `.DS_Store` / `._*`, persisting per-file resume checkpoints in SQLite.
 4. **Read-Back Verification:** Independent read-back from NAS with `F_NOCACHE` verifying exact byte size and SHA-256 against source. Any mismatch aborts immediately without touching local files.
 5. **Atomic Commit:** Move staged files into final archive / `ollama-blobs/`, write `archive-manifest.json` and `index/<uuid>.json` via write-temp-and-rename.
-6. **Local Cleanup:** Direct verified delete by default (optional Trash mode); for Ollama, delete local manifest first and only blobs whose remaining local refcount is `0`.
+6. **Local Cleanup:** Direct verified delete by default (optional Trash mode); for Ollama, delete local manifest first and only blobs whose remaining local refcount is `0`; for Hugging Face, delete the repo folder first and then only shared-store blobs that no `.refs` entry still links to (checked under the blob's `.lock`; kept when in doubt).
 7. **Restore:** Stage to local APFS temp dir -> verify SHA-256 -> reconstruct symlinks / place Ollama blobs before manifest -> atomic rename. Keeps NAS archive copy by default (optional move-back).

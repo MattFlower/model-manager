@@ -102,7 +102,7 @@ public actor TransferEngine {
 
     public func preflightArchive(
         models: [LocalModel],
-        allOllamaRefCounts: [String: Int],
+        sharedBlobRefCounts: [String: Int],
         options: TransferOptions = TransferOptions(),
         checkProcesses: Bool = true
     ) async -> PreFlightReport {
@@ -240,7 +240,7 @@ public actor TransferEngine {
                 if model.providerId == .ollama {
                     pathsToCheck = Array(Set([model.fullPath] + model.files.compactMap(\.absolutePath)))
                 } else {
-                    pathsToCheck = [model.fullPath]
+                    pathsToCheck = [model.fullPath] + Self.sharedStoreBlobs(of: model).map(\.path)
                 }
                 let check = await ProcessGuard.inspect(
                     providerId: model.providerId,
@@ -272,19 +272,19 @@ public actor TransferEngine {
 
         let batch = ProviderRegistry.computeBatchReclaimableBytes(
             selected: models,
-            allOllamaRefCounts: allOllamaRefCounts
+            sharedBlobRefCounts: sharedBlobRefCounts
         )
 
         if batch.remainingSharedBytes > 0 {
             warnings.append(SafetyWarning(
                 severity: .info,
-                title: "Shared Ollama blobs will stay on Mac",
-                detail: "\(ByteFormatting.format(batch.remainingSharedBytes)) of Ollama blobs are still referenced by other unselected local models and will be kept safely on disk."
+                title: "Shared blobs will stay on Mac",
+                detail: "\(ByteFormatting.format(batch.remainingSharedBytes)) is still used outside this selection (by other local models, or by hard links to the same files) and will stay on disk."
             ))
             dryRun.append(DryRunOperation(
                 verb: "KEEP_SHARED",
                 bytes: batch.remainingSharedBytes,
-                note: "Blobs still referenced by remaining local Ollama tags"
+                note: "Blobs still used outside this selection"
             ))
         }
 
@@ -540,12 +540,12 @@ public actor TransferEngine {
             emit(phase: .preFlight, message: "Checking mount, space, and file safety")
             try vault.ensureInitialized()
 
-            let liveOllamaRefs = model.providerId == .ollama
+            let liveSharedRefs = model.providerId == .ollama
                 ? OllamaProvider.liveLocalBlobRefCounts(in: model.rootPath)
-                : [:]
+                : HuggingFaceSharedBlobStore.holderCounts(for: [model])
             let preflight = await preflightArchive(
                 models: [model],
-                allOllamaRefCounts: liveOllamaRefs,
+                sharedBlobRefCounts: liveSharedRefs,
                 options: options,
                 checkProcesses: false
             )
@@ -1220,10 +1220,17 @@ public actor TransferEngine {
                         try fm.moveItem(at: stagedSingle, to: finalDestURL)
                     }
                 } else {
+                    var displacedBlobs: Set<URL> = []
                     if fm.fileExists(atPath: finalDestURL.path) {
+                        if manifest.providerId == .huggingFace {
+                            let replaced = try HuggingFaceSharedBlobStore.walkRepo(at: finalDestURL)
+                            displacedBlobs = HuggingFaceSharedBlobStore.storeBlobs(in: replaced.files, ofRepoAt: finalDestURL)
+                        }
                         try fm.removeItem(at: finalDestURL)
                     }
                     try fm.moveItem(at: localStageDir, to: finalDestURL)
+                    // The restored repo holds its own blobs, so shared ones the old copy linked to may now be unused.
+                    _ = removeUnreferencedSharedBlobs(displacedBlobs, mode: .deleteImmediatelyAfterVerify)
                 }
             }
 
@@ -1505,7 +1512,9 @@ public actor TransferEngine {
         }
 
         // Directory model: re-walk live directory to ensure no files/symlinks were added, removed, or modified
-        let liveWalk = try PathHelpers.walkDirectory(rootURL: targetURL)
+        let liveWalk = model.providerId == .huggingFace
+            ? try HuggingFaceSharedBlobStore.walkRepo(at: targetURL)
+            : try PathHelpers.walkDirectory(rootURL: targetURL)
         let liveRelPaths = Set(liveWalk.files.map(\.relativePath))
         let expectedRelPaths = Set(expectedFiles.map(\.relativePath))
 
@@ -1580,12 +1589,39 @@ public actor TransferEngine {
         // Standard directory or single-file local cleanup
         let targetURL = URL(fileURLWithPath: model.fullPath)
         if fm.fileExists(atPath: targetURL.path) {
+            // Hugging Face weights can live outside the repo folder, in the shared store: remove the repo's links
+            // first, then only the shared files that nothing links to any more.
+            let storeBlobs = Self.sharedStoreBlobs(of: model)
             if freesSpaceImmediately {
-                reclaimed = model.allocatedBytes
+                let storePaths = Set(storeBlobs.map(\.path))
+                reclaimed = model.files.reduce(model.allocatedBytes) { bytes, file in
+                    storePaths.contains(file.absolutePath ?? "") ? bytes - file.allocatedBytes : bytes
+                }
             }
             try removeOrTrash(url: targetURL, mode: mode)
+            reclaimed += removeUnreferencedSharedBlobs(storeBlobs, mode: mode)
         }
         return reclaimed
+    }
+
+    /// The files of a Hugging Face model that live in the cache-wide shared store rather than in its repo folder.
+    private static func sharedStoreBlobs(of model: LocalModel) -> Set<URL> {
+        guard model.providerId == .huggingFace else { return [] }
+        return HuggingFaceSharedBlobStore.storeBlobs(in: model.files, ofRepoAt: URL(fileURLWithPath: model.fullPath))
+    }
+
+    /// Returns the bytes freed immediately (0 when moving to the Trash).
+    private func removeUnreferencedSharedBlobs(_ blobs: Set<URL>, mode: LocalCleanupMode) -> Int64 {
+        blobs.reduce(Int64(0)) { total, blob in
+            let freed = HuggingFaceSharedBlobStore.removeIfUnreferenced(blob) { url in
+                try removeOrTrash(url: url, mode: mode)
+                // Keep the manifest when trashing, so "Put Back" restores a blob that is still tracked.
+                if mode == .deleteImmediatelyAfterVerify {
+                    try? FileManager.default.removeItem(at: HuggingFaceSharedBlobStore.manifestURL(for: url))
+                }
+            }
+            return mode == .deleteImmediatelyAfterVerify ? total + freed : total
+        }
     }
 
     private func removeOrTrash(url: URL, mode: LocalCleanupMode) throws {

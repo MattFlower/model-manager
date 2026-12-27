@@ -41,11 +41,11 @@ struct ProviderTests {
         // Batch reclaimable math: selecting BOTH Ollama models makes the shared blob reclaimable!
         let singleBatch = ProviderRegistry.computeBatchReclaimableBytes(
             selected: [ollamaModels[0]],
-            allOllamaRefCounts: result.ollamaBlobRefCounts
+            sharedBlobRefCounts: result.sharedBlobRefCounts
         )
         let bothBatch = ProviderRegistry.computeBatchReclaimableBytes(
             selected: ollamaModels,
-            allOllamaRefCounts: result.ollamaBlobRefCounts
+            sharedBlobRefCounts: result.sharedBlobRefCounts
         )
         #expect(singleBatch.remainingSharedBytes > 0)
         #expect(bothBatch.remainingSharedBytes == 0)
