@@ -42,7 +42,7 @@ struct PreFlightSheet: View {
                             value: keepLocalCopy ? "0 B (Copy-Only Backup)" : ByteFormatting.format(request.report.reclaimableLocalBytes)
                         )
                         if request.report.sharedLocalBytesRetained > 0 {
-                            LabeledContent("Shared Ollama Blobs Kept on Mac", value: ByteFormatting.format(request.report.sharedLocalBytesRetained))
+                            LabeledContent("Shared Blobs Kept on Mac", value: ByteFormatting.format(request.report.sharedLocalBytesRetained))
                         }
                         LabeledContent("Verification", value: state.config.verificationMode.displayName)
                         LabeledContent("Local Cleanup", value: keepLocalCopy ? "Keep Local Copy" : state.config.cleanupMode.displayName)

@@ -48,7 +48,8 @@ public struct HuggingFaceProvider: ModelProvider {
                 continue
             }
 
-            let walk = try PathHelpers.walkDirectory(rootURL: entryURL)
+            let walk = try HuggingFaceSharedBlobStore.walkRepo(at: entryURL)
+            let sharedBytes = walk.files.filter(\.isSharedBlob).reduce(Int64(0)) { $0 + $1.allocatedBytes }
             if walk.files.isEmpty && walk.symlinks.isEmpty { continue }
 
             let displayName = Self.parseRepoDisplayName(folderName)
@@ -91,8 +92,8 @@ public struct HuggingFaceProvider: ModelProvider {
                 fullPath: entryURL.path,
                 totalBytes: walk.totalBytes,
                 allocatedBytes: walk.allocatedBytes,
-                reclaimableBytes: walk.allocatedBytes,
-                sharedBytes: 0,
+                reclaimableBytes: walk.allocatedBytes - sharedBytes,
+                sharedBytes: sharedBytes,
                 fileCount: walk.files.count,
                 files: walk.files,
                 symlinks: walk.symlinks,

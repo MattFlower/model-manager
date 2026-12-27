@@ -216,7 +216,7 @@ public enum MetadataSniffer {
 }
 
 /// Orchestrates all built-in and custom model providers, deduplicates overlapping roots,
-/// and computes Ollama shared-blob reference counts.
+/// and computes shared-blob reference counts.
 public final class ProviderRegistry: Sendable {
     public let providers: [any ModelProvider]
 
@@ -291,7 +291,7 @@ public final class ProviderRegistry: Sendable {
         // Scan each winning root
         var allModels: [LocalModel] = []
         var claimedCanonicalPaths = Set<String>()
-        var ollamaRefCounts: [String: Int] = [:]
+        var sharedBlobRefCounts: [String: Int] = [:]
 
         for entry in winningRoots.sorted(by: { $0.root.providerId.specificityRank < $1.root.providerId.specificityRank }) {
             let root = entry.root
@@ -317,9 +317,11 @@ public final class ProviderRegistry: Sendable {
                 if root.providerId == .ollama {
                     for model in scanned {
                         for digest in Set(model.ollamaBlobDigests) {
-                            ollamaRefCounts[digest, default: 0] += 1
+                            sharedBlobRefCounts[digest, default: 0] += 1
                         }
                     }
+                } else if root.providerId == .huggingFace {
+                    sharedBlobRefCounts.merge(HuggingFaceSharedBlobStore.holderCounts(for: scanned)) { $1 }
                 }
                 allModels.append(contentsOf: scanned)
             } catch {
@@ -354,20 +356,21 @@ public final class ProviderRegistry: Sendable {
             models: allModels,
             roots: winningRoots.map(\.root),
             installStatuses: installStatuses,
-            ollamaBlobRefCounts: ollamaRefCounts,
+            sharedBlobRefCounts: sharedBlobRefCounts,
             warnings: warnings
         )
     }
 
-    /// Computes exact reclaimable bytes for a batch of selected models (crucial when multiple Ollama tags share blobs).
+    /// Computes exact reclaimable bytes for a batch of selected models (crucial when several Ollama tags or
+    /// Hugging Face repos share blobs).
     public static func computeBatchReclaimableBytes(
         selected: [LocalModel],
-        allOllamaRefCounts: [String: Int]
+        sharedBlobRefCounts: [String: Int]
     ) -> (reclaimableBytes: Int64, remainingSharedBytes: Int64) {
         var reclaimable: Int64 = 0
         var stillShared: Int64 = 0
 
-        // Count how many selected Ollama models reference each blob
+        // Count how many selected models reference each blob (keyed like `ScanResult.sharedBlobRefCounts`)
         var selectedBlobUses: [String: Int] = [:]
         var blobAllocatedSize: [String: Int64] = [:]
 
@@ -387,11 +390,17 @@ public final class ProviderRegistry: Sendable {
                 }
             } else {
                 reclaimable += model.allocatedBytes
+                for file in model.files where file.isSharedBlob {
+                    guard let path = file.absolutePath else { continue }
+                    reclaimable -= file.allocatedBytes
+                    blobAllocatedSize[path] = max(blobAllocatedSize[path] ?? 0, file.allocatedBytes)
+                    selectedBlobUses[path, default: 0] += 1
+                }
             }
         }
 
         for (digest, usedBySelection) in selectedBlobUses {
-            let totalRefs = allOllamaRefCounts[digest] ?? usedBySelection
+            let totalRefs = sharedBlobRefCounts[digest] ?? usedBySelection
             let size = blobAllocatedSize[digest] ?? 0
             if usedBySelection >= totalRefs {
                 reclaimable += size

@@ -412,13 +412,15 @@ public struct ScanResult: Sendable {
     public let models: [LocalModel]
     public let roots: [DiscoveredRoot]
     public let installStatuses: [ProviderID: AppInstallStatus]
-    public let ollamaBlobRefCounts: [String: Int]
+    /// Local references per shared blob, keyed by Ollama digest or by absolute path for Hugging Face shared blobs.
+    public let sharedBlobRefCounts: [String: Int]
     public let scannedAt: Date
     public let warnings: [SafetyWarning]
 
     public var totalLocalAllocatedBytes: Int64 {
-        // Note: Ollama shared blobs shouldn't be double counted across models
+        // Note: shared blobs shouldn't be double counted across models
         var nonOllamaTotal: Int64 = 0
+        var seenSharedPaths = Set<String>()
         var seenOllamaBlobs = Set<String>()
         var ollamaBlobBytes: Int64 = 0
         var ollamaManifestBytes: Int64 = 0
@@ -436,6 +438,11 @@ public struct ScanResult: Sendable {
                 }
             } else {
                 nonOllamaTotal += model.allocatedBytes
+                for file in model.files where file.isSharedBlob {
+                    if let path = file.absolutePath, !seenSharedPaths.insert(path).inserted {
+                        nonOllamaTotal -= file.allocatedBytes
+                    }
+                }
             }
         }
         return nonOllamaTotal + ollamaBlobBytes + ollamaManifestBytes
@@ -445,14 +452,14 @@ public struct ScanResult: Sendable {
         models: [LocalModel],
         roots: [DiscoveredRoot],
         installStatuses: [ProviderID: AppInstallStatus],
-        ollamaBlobRefCounts: [String: Int],
+        sharedBlobRefCounts: [String: Int],
         scannedAt: Date = Date(),
         warnings: [SafetyWarning] = []
     ) {
         self.models = models
         self.roots = roots
         self.installStatuses = installStatuses
-        self.ollamaBlobRefCounts = ollamaBlobRefCounts
+        self.sharedBlobRefCounts = sharedBlobRefCounts
         self.scannedAt = scannedAt
         self.warnings = warnings
     }

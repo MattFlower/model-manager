@@ -1,0 +1,181 @@
+import Darwin
+import Foundation
+
+/// Hugging Face's cache-wide shared blob store, used by `huggingface_hub` 1.32 and later.
+///
+/// Files downloaded through Xet are stored once, at `<hub>/blobs/<xx>/<xet-hash>`, and each repo's
+/// `blobs/<etag>` is a symlink to `../../blobs/<xx>/<xet-hash>`. The weights are therefore outside the repo
+/// folder, and may belong to several repos. `<xet-hash>.refs` lists the repo blobs that link to a file.
+///
+/// Layout and deletion rules: https://huggingface.co/docs/hub/local-cache#shared-blob-store
+enum HuggingFaceSharedBlobStore {
+    /// Walks a `models--<org>--<repo>` folder like `PathHelpers.walkDirectory`, but reports each blob that lives in
+    /// the shared store as a file of the repo (read from the store) instead of as a symlink.
+    static func walkRepo(
+        at repoURL: URL
+    ) throws -> (files: [ModelFileRecord], symlinks: [SymlinkRecord], totalBytes: Int64, allocatedBytes: Int64, latestModified: Date?, latestAccessed: Date?, hasIncomplete: Bool) {
+        var walk = try PathHelpers.walkDirectory(rootURL: repoURL)
+        let hubURL = repoURL.deletingLastPathComponent()
+        var remainingLinks: [SymlinkRecord] = []
+        var linksByBlob: [URL: [SymlinkRecord]] = [:]
+
+        for link in walk.symlinks {
+            let linkURL = repoURL.appendingPathComponent(link.linkPath)
+            if link.linkPath.hasPrefix("blobs/"), let blobURL = storeBlob(linkedFrom: linkURL, hubURL: hubURL) {
+                linksByBlob[blobURL, default: []].append(link)
+                continue
+            }
+            if link.linkPath.hasPrefix("blobs/"), !FileManager.default.fileExists(atPath: linkURL.path) {
+                walk.hasIncomplete = true // The stored file is gone, so this repo is missing one of its blobs.
+            }
+            remainingLinks.append(link)
+        }
+
+        for (blobURL, links) in linksByBlob {
+            let attrs = PathHelpers.fileAttributes(at: blobURL)
+            let isShared = holderCount(of: blobURL) > links.count
+            for (index, link) in links.enumerated() {
+                walk.files.append(ModelFileRecord(
+                    relativePath: link.linkPath,
+                    absolutePath: blobURL.path,
+                    sizeBytes: attrs.size,
+                    allocatedBytes: index == 0 ? attrs.allocated : 0, // One file on disk, however many links.
+                    modifiedAt: attrs.modified,
+                    accessedAt: attrs.accessed,
+                    isSharedBlob: isShared
+                ))
+                walk.totalBytes += attrs.size
+            }
+            walk.allocatedBytes += attrs.allocated
+            walk.latestModified = [walk.latestModified, attrs.modified].compactMap { $0 }.max()
+            walk.latestAccessed = [walk.latestAccessed, attrs.accessed].compactMap { $0 }.max()
+        }
+
+        walk.files.sort { $0.relativePath < $1.relativePath }
+        walk.symlinks = remainingLinks
+        return walk
+    }
+
+    /// The files of a walked repo that live in the shared store rather than in the repo folder.
+    static func storeBlobs(in files: [ModelFileRecord], ofRepoAt repoURL: URL) -> Set<URL> {
+        let store = repoURL.deletingLastPathComponent().appendingPathComponent("blobs").pathComponents
+        return Set(files.compactMap(\.absolutePath).map { URL(fileURLWithPath: $0) }.filter {
+            storeEntry($0.pathComponents, in: store) != nil
+        })
+    }
+
+    /// `holderCount` for every shared blob of `models`, keyed like `ScanResult.sharedBlobRefCounts`.
+    static func holderCounts(for models: [LocalModel]) -> [String: Int] {
+        let paths = Set(models.flatMap(\.files).filter(\.isSharedBlob).compactMap(\.absolutePath))
+        return Dictionary(uniqueKeysWithValues: paths.map { ($0, holderCount(of: URL(fileURLWithPath: $0))) })
+    }
+
+    /// How many repo blobs and extra hard links keep this file's data on disk.
+    /// `Int.max` when that can't be established, because such a file is never deleted.
+    private static func holderCount(of blobURL: URL) -> Int {
+        guard let references = liveReferences(to: blobURL), let file = try? fileStatus(blobURL.path, followLinks: false) else {
+            return .max
+        }
+        return references.count + Int(file.st_nlink) - 1
+    }
+
+    /// The `<hub>/blobs/<xx>/<xet-hash>` file that `linkURL` resolves to, or nil if it leads anywhere else.
+    private static func storeBlob(linkedFrom linkURL: URL, hubURL: URL) -> URL? {
+        let storeURL = hubURL.appendingPathComponent("blobs", isDirectory: true)
+        guard let entry = storeEntry(
+            linkURL.resolvingSymlinksInPath().pathComponents,
+            in: storeURL.resolvingSymlinksInPath().pathComponents
+        ) else { return nil }
+        let blobURL = storeURL.appendingPathComponent(entry)
+        guard let file = try? fileStatus(blobURL.path, followLinks: false), isRegularFile(file) else { return nil }
+        return blobURL
+    }
+
+    /// `<xx>/<xet-hash>` if `path` is exactly that inside `store`, otherwise nil.
+    private static func storeEntry(_ path: [String], in store: [String]) -> String? {
+        guard path.count == store.count + 2, path.starts(with: store), let hash = path.last,
+              hash.utf8.count == 64,
+              hash.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }),
+              path[store.count] == hash.prefix(2) else {
+            return nil
+        }
+        return "\(hash.prefix(2))/\(hash)"
+    }
+
+    /// Deletes a shared file with `remove` if no repo links to it any more, and returns the bytes that freed.
+    ///
+    /// Call this after removing the repo's own link. Any doubt (unknown store version, missing or unreadable
+    /// `.refs`, lock held by a download that is about to link the file) keeps the file.
+    static func removeIfUnreferenced(_ blobURL: URL, remove: (URL) throws -> Void) -> Int64 {
+        let lock = open(blobURL.path + ".lock", O_WRONLY | O_CREAT | O_NOFOLLOW, 0o666)
+        guard lock >= 0 else { return 0 }
+        defer { close(lock) }
+        fchmod(lock, 0o666) // Other users of a shared cache take the same lock.
+
+        guard flock(lock, LOCK_EX | LOCK_NB) == 0,
+              liveReferences(to: blobURL)?.isEmpty == true,
+              let file = try? fileStatus(blobURL.path, followLinks: false), isRegularFile(file) else {
+            return 0
+        }
+        let allocated = PathHelpers.fileAttributes(at: blobURL).allocated
+        do {
+            try remove(blobURL)
+        } catch {
+            return 0
+        }
+        return file.st_nlink == 1 ? allocated : 0
+    }
+
+    static func manifestURL(for blobURL: URL) -> URL {
+        blobURL.appendingPathExtension("refs")
+    }
+
+    /// The `.refs` entries that still link to `blobURL`, or nil if the store or its manifest can't be trusted.
+    /// Entries are hints: each one is checked on disk.
+    private static func liveReferences(to blobURL: URL) -> Set<String>? {
+        let storeURL = blobURL.deletingLastPathComponent().deletingLastPathComponent()
+        let hubURL = storeURL.deletingLastPathComponent()
+        let markerURL = storeURL.appendingPathComponent(".huggingface-shared-blobs")
+        guard (try? String(contentsOf: markerURL, encoding: .utf8)) == "1\n",
+              let manifest = try? String(contentsOf: manifestURL(for: blobURL), encoding: .utf8),
+              let blob = try? fileStatus(blobURL.path, followLinks: false) else {
+            return nil
+        }
+        let entries = Set(manifest.split(whereSeparator: \.isNewline).map(String.init))
+        guard !entries.isEmpty else { return nil }
+
+        var live: Set<String> = []
+        for entry in entries {
+            // A listed path counts if it is a symlink that leads to this very file, however the link is spelled.
+            // A path that is gone, or leads to another file, is a stale entry. A link that is there but can't be
+            // followed (it may have gone through a repo that was just removed) means we can't tell.
+            let path = hubURL.appendingPathComponent(entry).path
+            let link: stat
+            do {
+                link = try fileStatus(path, followLinks: false)
+            } catch let error as POSIXError where error.code == .ENOENT || error.code == .ENOTDIR {
+                continue
+            } catch {
+                return nil
+            }
+            guard link.st_mode & S_IFMT == S_IFLNK else { continue }
+            guard let target = try? fileStatus(path, followLinks: true) else { return nil }
+            if target.st_dev == blob.st_dev, target.st_ino == blob.st_ino {
+                live.insert(entry)
+            }
+        }
+        return live
+    }
+
+    private static func fileStatus(_ path: String, followLinks: Bool) throws -> stat {
+        var info = stat()
+        guard (followLinks ? stat(path, &info) : lstat(path, &info)) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        return info
+    }
+
+    private static func isRegularFile(_ info: stat) -> Bool {
+        info.st_mode & S_IFMT == S_IFREG
+    }
+}
