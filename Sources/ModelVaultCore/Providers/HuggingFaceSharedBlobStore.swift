@@ -66,9 +66,8 @@ enum HuggingFaceSharedBlobStore {
 
     /// The shared files of a walked repo that no other repo in the cache links to, so they may be deleted with it.
     ///
-    /// `.refs` may leave out a repo, so this checks the `blobs/` links of every repo on disk. Call it before removing
-    /// the repo, while links that go through it can still be followed. If part of the cache can't be read, no file
-    /// qualifies.
+    /// `.refs` may leave out a repo, so this checks every link of every repo on disk. Call it before removing the repo,
+    /// while links that go through it can still be followed. If part of the cache can't be read, no file qualifies.
     static func storeBlobsUsedOnly(byRepoAt repoURL: URL, files: [ModelFileRecord]) -> Set<URL> {
         let blobs = storeBlobs(in: files, ofRepoAt: repoURL)
         guard !blobs.isEmpty, let linkedElsewhere = try? filesLinked(fromReposOtherThan: repoURL) else { return [] }
@@ -78,27 +77,42 @@ enum HuggingFaceSharedBlobStore {
         }
     }
 
-    /// Every file that a `blobs/` link leads to, in all repos (models, datasets, spaces) that share a hub folder with
-    /// `repoURL`. Throws if any of them can't be read.
+    /// Every file that a link leads to, anywhere in the other folders (models, datasets, spaces) of the hub folder that
+    /// holds `repoURL`. Links to folders are followed too. Throws if anything can't be read.
     private static func filesLinked(fromReposOtherThan repoURL: URL) throws -> Set<FileIdentity> {
         let fm = FileManager.default
         let hubURL = repoURL.deletingLastPathComponent()
-        let ownIdentity = FileIdentity(try fileStatus(repoURL.path, followLinks: true))
         var linked: Set<FileIdentity> = []
+        var foldersToRead: [(path: String, viaLink: Bool)] = []
+        // Whether each folder was reached through a link. Links can form loops, so a folder is read again only when
+        // a link leads to it for the first time.
+        var seenFolders: [FileIdentity: Bool] = [:]
 
-        for name in try fm.contentsOfDirectory(atPath: hubURL.path) where name != "blobs" {
-            let folderURL = hubURL.appendingPathComponent(name)
-            let blobsURL = folderURL.appendingPathComponent("blobs")
-            guard let folder = try reachableFileStatus(folderURL.path), FileIdentity(folder) != ownIdentity,
-                  let blobsFolder = try reachableFileStatus(blobsURL.path), blobsFolder.st_mode & S_IFMT == S_IFDIR else {
-                continue
-            }
-            for entry in try fm.contentsOfDirectory(atPath: blobsURL.path) {
-                let path = blobsURL.appendingPathComponent(entry).path
-                if let link = try reachableFileStatus(path, followLinks: false), link.st_mode & S_IFMT == S_IFLNK,
-                   let target = try reachableFileStatus(path) {
-                    linked.insert(FileIdentity(target))
+        func visit(_ path: String, viaLink: Bool) throws {
+            guard let item = try reachableFileStatus(path, followLinks: false),
+                  let target = try reachableFileStatus(path) else { return }
+            let viaLink = viaLink || item.st_mode & S_IFMT == S_IFLNK
+            if target.st_mode & S_IFMT == S_IFDIR {
+                let seenViaLink = seenFolders[FileIdentity(target)]
+                if seenViaLink == nil || (viaLink && seenViaLink == false) {
+                    seenFolders[FileIdentity(target)] = viaLink
+                    foldersToRead.append((path, viaLink))
                 }
+            } else if viaLink {
+                linked.insert(FileIdentity(target))
+            }
+        }
+
+        let ownEntry = FileIdentity(try fileStatus(repoURL.path, followLinks: false))
+        for name in try fm.contentsOfDirectory(atPath: hubURL.path) where name != "blobs" {
+            let path = hubURL.appendingPathComponent(name).path
+            if let entry = try reachableFileStatus(path, followLinks: false), FileIdentity(entry) != ownEntry {
+                try visit(path, viaLink: false)
+            }
+        }
+        while let folder = foldersToRead.popLast() {
+            for name in try fm.contentsOfDirectory(atPath: folder.path) {
+                try visit(folder.path + "/" + name, viaLink: folder.viaLink)
             }
         }
         return linked

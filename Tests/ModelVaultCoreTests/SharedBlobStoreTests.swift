@@ -305,6 +305,53 @@ struct SharedBlobStoreTests {
         #expect(try Data(contentsOf: other.appendingPathComponent("snapshots/rev1/model-Q8_0.gguf")) == Self.weights)
     }
 
+    @Test("A link anywhere in an unlisted repo keeps the stored file", arguments: [
+        (link: "snapshots/rev1/direct.gguf", target: "../../../blobs/c3/\(xetHash)", file: "snapshots/rev1/direct.gguf"),
+        (link: "blobs/nested/etag", target: "../../../blobs/c3/\(xetHash)", file: "blobs/nested/etag"),
+        (link: "snapshots/shard", target: "../../blobs/c3", file: "snapshots/shard/\(xetHash)"),
+        (link: "snapshots/cache", target: "../..", file: "snapshots/cache/blobs/c3/\(xetHash)"),
+        (link: "snapshots/rev2", target: "../../models--org--A/snapshots/rev1", file: nil),
+        (link: "snapshots/imported", target: "../../models--org--A", file: nil),
+    ] as [(link: String, target: String, file: String?)])
+    func unusuallyPlacedLinkKeepsBlob(link: String, target: String, file: String?) async throws {
+        let fixture = try Fixture(repos: ["A"])
+        defer { fixture.sandbox.cleanup() }
+        let other = fixture.hub.appendingPathComponent("models--org--Other")
+        let linkURL = other.appendingPathComponent(link)
+        let fm = FileManager.default
+        try fm.createDirectory(at: linkURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try fm.createSymbolicLink(atPath: linkURL.path, withDestinationPath: target)
+        try #require(fm.fileExists(atPath: linkURL.path)) // The link works before cleanup.
+
+        let model = try #require(await fixture.scan().models.first { $0.displayName == "org/A" })
+        _ = try await fixture.freeLocalCopy(of: model)
+        #expect(!fm.fileExists(atPath: model.fullPath))
+        #expect(fixture.storeBlobExists)
+        if let file { #expect(try Data(contentsOf: other.appendingPathComponent(file)) == Self.weights) }
+    }
+
+    @Test("A store moved within the cache keeps a stored file only if another repo links to it", arguments: [true, false])
+    func movedStore(linkedByAnotherRepo: Bool) async throws {
+        let fixture = try Fixture(repos: ["A"])
+        defer { fixture.sandbox.cleanup() }
+        let fm = FileManager.default
+        // The store folder has been moved within the cache, and a link left in its place.
+        let store = fixture.hub.appendingPathComponent("blobs")
+        try fm.moveItem(at: store, to: fixture.hub.appendingPathComponent("moved-store"))
+        try fm.createSymbolicLink(atPath: store.path, withDestinationPath: "moved-store")
+        let snapshots = fixture.hub.appendingPathComponent("models--org--Other/snapshots")
+        try fm.createDirectory(at: snapshots, withIntermediateDirectories: true)
+        if linkedByAnotherRepo {
+            try fm.createSymbolicLink(atPath: snapshots.appendingPathComponent("weights").path, withDestinationPath: "../../moved-store")
+        }
+
+        let model = try #require(await fixture.scan().models.first { $0.displayName == "org/A" })
+        #expect(model.totalBytes > Int64(Self.weights.count)) // The moved store is still recognised.
+        _ = try await fixture.freeLocalCopy(of: model)
+        #expect(!fm.fileExists(atPath: model.fullPath))
+        #expect(fixture.storeBlobExists == linkedByAnotherRepo)
+    }
+
     @Test("Restoring over a repo keeps a stored file that a repo missing from .refs uses")
     func restoreKeepsBlobOfUnlistedRepo() async throws {
         let fixture = try Fixture(repos: ["A", "B"])
@@ -345,7 +392,11 @@ struct SharedBlobStoreTests {
         let fm = FileManager.default
         let blobs = fixture.hub.appendingPathComponent("models--org--Broken/blobs")
         try fm.createDirectory(at: blobs, withIntermediateDirectories: true)
-        for (name, target) in [("gone", "../../blobs/aa/gone"), ("loop", "loop"), ("through-file", "../../version.txt/x")] {
+        let links = [
+            ("gone", "../../blobs/aa/gone"), ("loop", "loop"), ("through-file", "../../version.txt/x"),
+            ("folder-loop", ".."),
+        ]
+        for (name, target) in links {
             try fm.createSymbolicLink(atPath: blobs.appendingPathComponent(name).path, withDestinationPath: target)
         }
         try Data("1".utf8).write(to: fixture.hub.appendingPathComponent("version.txt"))
