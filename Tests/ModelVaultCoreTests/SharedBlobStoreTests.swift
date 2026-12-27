@@ -74,6 +74,11 @@ struct SharedBlobStoreTests {
             try Data((entries + path + "\n").utf8).write(to: refs)
         }
 
+        /// Rewrites the stored file's `.refs` so that it lists only `repo`, whatever else links to the file.
+        func listOnly(_ repo: String) throws {
+            try Data("models--org--\(repo)/blobs/\(SyntheticSandbox.sha256Hex(weights))\n".utf8).write(to: refs)
+        }
+
         /// Archives `model`, then removes the local copy. Returns the bytes reported as freed.
         func freeLocalCopy(of model: LocalModel) async throws -> Int64 {
             var copyOnly = options
@@ -281,6 +286,74 @@ struct SharedBlobStoreTests {
         _ = try await fixture.engine.archive(model: model, options: fixture.options)
         #expect(!FileManager.default.fileExists(atPath: model.fullPath))
         #expect(fixture.storeBlobExists)
+    }
+
+    @Test("A repo missing from .refs still keeps the stored file", arguments: ["models--org--B", "datasets--org--B"])
+    func unlistedRepoKeepsBlob(folder: String) async throws {
+        let fixture = try Fixture(repos: ["A", "B"])
+        defer { fixture.sandbox.cleanup() }
+        let other = fixture.hub.appendingPathComponent(folder)
+        if folder != "models--org--B" {
+            try FileManager.default.moveItem(at: fixture.hub.appendingPathComponent("models--org--B"), to: other)
+        }
+        try fixture.listOnly("A")
+
+        let model = try #require(await fixture.scan().models.first { $0.displayName == "org/A" })
+        let blobBytes = PathHelpers.fileAttributes(at: fixture.storeBlob).allocated
+        #expect(try await fixture.freeLocalCopy(of: model) == model.allocatedBytes - blobBytes)
+        #expect(!FileManager.default.fileExists(atPath: model.fullPath))
+        #expect(try Data(contentsOf: other.appendingPathComponent("snapshots/rev1/model-Q8_0.gguf")) == Self.weights)
+    }
+
+    @Test("Restoring over a repo keeps a stored file that a repo missing from .refs uses")
+    func restoreKeepsBlobOfUnlistedRepo() async throws {
+        let fixture = try Fixture(repos: ["A", "B"])
+        defer { fixture.sandbox.cleanup() }
+        try fixture.listOnly("A")
+
+        var options = fixture.options
+        options.keepLocalCopyOnArchive = true
+        let model = try #require(await fixture.scan().models.first { $0.displayName == "org/A" })
+        let manifest = try await fixture.engine.archive(model: model, options: options)
+        _ = try await fixture.engine.restore(manifest: manifest, options: options)
+        #expect(try fixture.snapshotContents("A") == Self.weights)
+        #expect(try fixture.snapshotContents("B") == Self.weights)
+    }
+
+    @Test("Cleanup keeps the stored file when another repo can't be read")
+    func unreadableRepoKeepsBlob() async throws {
+        let fixture = try Fixture(repos: ["A", "B"])
+        let fm = FileManager.default
+        let blobs = fixture.hub.appendingPathComponent("models--org--B/blobs")
+        defer {
+            try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: blobs.path)
+            fixture.sandbox.cleanup()
+        }
+        try fixture.listOnly("A")
+        let model = try #require(await fixture.scan().models.first { $0.displayName == "org/A" })
+        try fm.setAttributes([.posixPermissions: 0o000], ofItemAtPath: blobs.path)
+
+        _ = try await fixture.freeLocalCopy(of: model)
+        #expect(!fm.fileExists(atPath: model.fullPath))
+        #expect(fixture.storeBlobExists)
+    }
+
+    @Test("Broken links and stray files elsewhere in the cache don't keep an unused stored file")
+    func brokenLinksElsewhereDoNotKeepBlob() async throws {
+        let fixture = try Fixture(repos: ["A"])
+        defer { fixture.sandbox.cleanup() }
+        let fm = FileManager.default
+        let blobs = fixture.hub.appendingPathComponent("models--org--Broken/blobs")
+        try fm.createDirectory(at: blobs, withIntermediateDirectories: true)
+        for (name, target) in [("gone", "../../blobs/aa/gone"), ("loop", "loop"), ("through-file", "../../version.txt/x")] {
+            try fm.createSymbolicLink(atPath: blobs.appendingPathComponent(name).path, withDestinationPath: target)
+        }
+        try Data("1".utf8).write(to: fixture.hub.appendingPathComponent("version.txt"))
+        try fm.createSymbolicLink(atPath: fixture.hub.appendingPathComponent("models--org--Unplugged").path, withDestinationPath: "/nonexistent")
+
+        let model = try #require(await fixture.scan().models.first { $0.displayName == "org/A" })
+        #expect(try await fixture.freeLocalCopy(of: model) == model.allocatedBytes)
+        #expect(!fixture.storeBlobExists)
     }
 
     @Test("Only hash-named files in their own shard folder are treated as stored files")
