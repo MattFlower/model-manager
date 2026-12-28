@@ -361,7 +361,8 @@ public final class ProviderRegistry: Sendable {
     /// How many models and other hard links keep each shared file of `models` on disk, keyed like
     /// `ScanResult.sharedBlobRefCounts`. `Int.max` when that can't be established.
     ///
-    /// `ollamaRefCounts` says how many models use each Ollama blob, by models folder and then by blob name.
+    /// `ollamaRefCounts` says how many models use each Ollama blob, by models folder and then by blob name. A blob that is
+    /// missing from its folder's counts has no users.
     static func holderCounts(for models: [LocalModel], ollamaRefCounts: [String: [String: Int]]) -> [String: Int] {
         var counts: [String: Int] = [:]
         var countedPaths: Set<Data> = [] // In UTF-8, as in `computeBatchReclaimableBytes`.
@@ -381,18 +382,31 @@ public final class ProviderRegistry: Sendable {
                     let url = URL(fileURLWithPath: path)
                     holders = model.providerId == .huggingFace
                         ? HuggingFaceSharedBlobStore.holderCount(of: url)
-                        : names - 1 + (ollamaRefCounts[model.rootPath]?[url.lastPathComponent] ?? 1)
+                        : names - 1 + (ollamaRefCounts[model.rootPath].map { $0[url.lastPathComponent] ?? 0 } ?? 1)
                 }
                 counts[key] = holders == .max ? .max : (counts[key] ?? names) + holders - names
             }
         }
 
-        // `computeBatchReclaimableBytes` counts unlisted names as they were in the scan, so make up for those that are gone.
+        // `computeBatchReclaimableBytes` counts unlisted names, and models that use a file in a shared store, as they were in
+        // the scan. Make up for those that are gone.
+        func addGoneHolder(of key: String) {
+            if let count = counts[key], count != .max { counts[key] = count + 1 }
+        }
         for (key, names) in models.flatMap(\.unlistedHardLinks) {
             for name in names where countedPaths.insert(Data(name.utf8)).inserted {
-                guard let count = counts[key], count != .max,
-                      PathHelpers.hardLinkID(ofFileAt: URL(fileURLWithPath: name)) != key else { continue }
-                counts[key] = count + 1
+                if PathHelpers.hardLinkID(ofFileAt: URL(fileURLWithPath: name)) != key { addGoneHolder(of: key) }
+            }
+        }
+        for model in models {
+            let ollamaBlobs = model.providerId == .ollama
+                ? OllamaProvider.blobNames(inManifestAt: URL(fileURLWithPath: model.fullPath)) ?? [] : []
+            for file in model.files where model.mayShare(file) && model.isInSharedStore(file) {
+                guard let path = file.absolutePath, let key = file.sharedBlobKey else { continue }
+                let isUsed = model.providerId == .ollama
+                    ? ollamaBlobs.contains(URL(fileURLWithPath: path).lastPathComponent)
+                    : HuggingFaceSharedBlobStore.isLink(at: model.fullPath + "/" + file.relativePath, to: path)
+                if !isUsed { addGoneHolder(of: key) }
             }
         }
         return counts

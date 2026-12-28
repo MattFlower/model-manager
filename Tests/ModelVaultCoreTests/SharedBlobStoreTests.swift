@@ -963,6 +963,33 @@ struct SharedBlobStoreTests {
         #expect(model.symlinks.count == 2)
     }
 
+    @Test("The check before archiving sees which repos use a stored file now, not when it was scanned (MM-28)")
+    func previewAfterLinksChange() async throws {
+        let fixture = try Fixture(repos: ["A", "B"])
+        defer { fixture.sandbox.cleanup() }
+        let fm = FileManager.default
+        let bytes = PathHelpers.fileAttributes(at: fixture.storeBlob).allocated
+        try fixture.addLink("models--org--A/blobs/second", to: "../../blobs/c3/\(Self.xetHash)")
+        let linkOfB = fixture.hub.appendingPathComponent("models--org--B/blobs/\(SyntheticSandbox.sha256Hex(Self.weights))")
+        try fm.removeItem(at: linkOfB)
+        let model = try #require(await fixture.scan().models.first { $0.displayName == "org/A" })
+        func preview() async -> [Int64] {
+            let report = await fixture.engine.preflightArchive(models: [model], options: fixture.options, checkProcesses: false)
+            return [report.reclaimableLocalBytes, report.sharedLocalBytesRetained]
+        }
+        #expect(await preview() == [model.allocatedBytes, 0])
+
+        try fm.createSymbolicLink(atPath: linkOfB.path, withDestinationPath: "../../blobs/c3/\(Self.xetHash)")
+        #expect(await preview() == [model.allocatedBytes - bytes, bytes])
+
+        for link in model.files.map(\.relativePath) where link.hasPrefix("blobs/") {
+            let linkURL = URL(fileURLWithPath: model.fullPath).appendingPathComponent(link)
+            try fm.removeItem(at: linkURL)
+            try Self.weights.write(to: linkURL)
+        }
+        #expect(await preview() == [model.allocatedBytes - bytes, bytes])
+    }
+
     // MARK: - Archives that hold only links to their weights (MM-2)
 
     private static let etag = SyntheticSandbox.sha256Hex(weights)
@@ -979,7 +1006,7 @@ struct SharedBlobStoreTests {
         let scan = await fixture.scan()
         let model = try #require(scan.models.first)
         let report = await fixture.engine.preflightArchive(
-            models: [model], sharedBlobRefCounts: scan.sharedBlobRefCounts, options: fixture.options, checkProcesses: false
+            models: [model], options: fixture.options, checkProcesses: false
         )
         let blobBytes = PathHelpers.fileAttributes(at: fixture.storeBlob).allocated
         #expect(report.warnings.contains { $0.severity == .warning && $0.title.contains("org/A") })
@@ -1026,7 +1053,7 @@ struct SharedBlobStoreTests {
         let scan = await fixture.scan()
         let model = try #require(scan.models.first)
         let report = await fixture.engine.preflightArchive(
-            models: [model], sharedBlobRefCounts: scan.sharedBlobRefCounts, options: fixture.options, checkProcesses: false
+            models: [model], options: fixture.options, checkProcesses: false
         )
         let warning = try #require(report.warnings.first { $0.title == "Shared Hugging Face files will stay on Mac" })
         #expect(warning.detail.contains("damaged\\n[OK].json"))
@@ -1219,7 +1246,7 @@ struct SharedBlobStoreTests {
         let model = try #require(scan.models.first)
         func retained() async -> Int64 {
             await fixture.engine.preflightArchive(
-                models: [model], sharedBlobRefCounts: scan.sharedBlobRefCounts, options: fixture.options, checkProcesses: false
+                models: [model], options: fixture.options, checkProcesses: false
             ).sharedLocalBytesRetained
         }
         #expect(await retained() == 0) // There is no vault yet, so no archive can need the file.
@@ -1256,7 +1283,7 @@ struct SharedBlobStoreTests {
         let scan = await fixture.scan()
         let model = try #require(scan.models.first)
         let report = await fixture.engine.preflightArchive(
-            models: [model], sharedBlobRefCounts: scan.sharedBlobRefCounts, options: fixture.options, checkProcesses: false
+            models: [model], options: fixture.options, checkProcesses: false
         )
         #expect(report.sharedLocalBytesRetained == PathHelpers.fileAttributes(at: fixture.storeBlob).allocated)
         #expect(report.warnings.contains { $0.severity == .warning })
@@ -1321,7 +1348,7 @@ struct SharedBlobStoreTests {
         let scan = await fixture.scan()
         let model = try #require(scan.models.first)
         let report = await fixture.engine.preflightArchive(
-            models: [model], sharedBlobRefCounts: scan.sharedBlobRefCounts, options: fixture.options, checkProcesses: false
+            models: [model], options: fixture.options, checkProcesses: false
         )
         #expect(report.sharedLocalBytesRetained == 0)
         #expect(try await fixture.freeLocalCopy(of: model) == report.reclaimableLocalBytes)
@@ -1352,7 +1379,7 @@ struct SharedBlobStoreTests {
         let scan = await fixture.scan()
         let model = try #require(scan.models.first)
         let report = await fixture.engine.preflightArchive(
-            models: [model], sharedBlobRefCounts: scan.sharedBlobRefCounts, options: fixture.options, checkProcesses: false
+            models: [model], options: fixture.options, checkProcesses: false
         )
         #expect(report.sharedLocalBytesRetained == PathHelpers.fileAttributes(at: fixture.storeBlob).allocated)
         let warning = report.warnings.first { $0.title.contains("org/A") }
@@ -1387,7 +1414,7 @@ struct SharedBlobStoreTests {
         let scan = await fixture.scan()
         let model = try #require(scan.models.first)
         let report = await fixture.engine.preflightArchive(
-            models: [model], sharedBlobRefCounts: scan.sharedBlobRefCounts, options: fixture.options, checkProcesses: false
+            models: [model], options: fixture.options, checkProcesses: false
         )
         #expect(report.sharedLocalBytesRetained == PathHelpers.fileAttributes(at: fixture.storeBlob).allocated)
         let warnings = report.warnings.filter { $0.title.contains("org/A") }
@@ -1415,7 +1442,7 @@ struct SharedBlobStoreTests {
         try setJSONField("symlinks", to: [Any](), in: fixture.vault.indexFileURL(for: oldArchive.archiveId))
 
         let report = await fixture.engine.preflightArchive(
-            models: [model], sharedBlobRefCounts: scan.sharedBlobRefCounts, options: fixture.options, checkProcesses: false
+            models: [model], options: fixture.options, checkProcesses: false
         )
         #expect(report.sharedLocalBytesRetained == 0)
         _ = try await fixture.engine.archive(model: model, options: fixture.options)
@@ -1439,7 +1466,7 @@ struct SharedBlobStoreTests {
         let model = try #require(scan.models.first)
         func preflight() async -> PreFlightReport {
             await fixture.engine.preflightArchive(
-                models: [model], sharedBlobRefCounts: scan.sharedBlobRefCounts, options: fixture.options, checkProcesses: false
+                models: [model], options: fixture.options, checkProcesses: false
             )
         }
         let report = await preflight()
@@ -1628,7 +1655,7 @@ struct SharedBlobStoreTests {
         }
 
         let report = await fixture.engine.preflightArchive(
-            models: [models[1]], sharedBlobRefCounts: scan.sharedBlobRefCounts, options: fixture.options, checkProcesses: false
+            models: [models[1]], options: fixture.options, checkProcesses: false
         )
         expectEscaped(report.warnings, count: 1)
         #expect(report.warnings.contains { $0.detail.contains("restore \(shown) and") } == !indexIsLost)
@@ -1656,7 +1683,7 @@ struct SharedBlobStoreTests {
         try fm.removeItem(at: fixture.vault.indexRootURL)
 
         let report = await fixture.engine.preflightArchive(
-            models: [models[1]], sharedBlobRefCounts: scan.sharedBlobRefCounts, options: fixture.options, checkProcesses: false
+            models: [models[1]], options: fixture.options, checkProcesses: false
         )
         let warning = try #require(report.warnings.first { $0.title.contains("org/A") })
         #expect(warning.detail.contains(#"archives/huggingface/recovered\n\\n\u{202E}é."#))
@@ -1671,7 +1698,7 @@ struct SharedBlobStoreTests {
         let oldArchive = try fixture.archiveLinksOnly(model)
         func retained() async -> Int64 {
             await fixture.engine.preflightArchive(
-                models: [model], sharedBlobRefCounts: scan.sharedBlobRefCounts, options: fixture.options, checkProcesses: false
+                models: [model], options: fixture.options, checkProcesses: false
             ).sharedLocalBytesRetained
         }
         #expect(await retained() == 0)

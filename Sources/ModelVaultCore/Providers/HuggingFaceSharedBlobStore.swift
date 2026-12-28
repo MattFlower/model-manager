@@ -195,6 +195,13 @@ enum HuggingFaceSharedBlobStore {
         return false
     }
 
+    /// Whether `linkPath` leads to this very file. False if that can't be established.
+    static func isLink(at linkPath: String, to blobPath: String) -> Bool {
+        guard let target = try? fileStatus(linkPath, followLinks: true),
+              let blob = try? fileStatus(blobPath, followLinks: false) else { return false }
+        return FileIdentity(target) == FileIdentity(blob)
+    }
+
     /// The `<hub>/blobs/<xx>/<xet-hash>` file that `linkURL` resolves to, or nil if it leads anywhere else.
     private static func storeBlob(linkedFrom linkURL: URL, hubURL: URL) -> URL? {
         let storeURL = hubURL.appendingPathComponent("blobs", isDirectory: true)

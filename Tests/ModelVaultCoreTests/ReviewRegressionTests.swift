@@ -105,7 +105,7 @@ struct ReviewRegressionTests {
         )
 
         let first = try await engine.archive(model: ckpt, options: opts)
-        let preflight = await engine.preflightArchive(models: [ckpt], sharedBlobRefCounts: [:], options: opts, checkProcesses: false)
+        let preflight = await engine.preflightArchive(models: [ckpt], options: opts, checkProcesses: false)
         #expect(preflight.warnings.contains { $0.title.contains("Archive already exists") })
 
         let second = try await engine.archive(model: ckpt, options: opts)

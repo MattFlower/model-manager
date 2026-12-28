@@ -109,9 +109,9 @@ public actor TransferEngine {
 
     // MARK: - Pre-Flight & Dry Run
 
+    /// Looks at the disk again to tell what cleanup would free, because the scan that `models` are from may be old.
     public func preflightArchive(
         models: [LocalModel],
-        sharedBlobRefCounts: [String: Int],
         options: TransferOptions = TransferOptions(),
         checkProcesses: Bool = true
     ) async -> PreFlightReport {
@@ -284,9 +284,14 @@ public actor TransferEngine {
 
         let kept = sharedBlobsKeptForArchives(whenArchiving: models, index: index)
         warnings += kept.warnings
+        let modelsNow = models.map(Self.asOnDisk)
+        let ollamaRoots = Set(models.filter { $0.providerId == .ollama }.map(\.rootPath))
+        let ollamaRefCounts = Dictionary(uniqueKeysWithValues: ollamaRoots.map {
+            ($0, OllamaProvider.liveLocalBlobRefCounts(in: $0))
+        })
         let batch = ProviderRegistry.computeBatchReclaimableBytes(
-            selected: models,
-            sharedBlobRefCounts: sharedBlobRefCounts,
+            selected: modelsNow,
+            sharedBlobRefCounts: ProviderRegistry.holderCounts(for: modelsNow, ollamaRefCounts: ollamaRefCounts),
             keptBlobPaths: kept.paths
         )
 
@@ -712,11 +717,8 @@ public actor TransferEngine {
             emit(phase: .preFlight, message: "Checking mount, space, and file safety")
             try vault.ensureInitialized()
 
-            let liveOllamaRefs = model.providerId == .ollama
-                ? [model.rootPath: OllamaProvider.liveLocalBlobRefCounts(in: model.rootPath)] : [:]
             let preflight = await preflightArchive(
                 models: [model],
-                sharedBlobRefCounts: ProviderRegistry.holderCounts(for: [model], ollamaRefCounts: liveOllamaRefs),
                 options: options,
                 checkProcesses: false
             )
@@ -1992,6 +1994,35 @@ public actor TransferEngine {
         return model.providerId == .huggingFace
             ? try HuggingFaceSharedBlobStore.walkRepo(at: folderURL)
             : try PathHelpers.walkModelFolder(rootURL: folderURL)
+    }
+
+    /// `model` with the disk space and hard links that its files have now, for counting what removing it would free. Leaves
+    /// out files that the scan didn't list, because cleanup doesn't remove a folder that has any. Also leaves out what
+    /// counting doesn't need, such as the metadata.
+    private static func asOnDisk(_ model: LocalModel) -> LocalModel {
+        let files = model.files.map { file in
+            file.absolutePath.map {
+                PathHelpers.fileRecord(
+                    at: URL(fileURLWithPath: $0), relativePath: file.relativePath, isInSharedStore: model.isInSharedStore(file)
+                )
+            } ?? file
+        }
+        let folderURL = URL(fileURLWithPath: model.fullPath)
+        let unlistedHardLinks = PathHelpers.isDirectory(at: folderURL)
+            ? try? PathHelpers.walkModelFolder(rootURL: folderURL).unlistedHardLinks : nil
+        return LocalModel(
+            id: model.id,
+            providerId: model.providerId,
+            displayName: model.displayName,
+            rootPath: model.rootPath,
+            relativePath: model.relativePath,
+            fullPath: model.fullPath,
+            totalBytes: files.reduce(0) { $0 + $1.sizeBytes },
+            allocatedBytes: files.reduce(0) { $0 + $1.allocatedBytes },
+            fileCount: files.count,
+            files: files,
+            unlistedHardLinks: unlistedHardLinks ?? [:]
+        )
     }
 
     /// 0 if the file has another hard link, because that keeps its data on disk.
