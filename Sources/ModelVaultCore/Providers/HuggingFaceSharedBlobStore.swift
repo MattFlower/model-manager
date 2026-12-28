@@ -86,20 +86,21 @@ enum HuggingFaceSharedBlobStore {
     ///
     /// `.refs` may leave out a repo, so this checks every link of every repo on disk. Call it before removing the repo,
     /// while links that go through it can still be followed. If part of the cache or any archive can't be read, no file
-    /// qualifies.
+    /// qualifies. A repo that has the data under another name, as one that was put back from the Trash does, doesn't need
+    /// the shared file.
     static func storeBlobsUsedOnly(
         byRepoAt repoURL: URL,
         files: [ModelFileRecord],
         archives: () throws -> [ArchiveManifest]
     ) -> Set<URL> {
         let blobs = storeBlobs(in: files, ofRepoAt: repoURL)
+        // Reading the archives can take a while, so look at the repos after that. They may have new links by then.
         guard !blobs.isEmpty,
-              let usedElsewhere = try? filesLinked(
-                  from: otherRepos(than: repoURL), linkTargets: linkTargets(of: archives(), inHubOf: repoURL)
-              ) else { return [] }
+              let neededByArchives = try? filesLinked(from: [], linkTargets: linkTargets(of: archives(), inHubOf: repoURL)),
+              let neededByRepos = try? filesNeeded(byReposOtherThan: repoURL) else { return [] }
         return blobs.filter { blob in
             guard let file = try? fileStatus(blob.path, followLinks: false) else { return false }
-            return !usedElsewhere.contains(FileIdentity(file))
+            return !neededByArchives.contains(FileIdentity(file)) && !neededByRepos.contains(FileIdentity(file))
         }
     }
 
@@ -140,6 +141,47 @@ enum HuggingFaceSharedBlobStore {
         var linked: Set<FileIdentity> = []
         try followLinks(from: folders, linkTargets: linkTargets) { _, file in linked.insert(FileIdentity(file)) }
         return linked
+    }
+
+    /// The files that links in the other repos of the hub lead to, except those that they lead to only by names that remain
+    /// without the repo and the shared store, such as hard links in another repo. Those names keep the data on disk, so the
+    /// links don't need the stored file. Throws if anything can't be read.
+    private static func filesNeeded(byReposOtherThan repoURL: URL) throws -> Set<FileIdentity> {
+        let storeURL = repoURL.deletingLastPathComponent().appendingPathComponent("blobs")
+        let removed = Set(try [storeURL, repoURL].map { FileIdentity(try fileStatus($0.path, followLinks: true)) })
+        var needed: Set<FileIdentity> = []
+        try followLinks(from: otherRepos(than: repoURL), linkTargets: []) { path, file in
+            if file.st_nlink == 1 || mayLead(path, into: removed) { needed.insert(FileIdentity(file)) }
+        }
+        return needed
+    }
+
+    /// Whether the name of a file that `path` leads to is anywhere in `folders`. Looks at the disk, because a path can be
+    /// spelled in many ways. True if that can't be established.
+    private static func mayLead(_ path: String, into folders: Set<FileIdentity>) -> Bool {
+        guard var parent = folderOfFile(at: path) else { return true }
+        var last: FileIdentity?
+        while let info = try? fileStatus(parent, followLinks: true) {
+            let folder = FileIdentity(info)
+            if folders.contains(folder) { return true }
+            if folder == last { return false } // "/.." is "/".
+            last = folder
+            parent += "/.."
+        }
+        return true
+    }
+
+    /// The folder with the name of a file that `path` leads to, after following links. Nil if that can't be established.
+    private static func folderOfFile(at path: String) -> String? {
+        var path = path
+        for _ in 0...MAXSYMLINKS {
+            guard let item = try? fileStatus(path, followLinks: false) else { return nil }
+            let folder = (path as NSString).deletingLastPathComponent
+            guard item.st_mode & S_IFMT == S_IFLNK else { return folder }
+            guard let target = try? FileManager.default.destinationOfSymbolicLink(atPath: path) else { return nil }
+            path = target.hasPrefix("/") ? target : folder + "/" + target
+        }
+        return nil
     }
 
     /// Calls `found` for each file that `filesLinked` returns, with the path that led to it. A file can come up several times.
