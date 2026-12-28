@@ -62,6 +62,8 @@ Supported built-in providers:
 
 **Overlapping scan locations:** locations with the same path are scanned once. If one location is inside another, both are scanned, because each can find models that the other doesn't. Two models may then list the same file; totals compare files by path and count it once.
 
+**Linked scan locations:** if a location is a symlink, such as after moving `~/.omlx/models` to another drive, the folder it leads to is scanned. The models keep the location's own path in their IDs, so they still match archives made before the move. They are archived, removed and restored in the folder the link leads to. The exception is a stray scan of a link to a folder that is itself one model: that model is identified by the folder's real path.
+
 ---
 
 ## 4. Network Share Vault Layout

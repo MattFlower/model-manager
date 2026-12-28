@@ -54,12 +54,15 @@ public struct ComfyUIProvider: ModelProvider {
         // 3. Individual ComfyUI Desktop installs under ~/ComfyUI-Installs/*/models
         let installsDir = URL(fileURLWithPath: env.expand("~/ComfyUI-Installs"))
         if let installs = try? fm.contentsOfDirectory(
-            at: installsDir,
+            at: PathHelpers.listableFolder(installsDir),
             includingPropertiesForKeys: [.isDirectoryKey],
             options: [.skipsHiddenFiles]
         ) {
+            let isLinked = PathHelpers.isSymlink(at: installsDir)
             for install in installs where PathHelpers.isDirectory(at: install) {
-                let modelsDir = install.appendingPathComponent("models")
+                // Named by the link, so that moving the folder elsewhere and linking to it doesn't change the models' IDs.
+                let installDir = isLinked ? installsDir.appendingPathComponent(install.lastPathComponent) : install
+                let modelsDir = installDir.appendingPathComponent("models")
                 if PathHelpers.isDirectory(at: modelsDir) {
                     candidates.append((modelsDir.path, "ComfyUI (\(install.lastPathComponent))", "default:desktop-install"))
                 }
@@ -81,7 +84,7 @@ public struct ComfyUIProvider: ModelProvider {
 
     public func scan(root: DiscoveredRoot, env: ProviderEnvironment, installStatus: AppInstallStatus) async throws -> [LocalModel] {
         let fm = FileManager.default
-        let rootURL = URL(fileURLWithPath: root.path)
+        let rootURL = PathHelpers.listableFolder(URL(fileURLWithPath: root.path))
 
         guard let categoryDirs = try? fm.contentsOfDirectory(
             at: rootURL,

@@ -41,7 +41,7 @@ public struct HuggingFaceProvider: ModelProvider {
         holders: HuggingFaceSharedBlobStore.StoreHolders
     ) throws -> [LocalModel] {
         let fm = FileManager.default
-        let rootURL = URL(fileURLWithPath: root.path)
+        let rootURL = PathHelpers.listableFolder(URL(fileURLWithPath: root.path))
         guard let entries = try? fm.contentsOfDirectory(
             at: rootURL,
             includingPropertiesForKeys: [.isDirectoryKey],

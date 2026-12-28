@@ -61,7 +61,7 @@ func scanDirectoryPerModel(
     maxOrgDepth: Int = 2
 ) throws -> [LocalModel] {
     let fm = FileManager.default
-    let rootURL = URL(fileURLWithPath: root.path)
+    let rootURL = PathHelpers.listableFolder(URL(fileURLWithPath: root.path))
     var models: [LocalModel] = []
 
     guard let topLevel = try? fm.contentsOfDirectory(
