@@ -1761,9 +1761,9 @@ public actor TransferEngine {
         }
         // The archive can't be found any more, so finish deleting it even if some files of its folder can't be deleted now.
         var leftover: (folder: URL, reason: String)?
-        if let moved, moved.brokenLinkTarget != nil {
-            // If this fails, the link is still hidden, so it doesn't keep the app from reading the other archives.
-            unlink(moved.url.path)
+        var linkNote: String?
+        if let moved, let target = moved.brokenLinkTarget {
+            linkNote = await deleteBrokenLink(moved.url, to: target, of: manifest)
         } else if var folder = moved?.url {
             do {
                 folder = try vault.markAsDeleted(folder)
@@ -1775,9 +1775,6 @@ public actor TransferEngine {
 
         // For Ollama, garbage-collect NAS blobs no longer referenced by any remaining archive
         var auditDetail = "Removed archive \(MessageText.singleLine(String(manifest.archiveId.prefix(8)))) from share"
-        let linkNote = moved?.brokenLinkTarget.map {
-            "Its folder \(MessageText.singleLine(manifest.archiveFolderRelativePath)) was a link to \(MessageText.singleLine($0)), which can't be found. Only the link was deleted, so if the archive's files are still there, such as on a disk that isn't connected, they still use space"
-        }
         if let linkNote { auditDetail += ". \(linkNote)" }
         if manifest.providerId == .ollama {
             do {
@@ -1797,7 +1794,7 @@ public actor TransferEngine {
             }
         }
 
-        // Before anything else can fail, because the link is gone and nothing else says where it led.
+        // Before anything else can fail, because nothing else says where the link led.
         if let linkNote {
             await onWarning?("The archive of \(MessageText.singleLine(manifest.displayName)) was deleted. \(linkNote).")
         }
@@ -1900,17 +1897,35 @@ public actor TransferEngine {
         throw notDeleted("was replaced or works again now. Try again.")
     }
 
+    /// Deletes a link that `hideBrokenLink` hid, and returns what to tell the user about it. If it can't be deleted, it stays
+    /// hidden, so it doesn't keep the app from reading the other archives. If it isn't found, it may still exist, such as on a
+    /// share that was disconnected, so the message leaves that open.
+    private func deleteBrokenLink(_ hidden: URL, to target: String, of manifest: ArchiveManifest) async -> String {
+        let link = "Its folder \(MessageText.singleLine(manifest.archiveFolderRelativePath)) was a link to \(MessageText.singleLine(target)), which can't be found"
+        do {
+            try await faultHook.beforeDeleteBrokenLink(at: hidden)
+            guard unlink(hidden.path) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        } catch {
+            return "\(link). The link couldn't be deleted. (\(MessageText.message(of: error))) If it's still on the share, it is hidden as \(MessageText.singleLine(pathInVault(hidden))), and the app ignores it. If the archive's files still exist, such as on a disk that isn't connected, they still use space"
+        }
+        return "\(link). Only the link was deleted, so if the archive's files are still there, such as on a disk that isn't connected, they still use space"
+    }
+
+    /// The path of `url` in the vault, for messages.
+    private func pathInVault(_ url: URL) -> String {
+        PathHelpers.components(url.path).dropFirst(PathHelpers.components(vault.rootURL.path).count).joined(separator: "/")
+    }
+
     /// Moves something that must not be deleted back to where `moveFolderAway` took it from.
     private func moveBack(_ staged: URL, of manifest: ArchiveManifest) async throws {
         let folder = vault.archiveDirectoryURL(for: manifest)
-        let stagedPath = PathHelpers.components(staged.path).dropFirst(PathHelpers.components(vault.rootURL.path).count)
         do {
             try await faultHook.beforeMoveArchiveFolder(from: staged, to: folder)
             try FileManager.default.moveItem(at: staged, to: folder)
         } catch {
             throw TransferError.archiveNotMovedBack(
                 folder: manifest.archiveFolderRelativePath,
-                stagingFolder: stagedPath.joined(separator: "/"),
+                stagingFolder: pathInVault(staged),
                 detail: error.localizedDescription
             )
         }
