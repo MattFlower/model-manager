@@ -183,18 +183,34 @@ public struct VaultStore: Sendable {
     }
 
     /// The archives that have a folder in the vault but aren't in `index`, with the manifest from that folder. This
-    /// happens when `index/` is lost: `ensureInitialized` creates it again, and it then lists only newer archives.
+    /// happens when `index/` is lost: `ensureInitialized` creates it again, and it then lists only newer archives. It also
+    /// happens when a folder is replaced, such as from a backup: `index` can then list the archive that was there before.
+    /// Only a folder's own manifest tells which archive it holds, so this reads the manifest of every archive folder.
     /// `folder` is where the archive is now, relative to the vault. Throws if an archive folder has no readable manifest.
     func unlistedArchives(index: VaultIndexLoadResult) throws -> [(folder: String, manifest: ArchiveManifest)] {
-        let listed = Set(index.manifests.map(\.archiveFolderRelativePath))
+        let listedIds = Dictionary(grouping: index.manifests, by: \.archiveFolderRelativePath)
+            .mapValues { Set($0.map(\.archiveId)) }
         let folders = try subfolders(of: archivesRootURL.lastPathComponent).flatMap(subfolders)
-        return try folders.filter { !listed.contains($0) }.map { folder in
-            let path = "\(folder)/\(Self.archiveManifestFileName)"
-            do {
-                return (folder, try readManifest(at: rootURL.appendingPathComponent(path)))
-            } catch {
-                throw VaultStoreError.invalidManifest("\(path): \(error.localizedDescription)")
-            }
+        return try folders.compactMap { folder in
+            let manifest = try readArchiveManifest(inFolder: folder)
+            return listedIds[folder]?.contains(manifest.archiveId) == true ? nil : (folder, manifest)
+        }
+    }
+
+    /// Whether the folder that `manifest` names now holds a different archive. False if the folder's own manifest is
+    /// missing or damaged.
+    func folderHoldsAnotherArchive(than manifest: ArchiveManifest) -> Bool {
+        guard let current = try? readArchiveManifest(inFolder: manifest.archiveFolderRelativePath) else { return false }
+        return current.archiveId != manifest.archiveId
+    }
+
+    /// Reads the manifest that an archive folder holds. `folder` is relative to the vault.
+    private func readArchiveManifest(inFolder folder: String) throws -> ArchiveManifest {
+        let path = "\(folder)/\(Self.archiveManifestFileName)"
+        do {
+            return try readManifest(at: rootURL.appendingPathComponent(path))
+        } catch {
+            throw VaultStoreError.invalidManifest("\(path): \(error.localizedDescription)")
         }
     }
 
