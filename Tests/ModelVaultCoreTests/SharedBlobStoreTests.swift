@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import SQLite3
 import Testing
 @testable import ModelVaultCore
 
@@ -94,6 +95,39 @@ struct SharedBlobStoreTests {
             copyOnly.keepLocalCopyOnArchive = true
             let manifest = try await engine.archive(model: model, options: copyOnly)
             return try await engine.freeLocalSpaceIfArchived(model: model, manifest: manifest, cleanupMode: mode)
+        }
+
+        /// Archives `model` and moves the local copy to the Trash, in one step or two.
+        func moveToTrash(_ model: LocalModel, whileArchiving: Bool) async throws {
+            if whileArchiving {
+                var options = options
+                options.cleanupMode = .moveToTrash
+                _ = try await engine.archive(model: model, options: options)
+            } else {
+                try await freeLocalCopy(of: model, mode: .moveToTrash)
+            }
+        }
+
+        /// Whether the stored file can be hard-linked into the repo "Solo". A folder that can't be written to stands in for
+        /// a store on another volume: neither allows the link. Allow it again before cleaning up the sandbox.
+        func setHardLinks(allowed: Bool) {
+            for repo in [hub, sandbox.baseURL.appendingPathComponent("Trash")].map({ $0.appendingPathComponent("models--org--Solo") }) {
+                try? FileManager.default.setAttributes(
+                    [.posixPermissions: allowed ? 0o755 : 0o555], ofItemAtPath: repo.appendingPathComponent("blobs").path
+                )
+            }
+        }
+
+        /// Makes saving an audit record fail, as on a full disk. Other tables can still be written to.
+        func refuseAuditRecords(withStatus status: String? = nil) throws {
+            var db: OpaquePointer?
+            defer { sqlite3_close(db) }
+            try #require(sqlite3_open(sandbox.dbURL.path, &db) == SQLITE_OK)
+            let condition = status.map { "WHEN NEW.status = '\($0)'" } ?? ""
+            try #require(sqlite3_exec(db, """
+                CREATE TRIGGER refuse_audit BEFORE INSERT ON audit_log \(condition)
+                BEGIN SELECT RAISE(ABORT, 'database or disk is full'); END;
+                """, nil, nil, nil) == SQLITE_OK)
         }
 
         /// Saves an archive like versions before shared-store support did: with the repo's links, but not the stored files
@@ -485,32 +519,89 @@ struct SharedBlobStoreTests {
         // The Trash already has an item with the stored file's name, so the file gets another name there.
         _ = try fixture.trash.moveIn(fixture.sandbox.writeFile("other/\(Self.xetHash)", data: Data("other".utf8)))
         let nameInTrash = Self.xetHash + " 2"
-        // A folder that can't be written to stands in for a store on another volume: neither allows the hard link.
-        let etag = SyntheticSandbox.sha256Hex(Self.weights)
-        let blobs = fixture.hub.appendingPathComponent("models--org--Solo/blobs")
-        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: blobs.path)
-        defer {
-            for folder in [blobs, fixture.sandbox.baseURL.appendingPathComponent("Trash/models--org--Solo/blobs")] {
-                try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: folder.path)
-            }
-        }
+        fixture.setHardLinks(allowed: false)
+        defer { fixture.setHardLinks(allowed: true) }
 
-        if whileArchiving {
-            var options = fixture.options
-            options.cleanupMode = .moveToTrash
-            _ = try await fixture.engine.archive(model: model, options: options)
-        } else {
-            try await fixture.freeLocalCopy(of: model, mode: .moveToTrash)
-        }
+        try await fixture.moveToTrash(model, whileArchiving: whileArchiving)
         #expect(fixture.trash.items == [Self.xetHash, nameInTrash, "models--org--Solo"])
-        let audit = try #require(try await fixture.database.fetchAuditLog(limit: 1).first)
+        let audits = try await fixture.database.fetchAuditLog()
+        let audit = try #require(audits.first)
+        #expect(audit.action == (whileArchiving ? "archive" : "delete_local"))
         #expect(audit.detail.contains("separate items"))
         #expect(audit.detail.hasSuffix(": \(nameInTrash)"))
+        #expect(audits.allSatisfy { $0.status == "completed" }) // It replaced the list from before the move.
 
         for item in [nameInTrash, "models--org--Solo"] { try fixture.trash.putBack(item) }
         #expect(try fixture.snapshotContents("Solo") == Self.weights)
-        #expect(try FileManager.default.destinationOfSymbolicLink(atPath: blobs.appendingPathComponent(etag).path) == "../../blobs/c3/\(Self.xetHash)")
+        let link = fixture.hub.appendingPathComponent("models--org--Solo/blobs/\(SyntheticSandbox.sha256Hex(Self.weights))")
+        #expect(try FileManager.default.destinationOfSymbolicLink(atPath: link.path) == "../../blobs/c3/\(Self.xetHash)")
         #expect(try #require(await fixture.scan().models.first).sharedBytes == 0) // Its .refs file stayed, so it is still tracked.
+    }
+
+    @Test("Nothing goes to the Trash if the list of separate weights can't be saved first", arguments: [false, true])
+    func trashNeedsSavedList(whileArchiving: Bool) async throws {
+        let fixture = try Fixture(repos: ["Solo"])
+        defer { fixture.sandbox.cleanup() }
+        let model = try #require(await fixture.scan().models.first)
+        fixture.setHardLinks(allowed: false)
+        defer { fixture.setHardLinks(allowed: true) }
+        try fixture.refuseAuditRecords()
+
+        let error = await #expect(throws: TransferError.self) {
+            try await fixture.moveToTrash(model, whileArchiving: whileArchiving)
+        }
+        let message = try #require(error?.localizedDescription)
+        #expect(message.contains("NOT moved to the Trash") && message.contains("disk is full"))
+        #expect(fixture.trash.items.isEmpty)
+        #expect(fixture.storeBlobExists)
+        #expect(try fixture.snapshotContents("Solo") == Self.weights)
+        #expect(try fixture.vault.loadAllManifests().count == 1)
+    }
+
+    @Test("A repo that is one item in the Trash doesn't need the audit log", arguments: [false, true])
+    func trashOfOneItemNeedsNoList(whileArchiving: Bool) async throws {
+        let fixture = try Fixture(repos: ["Solo"])
+        defer { fixture.sandbox.cleanup() }
+        let model = try #require(await fixture.scan().models.first)
+        try fixture.refuseAuditRecords()
+
+        try await fixture.moveToTrash(model, whileArchiving: whileArchiving)
+        #expect(fixture.trash.items == ["models--org--Solo"])
+    }
+
+    /// The same is left in the audit log if the app quits after the move.
+    @Test("The list of separate weights is still there if the audit log can't be written after the move", arguments: [false, true])
+    func listSurvivesFailedFinalRecord(whileArchiving: Bool) async throws {
+        let fixture = try Fixture(repos: ["Solo"])
+        defer { fixture.sandbox.cleanup() }
+        let model = try #require(await fixture.scan().models.first)
+        fixture.setHardLinks(allowed: false)
+        defer { fixture.setHardLinks(allowed: true) }
+        try fixture.refuseAuditRecords(withStatus: "completed")
+
+        try await fixture.moveToTrash(model, whileArchiving: whileArchiving)
+        #expect(fixture.trash.items == [Self.xetHash, "models--org--Solo"])
+        let audits = try await fixture.database.fetchAuditLog()
+        #expect(audits.map(\.status) == ["started"])
+        #expect(audits.first?.modelName == model.displayName)
+        #expect(audits.first?.detail.hasSuffix(": \(Self.xetHash)") == true)
+    }
+
+    @Test("The audit log doesn't ask to put weights back if the repo couldn't be moved to the Trash")
+    func failedTrashReplacesList() async throws {
+        let fixture = try Fixture(repos: ["Solo"])
+        defer { fixture.sandbox.cleanup() }
+        let model = try #require(await fixture.scan().models.first)
+        fixture.setHardLinks(allowed: false)
+        defer { fixture.setHardLinks(allowed: true) }
+        fixture.trash.refuseItems()
+
+        await #expect(throws: CocoaError.self) { try await fixture.moveToTrash(model, whileArchiving: false) }
+        #expect(fixture.storeBlobExists)
+        #expect(try fixture.snapshotContents("Solo") == Self.weights)
+        let audits = try await fixture.database.fetchAuditLog().filter { $0.action == "delete_local" }
+        #expect(audits.map(\.status) == ["failed"])
+        #expect(audits.first?.detail.contains(Self.xetHash) == false)
     }
 
     @Test("A repo that can't be moved to the Trash still works, and leaves nothing unused in the store")

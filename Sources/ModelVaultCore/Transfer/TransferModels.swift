@@ -223,6 +223,7 @@ public enum TransferError: Error, LocalizedError {
     case uncachedVerificationUnavailable(file: String)
     case localContentChanged(model: String, detail: String)
     case archiveIncomplete(model: String)
+    case trashListNotSaved(model: String, detail: String)
     case linkedFileMissing(model: String, path: String)
     case archiveNotDeleted(model: String, detail: String)
     case archiveNotMovedBack(folder: String, stagingFolder: String, detail: String)
@@ -250,6 +251,8 @@ public enum TransferError: Error, LocalizedError {
             return "Local files for \(MessageText.singleLine(model)) changed since scanning/archiving (\(MessageText.singleLine(detail))). Local copy was NOT deleted to prevent data loss."
         case .archiveIncomplete(let model):
             return "The archive of \(MessageText.singleLine(model)) holds only links to some of its files, so it can't stand in for the local copy. Local copy was NOT deleted."
+        case .trashListNotSaved(let model, let detail):
+            return "The local copy of \(MessageText.singleLine(model)) was NOT moved to the Trash. Some of its weight files would become separate items there, and the list of them couldn't be saved in the audit log. Its archive on the share is saved. (\(MessageText.singleLine(detail)))"
         case .linkedFileMissing(let model, let path):
             return "The archive of \(MessageText.singleLine(model)) holds only a link to \(MessageText.singleLine(path)), which is not on this Mac, so the restored model wouldn't work. Local copy was NOT touched."
         case .archiveNotDeleted(let model, let detail):

@@ -602,6 +602,7 @@ public final class AppState {
                 await refreshAll()
                 bannerMessage = "Verified archive and freed \(ByteFormatting.format(reclaimed)) on Mac."
             } catch {
+                await refreshAuditLog()
                 errorAlertMessage = error.localizedDescription
             }
         }
