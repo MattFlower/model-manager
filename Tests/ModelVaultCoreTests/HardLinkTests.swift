@@ -177,7 +177,7 @@ struct HardLinkTests {
             let manifest = URL(fileURLWithPath: model.fullPath)
             try FileManager.default.copyItem(at: manifest, to: manifest.deletingLastPathComponent().appendingPathComponent("copy"))
         }
-        let live = OllamaProvider.liveLocalBlobRefCounts(in: root.path)
+        let live = try OllamaProvider.liveLocalBlobRefCounts(in: root.path)
         let after = ProviderRegistry.computeBatchReclaimableBytes(
             selected: [model], sharedBlobRefCounts: ProviderRegistry.holderCounts(for: [model], ollamaRefCounts: [root.path: live])
         )

@@ -284,28 +284,25 @@ public actor TransferEngine {
 
         let archives = models.contains(where: \.usesHuggingFaceSharedStore) ? KnownArchives(in: vault, index: index.get) : .none
         let neededByArchives = SharedFilesNeededByArchives(of: models, by: archives)
-        warnings += Self.warnings(about: neededByArchives, by: archives, whenArchiving: models)
+        let ollama = Self.ollamaBlobUse(of: models)
+        warnings += Self.warnings(about: neededByArchives, by: archives, whenArchiving: models) + ollama.warnings
         let modelsNow = models.map(Self.asOnDisk)
-        let ollamaRoots = Set(models.filter { $0.providerId == .ollama }.map(\.rootPath))
-        let ollamaRefCounts = Dictionary(uniqueKeysWithValues: ollamaRoots.map {
-            ($0, OllamaProvider.liveLocalBlobRefCounts(in: $0))
-        })
         let batch = ProviderRegistry.computeBatchReclaimableBytes(
             selected: modelsNow,
-            sharedBlobRefCounts: ProviderRegistry.holderCounts(for: modelsNow, ollamaRefCounts: ollamaRefCounts),
-            keptBlobPaths: neededByArchives.paths(whenArchiving: models)
+            sharedBlobRefCounts: ProviderRegistry.holderCounts(for: modelsNow, ollamaRefCounts: ollama.refCounts),
+            keptBlobPaths: neededByArchives.paths(whenArchiving: models).union(ollama.keptPaths)
         )
 
         if batch.remainingSharedBytes > 0 {
             warnings.append(SafetyWarning(
                 severity: .info,
                 title: "Shared blobs will stay on Mac",
-                detail: "\(ByteFormatting.format(batch.remainingSharedBytes)) is still used outside this selection (by other local models, by archives that don't hold their own copy, or by hard links to the same files, such as from a model in the Trash) and will stay on disk."
+                detail: "\(ByteFormatting.format(batch.remainingSharedBytes)) is or might still be used outside this selection (by other local models, by archives that don't hold their own copy, or by hard links to the same files, such as from a model in the Trash) and will stay on disk."
             ))
             dryRun.append(DryRunOperation(
                 verb: "KEEP_SHARED",
                 bytes: batch.remainingSharedBytes,
-                note: "Blobs still used outside this selection"
+                note: "Blobs that are or might still be used outside this selection"
             ))
         }
 
@@ -346,6 +343,30 @@ public actor TransferEngine {
             warnings: warnings,
             dryRunOperations: dryRun
         )
+    }
+
+    /// How many models use each blob now, for `ProviderRegistry.holderCounts`, and the blobs of `models` that cleanup will
+    /// keep because that can't be established, by path.
+    private static func ollamaBlobUse(
+        of models: [LocalModel]
+    ) -> (refCounts: [String: [String: Int]], keptPaths: Set<String>, warnings: [SafetyWarning]) {
+        var refCounts: [String: [String: Int]] = [:]
+        var keptPaths: Set<String> = []
+        var warnings: [SafetyWarning] = []
+        let modelsByRoot = Dictionary(grouping: models.filter { $0.providerId == .ollama }, by: \.rootPath)
+        for (rootPath, models) in modelsByRoot.sorted(by: { $0.key < $1.key }) {
+            do {
+                refCounts[rootPath] = try OllamaProvider.liveLocalBlobRefCounts(in: rootPath)
+            } catch {
+                keptPaths.formUnion(models.flatMap { model in model.files.filter(model.isInSharedStore).compactMap(\.absolutePath) })
+                warnings.append(SafetyWarning(
+                    severity: .warning,
+                    title: "Ollama files will stay on Mac",
+                    detail: "\(error.localizedDescription) A model there might need the same files as this selection, so those will stay on disk. To free the space, first repair or delete what can't be read."
+                ))
+            }
+        }
+        return (refCounts, keptPaths, warnings)
     }
 
     /// Says which archives need shared files of `models`, so that cleanup will keep those.
@@ -637,7 +658,7 @@ public actor TransferEngine {
         let throttler = ChunkProgressThrottler(minIntervalMs: 250)
         var totalTransferred: Int64 = 0
         var totalReclaimed: Int64 = 0
-        var trashNote = ""
+        var cleanupResultNote = ""
         var auditId = UUID().uuidString
 
         @Sendable func emit(
@@ -1129,15 +1150,15 @@ public actor TransferEngine {
                 )
                 let cleanup = try await performLocalCleanup(model: model, mode: options.cleanupMode)
                 totalReclaimed = cleanup.reclaimedBytes
-                trashNote = cleanup.trashNote
+                cleanupResultNote = cleanup.note
                 auditId = cleanup.auditId
             }
 
             let cleanupNote = options.keepLocalCopyOnArchive
                 ? "kept local copy"
                 : (options.cleanupMode == .moveToTrash
-                    ? "moved local copy to Trash (empty Trash to reclaim space)\(trashNote)"
-                    : "reclaimed \(ByteFormatting.format(totalReclaimed))")
+                    ? "moved local copy to Trash (empty Trash to reclaim space)"
+                    : "reclaimed \(ByteFormatting.format(totalReclaimed))") + cleanupResultNote
             try? await database.appendAudit(AuditRecord(
                 id: auditId,
                 action: "archive",
@@ -1599,7 +1620,7 @@ public actor TransferEngine {
         let reclaimed = cleanup.reclaimedBytes
         let shortId = MessageText.singleLine(String(manifest.archiveId.prefix(8)))
         let detail = cleanupMode == .moveToTrash
-            ? "Moved local copy to macOS Trash after verifying archive \(shortId) (empty Trash to reclaim space)\(cleanup.trashNote)"
+            ? "Moved local copy to macOS Trash after verifying archive \(shortId) (empty Trash to reclaim space)"
             : "Freed \(ByteFormatting.format(reclaimed)) after verifying archive \(shortId)"
         try? await database.appendAudit(AuditRecord(
             id: cleanup.auditId,
@@ -1609,7 +1630,7 @@ public actor TransferEngine {
             bytesTransferred: 0,
             bytesReclaimed: reclaimed,
             status: "completed",
-            detail: detail
+            detail: detail + cleanup.note
         ))
         return reclaimed
     }
@@ -1856,12 +1877,18 @@ public actor TransferEngine {
         /// Where shared-store files are in the Trash if they became items of their own, because they couldn't go in with
         /// their repo.
         var separatelyTrashed: [URL] = []
+        /// Why all of an Ollama model's blobs stayed, if they did because another model might need them.
+        var blobsKeptBecause: (any Error)?
         /// The ID for the audit record of the finished cleanup. It replaces the record that `recordTrashStart` saved, if
         /// any. If it can't be saved, that one still lists the files that went to the Trash separately.
         var auditId = UUID().uuidString
 
-        /// For the end of an audit message: what "Put Back" on the repo folder alone would leave in the Trash.
-        var trashNote: String {
+        /// For the end of an audit message: which files stayed on the Mac, or what "Put Back" on the repo folder alone would
+        /// leave in the Trash.
+        var note: String {
+            if let blobsKeptBecause {
+                return ". Its files in blobs/ stayed on the Mac, because another Ollama model might need them. (\(blobsKeptBecause.localizedDescription))"
+            }
             guard !separatelyTrashed.isEmpty else { return "" }
             let names = separatelyTrashed.map(\.lastPathComponent).sorted().joined(separator: ", ")
             return ". \(separatelyTrashed.count) weight file(s) went to the Trash as separate items. "
@@ -1921,8 +1948,13 @@ public actor TransferEngine {
                 )
             }
 
-            // 2. Recompute LIVE local blob refcounts directly from disk!
-            let liveRefs = OllamaProvider.liveLocalBlobRefCounts(in: model.rootPath)
+            // 2. Recompute LIVE local blob refcounts directly from disk! Without them, any blob might still be needed.
+            let liveRefs: [String: Int]
+            do {
+                liveRefs = try OllamaProvider.liveLocalBlobRefCounts(in: model.rootPath)
+            } catch {
+                return LocalCleanupResult(reclaimedBytes: reclaimed, blobsKeptBecause: error)
+            }
             let blobsRoot = URL(fileURLWithPath: model.rootPath).appendingPathComponent("blobs")
 
             // 3. Delete ONLY blobs with 0 remaining local references

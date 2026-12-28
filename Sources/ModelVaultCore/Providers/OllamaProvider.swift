@@ -8,6 +8,24 @@ private struct OllamaManifestDocument: Decodable {
     }
     let config: Descriptor?
     let layers: [Descriptor]?
+    /// Ollama always writes this field, but it can be null or empty, such as for a cloud model.
+    let hasLayersField: Bool
+
+    private enum CodingKeys: String, CodingKey { case config, layers }
+
+    init(from decoder: any Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        config = try fields.decodeIfPresent(Descriptor.self, forKey: .config)
+        layers = try fields.decodeIfPresent([Descriptor].self, forKey: .layers)
+        hasLayersField = fields.contains(.layers)
+    }
+}
+
+/// A manifest, or a folder of manifests, that can't be read. Its models might use any of the files in `blobs/`.
+struct UnreadableOllamaManifest: LocalizedError {
+    let path: String
+
+    var errorDescription: String? { "\(MessageText.singleLine(path)) can't be read." }
 }
 
 public struct OllamaProvider: ModelProvider {
@@ -172,31 +190,52 @@ public struct OllamaProvider: ModelProvider {
 
     /// Re-computes live local blob reference counts directly from disk (never relies on stale UI state before deleting blobs!).
     /// Keyed by blob name and without hard links, so these can't be used as `ScanResult.sharedBlobRefCounts`.
-    public static func liveLocalBlobRefCounts(in modelsRootPath: String) -> [String: Int] {
-        let fm = FileManager.default
-        let manifestsRoot = URL(fileURLWithPath: modelsRootPath).appendingPathComponent("manifests")
-        guard PathHelpers.isDirectory(at: manifestsRoot),
-              let enumerator = fm.enumerator(at: manifestsRoot, includingPropertiesForKeys: [.isRegularFileKey], options: [.skipsHiddenFiles]) else {
-            return [:]
-        }
-
+    /// Throws if any manifest can't be read, because that model might use any blob.
+    public static func liveLocalBlobRefCounts(in modelsRootPath: String) throws -> [String: Int] {
         var counts: [String: Int] = [:]
-        for case let fileURL as URL in enumerator {
-            for name in blobNames(inManifestAt: fileURL) ?? [] {
-                counts[name, default: 0] += 1
+        for path in try manifestPaths(in: modelsRootPath) {
+            guard let names = blobNames(inManifestAt: URL(fileURLWithPath: path)) else {
+                throw UnreadableOllamaManifest(path: path)
             }
+            for name in names { counts[name, default: 0] += 1 }
         }
         return counts
     }
 
-    /// The blobs that a model's manifest uses now, or nil if it can't be read.
+    /// Everything in the `manifests` folder that isn't a folder. Follows links to folders, as Ollama does. Leaves out names
+    /// that start with a dot, because a model's name can't. Throws if any folder can't be read.
+    private static func manifestPaths(in modelsRootPath: String) throws -> [String] {
+        var manifests: [String] = []
+        var itemsToVisit = [URL(fileURLWithPath: modelsRootPath).appendingPathComponent("manifests").path]
+        var seenFolders: Set<FileIdentity> = [] // Links can form loops.
+        while let path = itemsToVisit.popLast() {
+            do {
+                let item = try fileStatus(path, followLinks: true)
+                guard item.st_mode & S_IFMT == S_IFDIR else {
+                    manifests.append(path)
+                    continue
+                }
+                guard seenFolders.insert(FileIdentity(item)).inserted else { continue }
+                let names = try FileManager.default.contentsOfDirectory(atPath: path).filter { !$0.hasPrefix(".") }
+                itemsToVisit += names.map { path + "/" + $0 }
+            } catch {
+                throw UnreadableOllamaManifest(path: path)
+            }
+        }
+        return manifests
+    }
+
+    /// The blobs that a model's manifest uses now, or nil if it can't be read. One that lacks something that Ollama always
+    /// writes is damaged or in a format that isn't known here, so it counts as unreadable too.
     static func blobNames(inManifestAt url: URL) -> Set<String>? {
         // Reading something else, such as a named pipe, may never end.
-        guard let values = try? url.resourceValues(forKeys: [.isRegularFileKey]), values.isRegularFile == true,
+        guard let file = try? fileStatus(url.path, followLinks: true), file.st_mode & S_IFMT == S_IFREG,
               let data = try? Data(contentsOf: url),
-              let doc = try? JSONDecoder().decode(OllamaManifestDocument.self, from: data) else { return nil }
-        let digests = [doc.config?.digest].compactMap { $0 } + (doc.layers ?? []).map(\.digest)
-        return Set(digests.map(blobFileName(fromDigest:)))
+              let doc = try? JSONDecoder().decode(OllamaManifestDocument.self, from: data),
+              let config = doc.config, doc.hasLayersField else { return nil }
+        let names = ([config] + (doc.layers ?? [])).map { blobFileName(fromDigest: $0.digest) }
+        guard names.allSatisfy({ $0.wholeMatch(of: #/sha256-[0-9A-Fa-f]{64}/#) != nil }) else { return nil }
+        return Set(names)
     }
 
     private static func collectRegularFiles(under directory: URL) -> [URL] {
