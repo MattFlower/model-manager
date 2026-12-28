@@ -685,8 +685,11 @@ struct SharedBlobStoreTests {
         }
         try fixture.list("B")
 
-        let model = try #require(await fixture.scan().models.first { $0.displayName == "org/A" })
+        let scan = await fixture.scan()
+        let model = try #require(scan.models.first { $0.displayName == "org/A" })
         #expect(model.sharedBytes == PathHelpers.fileAttributes(at: fixture.storeBlob).allocated)
+        let batch = ProviderRegistry.computeBatchReclaimableBytes(selected: [model], sharedBlobRefCounts: scan.sharedBlobRefCounts)
+        #expect(batch == (model.reclaimableBytes, model.sharedBytes))
         #expect(try await fixture.freeLocalCopy(of: model) == model.reclaimableBytes)
         #expect(fixture.storeBlobExists)
     }
