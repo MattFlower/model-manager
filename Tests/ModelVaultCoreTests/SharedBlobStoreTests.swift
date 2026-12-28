@@ -191,6 +191,7 @@ struct SharedBlobStoreTests {
         let blobBytes = PathHelpers.fileAttributes(at: fixture.storeBlob).allocated
         #expect(scan.models.allSatisfy { $0.sharedBytes == blobBytes && $0.reclaimableBytes < blobBytes })
         #expect(scan.totalLocalAllocatedBytes == scan.models.reduce(0) { $0 + $1.allocatedBytes } - blobBytes)
+        #expect(scan.localAllocatedBytes(for: .huggingFace) == scan.totalLocalAllocatedBytes)
 
         func batch(_ models: [LocalModel], _ scan: ScanResult) -> (reclaimableBytes: Int64, remainingSharedBytes: Int64) {
             ProviderRegistry.computeBatchReclaimableBytes(selected: models, sharedBlobRefCounts: scan.sharedBlobRefCounts)

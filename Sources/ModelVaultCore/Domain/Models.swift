@@ -449,7 +449,6 @@ public struct CatalogEntry: Sendable, Hashable, Identifiable {
         }
     }
 
-    public var sizeOnMac: Int64 { local?.allocatedBytes ?? 0 }
     public var reclaimableOnMac: Int64 { local?.reclaimableBytes ?? 0 }
     public var sizeInArchive: Int64 { archive?.totalBytes ?? 0 }
     public var displaySize: Int64 { local?.allocatedBytes ?? archive?.totalBytes ?? 0 }
@@ -489,8 +488,22 @@ public struct ScanResult: Sendable {
 
     /// Counts each file once, however many models use it and whichever of its hard links they use.
     public var totalLocalAllocatedBytes: Int64 {
-        // What removing every model would free if nothing else used their files.
-        ProviderRegistry.computeBatchReclaimableBytes(selected: models, sharedBlobRefCounts: [:]).reclaimableBytes
+        Self.allocatedBytes(of: models)
+    }
+
+    /// `totalLocalAllocatedBytes` for the models of one provider. A file that several providers' models use counts for
+    /// each of those providers.
+    public func localAllocatedBytes(for provider: ProviderID) -> Int64 {
+        Self.allocatedBytes(of: models.filter { $0.providerId == provider })
+    }
+
+    private static func allocatedBytes(of models: [LocalModel]) -> Int64 {
+        // A stray model is listed twice if both it and the folder it is in were scanned. The ID alone can't tell, because
+        // two models can have the same one if a path has a colon. In UTF-8, as in `computeBatchReclaimableBytes`.
+        var seen: Set<[Data]> = []
+        let distinct = models.filter { seen.insert([Data($0.id.utf8), Data($0.relativePath.utf8)]).inserted }
+        // What removing all of these models would free if nothing else used their files.
+        return ProviderRegistry.computeBatchReclaimableBytes(selected: distinct, sharedBlobRefCounts: [:]).reclaimableBytes
     }
 
     public init(

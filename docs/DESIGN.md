@@ -57,7 +57,7 @@ Supported built-in providers:
 6. **Additional Built-Ins** (shown only when present): LM Studio (`~/.lmstudio/models`, `~/.cache/lm-studio/models`), `llama.cpp` (`~/Library/Caches/llama.cpp`), Whisper (`~/.cache/whisper`), PyTorch (`~/.cache/torch/hub/checkpoints`), Jan, GPT4All, Draw Things, DiffusionBee.
 7. **Custom Folders & Stray Model Finder**: user-added directories and optional heuristic scan grouping sharded `.safetensors` / `.gguf` / `.ckpt` / `.onnx` / `.mlmodelc` files.
 
-**Hard links:** scans of every provider record the device and inode number of files that have several names. Total disk usage counts such a file once, and a selection's reclaimable size includes it only if every name of the file, and every model that uses it, is in the selection.
+**Hard links:** scans of every provider record the device and inode number of files that have several names. Total disk usage counts such a file once, as does each provider's disk usage in the app, and a selection's reclaimable size includes it only if every name of the file, and every model that uses it, is in the selection.
 
 ---
 
