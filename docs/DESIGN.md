@@ -64,6 +64,8 @@ Supported built-in providers:
 
 **Linked scan locations:** if a location is a symlink, such as after moving `~/.omlx/models` to another drive, the folder it leads to is scanned. The models keep the location's own path in their IDs, so they still match archives made before the move. They are archived, removed and restored in the folder the link leads to. The exception is a stray scan of a link to a folder that is itself one model: that model is identified by the folder's real path.
 
+**Model IDs:** a model is identified by `<provider>:<location>:<path in the location>`, and its archives store that ID as `modelKey`. Archiving a model again replaces the archives with the same ID, so two models must never share one. `%` and `:` in the location are therefore written as `%25` and `%3A`; otherwise `B:C.gguf` in `A` and `C.gguf` in `A:B` would have the same ID. Older versions didn't do this, so when a manifest is read, a location that isn't escaped in its `modelKey` is found by `originalRoot` and escaped. The file on the share isn't changed.
+
 ---
 
 ## 4. Network Share Vault Layout
