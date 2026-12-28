@@ -186,14 +186,17 @@ public enum PathHelpers {
     /// and while normalizing macOS `/private/var` vs `/var` path prefixes.
     /// Compares the paths by component, because a name in them can start with a combining accent.
     public static func relativePath(of itemURL: URL, under rootURL: URL) -> String {
-        func parts(_ url: URL) -> ArraySlice<Substring> {
+        func parts(_ url: URL, keepingPrivate: Bool = false) -> ArraySlice<Substring> {
             let parts = components(url.standardizedFileURL.path)
+            if keepingPrivate { return parts[...] }
             return parts.count > 1 && parts[0] == "private" ? parts.dropFirst() : parts[...]
         }
         func path(of item: ArraySlice<Substring>, under root: ArraySlice<Substring>) -> String? {
             guard item.count > root.count, item.starts(with: root) else { return nil }
             return item.dropFirst(root.count).joined(separator: "/")
         }
+        // As they are first, because in `/` the `private` folder is a part of the relative path.
+        if let path = path(of: parts(itemURL, keepingPrivate: true), under: parts(rootURL, keepingPrivate: true)) { return path }
         let item = parts(itemURL)
         if let path = path(of: item, under: parts(rootURL)) { return path }
 

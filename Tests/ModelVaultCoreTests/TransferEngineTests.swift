@@ -118,6 +118,7 @@ struct TransferEngineTests {
     @Test("Relative paths compare whole names, and treat /private/var as /var", arguments: [
         ("/r/a/b", "/r", "a/b"), ("/r/a", "/r/", "a"), ("/a", "/", "a"), ("/r/\u{301}a/b", "/r", "\u{301}a/b"),
         ("/\u{301}a/b", "/", "\u{301}a/b"), ("/\u{301}r/\u{301}a", "/\u{301}r", "\u{301}a"), ("/r2/a", "/r", "a"),
+        ("/private/\u{301}a/b", "/", "private/\u{301}a/b"), ("/private/none/b", "/", "private/none/b"),
         ("/r\u{301}/x/a", "/r", "a"), ("/r", "/r", "r"),
         ("/private/var/none/a/b", "/var/none", "a/b"), ("/var/none/a/b", "/private/var/none", "a/b")
     ])
