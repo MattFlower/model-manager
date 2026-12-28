@@ -69,8 +69,12 @@ public final class AppState {
     public var archivedManifests: [ArchiveManifest] = []
     /// The archives as they were when the vault was last read. Unlike `archivedManifests`, may have some that its index lacks.
     private var knownArchives = KnownArchives.none
-    /// Shared files of `scanResult` that cleanup will keep for one of `knownArchives`, so they don't count as reclaimable.
+    /// Which shared files of `scanResult` cleanup may keep, such as for one of `knownArchives`, so that they don't count as
+    /// reclaimable.
     private var neededByArchives = SharedFilesNeededByArchives.none
+    /// True while the vault is being read. Its archives may have changed, so until then no shared Hugging Face file counts
+    /// as reclaimable.
+    public private(set) var isCheckingArchives = false
     @ObservationIgnored private var vaultSyncCount = 0
     public var auditRecords: [AuditRecord] = []
     public var staleStagingEntries: [StaleStagingEntry] = []
@@ -271,15 +275,19 @@ public final class AppState {
         scanResult?.installStatuses[provider] ?? .unknown
     }
 
-    public func batchReclaimableBytes(for entries: [CatalogEntry]) -> (reclaimable: Int64, sharedRetained: Int64) {
+    /// `isPreliminary` is true if more may be reclaimable once the vault has been read.
+    public func batchReclaimableBytes(
+        for entries: [CatalogEntry]
+    ) -> (reclaimable: Int64, sharedRetained: Int64, isPreliminary: Bool) {
         let locals = entries.compactMap(\.local)
         let refs = scanResult?.sharedBlobRefCounts ?? [:]
+        let keptPaths = (isCheckingArchives ? .unknown : neededByArchives).paths(whenArchiving: locals)
         let result = ProviderRegistry.computeBatchReclaimableBytes(
             selected: locals,
             sharedBlobRefCounts: refs,
-            keptBlobPaths: neededByArchives.paths(whenArchiving: locals)
+            keptBlobPaths: keptPaths
         )
-        return (result.reclaimableBytes, result.remainingSharedBytes)
+        return (result.reclaimableBytes, result.remainingSharedBytes, isCheckingArchives && !keptPaths.isEmpty)
     }
 
     // MARK: - Volume Monitoring
@@ -372,6 +380,8 @@ public final class AppState {
         isVaultConnected = true
         vaultSyncCount += 1
         let thisSync = vaultSyncCount
+        isCheckingArchives = true
+        defer { if thisSync == vaultSyncCount { isCheckingArchives = false } }
 
         // Walk .staging and read index/*.json off the main actor so SMB latency never freezes UI (F8)
         let stagingResult = await Task.detached(priority: .utility) {
@@ -400,8 +410,9 @@ public final class AppState {
         // Reading every archive's own manifest takes longer, so do that only if it can matter.
         let usesSharedStore = scanResult?.models.contains(where: \.usesHuggingFaceSharedStore) ?? false
         let manifests = archivedManifests
+        let known = knownArchives
         let archives = await Task.detached(priority: .utility) {
-            usesSharedStore ? KnownArchives(in: store, index: indexResult.get) : KnownArchives(manifests: manifests)
+            usesSharedStore ? KnownArchives(in: store, index: indexResult.get) : known.updated(withIndex: manifests, of: store)
         }.value
         if case VaultStoreError.vaultNotMounted? = archives.error { return } // Keep what is known from before.
         let needed = await sharedFilesNeeded(of: scanResult?.models ?? [], by: archives)
@@ -446,6 +457,7 @@ public final class AppState {
         if config.vaultPath != targetPath { // What the other vault's archives need doesn't matter for this one.
             knownArchives = .none
             neededByArchives = .none
+            isCheckingArchives = false
         }
         config.vaultPath = targetPath
         saveConfig()
@@ -494,7 +506,8 @@ public final class AppState {
         Task {
             let report = await engine.preflightArchive(models: locals, options: options, checkProcesses: true)
             self.isPreparingPreFlight = false
-            self.pendingRequest = PendingTransferRequest(direction: .archive, entries: localEntries, report: report)
+            let ordered = report.archiveOrder.map { localEntries[$0] }
+            self.pendingRequest = PendingTransferRequest(direction: .archive, entries: ordered, report: report)
         }
     }
 
