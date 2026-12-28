@@ -412,12 +412,25 @@ public struct ArchiveManifest: Codable, Sendable, Hashable, Identifiable {
     /// a roundabout path such as `./<name>`. Only the end of a path is returned, whatever folder the path leads to.
     var ollamaBlobNames: Set<String> {
         guard providerId == .ollama else { return [] }
+        return Set(ollamaBlobDigests.compactMap(Self.lastComponent)).union(archivedOllamaBlobNames)
+    }
+
+    /// The names of the files in `ollama-blobs/` that belong to this Ollama archive, so that restoring it brings them back.
+    /// `ollamaBlobDigests` can also name files that the model lacked when it was archived.
+    var archivedOllamaBlobNames: Set<String> {
+        guard providerId == .ollama else { return [] }
+        return Set(files.compactMap { Self.ollamaBlobName(atPath: $0.relativePath) })
+    }
+
+    /// The name of the file in `ollama-blobs/` for a path in the `files` of an Ollama archive. Nil for a manifest.
+    static func ollamaBlobName(atPath path: String) -> String? {
         let prefix = "blobs/"
-        let inFiles = files.map(\.relativePath).filter { $0.hasPrefix(prefix) }.map { String($0.dropFirst(prefix.count)) }
-        return Set((ollamaBlobDigests + inFiles).compactMap { path in
-            // By scalar, because a slash and an accent after it are one character.
-            path.unicodeScalars.split(separator: "/").map(String.init).last { $0 != "." }
-        })
+        return path.hasPrefix(prefix) ? lastComponent(of: String(path.dropFirst(prefix.count))) : nil
+    }
+
+    private static func lastComponent(of path: String) -> String? {
+        // By scalar, because a slash and an accent after it are one character.
+        path.unicodeScalars.split(separator: "/").map(String.init).last { $0 != "." }
     }
 
     /// This manifest with another path for its folder, to compare manifests that may spell the same path differently.

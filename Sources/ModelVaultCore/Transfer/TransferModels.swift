@@ -213,7 +213,11 @@ public struct VerificationReport: Sendable {
     public let verifiedFileCount: Int
     public let totalBytesVerified: Int64
     public let uncachedReadBackUsed: Bool
+    /// Everything that is wrong with the archive, for the user.
     public let mismatches: [String]
+    /// True if every file that the archive lists is there and unchanged, and its Ollama manifests can be read. It may still
+    /// lack files that the model needs, which `mismatches` then names.
+    public let isIntact: Bool
 
     public var isHealthy: Bool { mismatches.isEmpty }
 }

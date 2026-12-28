@@ -409,6 +409,82 @@ struct OllamaManifestsV2Tests {
         #expect(await fixture.scan().models.count == 1)
     }
 
+    @Test("Verifying an archive reads a manifest that is in blobs/, and names a file that the archive lacks")
+    func verifyingArchiveOfIncompleteV2Model() async throws {
+        let fixture = try Fixture()
+        defer { fixture.sandbox.cleanup() }
+        try FileManager.default.removeItem(at: fixture.store.blob(fixture.otherParams))
+        let derived = try await fixture.model("derived:latest")
+        try #require(derived.hasIncompleteFiles)
+        let archive = try await fixture.engine.archive(model: derived, options: fixture.options(keepLocalCopy: true))
+        let report = try await fixture.engine.verifyArchive(manifest: archive)
+        #expect(report.isIntact)
+        #expect(report.mismatches == ["Not in archive: blobs/\(fixture.otherParams), which \(derived.relativePath) needs"])
+    }
+
+    @Test("An archived link to a manifest that the archive lacks isn't healthy")
+    func verifyingArchiveWithoutLinkedManifest() async throws {
+        let fixture = try Fixture()
+        defer { fixture.sandbox.cleanup() }
+        try FileManager.default.removeItem(at: fixture.store.blob(fixture.pulledManifest))
+        let pulled = try await fixture.model("all-minilm:latest")
+        let archive = try await fixture.engine.archive(model: pulled, options: fixture.options(keepLocalCopy: true))
+        let report = try await fixture.engine.verifyArchive(manifest: archive)
+        #expect(report.isIntact)
+        // Both manifests need it, and it's named once.
+        #expect(report.mismatches == ["Not in archive: blobs/\(fixture.pulledManifest), which \(pulled.relativePath) needs"])
+    }
+
+    @Test("A manifest in a list that wasn't downloaded isn't missing from the archive, even if another archive has it")
+    func verifyingArchiveOfList() async throws {
+        let fixture = try Fixture()
+        defer { fixture.sandbox.cleanup() }
+        _ = try await fixture.engine.archive(model: fixture.model("derived:latest"), options: fixture.options())
+        try #require(FileManager.default.fileExists(atPath: fixture.vault.ollamaBlobURL(for: fixture.derivedManifest).path))
+        let (_, child) = try fixture.store.pullList(
+            "library/listed/latest", config: fixture.config, layers: [fixture.weights, fixture.params], others: [fixture.derivedManifest]
+        )
+        let listed = try await fixture.model("listed:latest")
+        try #require(!listed.hasIncompleteFiles)
+        let archive = try await fixture.engine.archive(model: listed, options: fixture.options(keepLocalCopy: true))
+        #expect(try await fixture.engine.verifyArchive(manifest: archive).mismatches.isEmpty)
+
+        // The files that a downloaded one names are needed.
+        try FileManager.default.removeItem(at: fixture.store.entry("library/listed/latest", in: .legacy))
+        try FileManager.default.removeItem(at: fixture.store.blob(fixture.params))
+        let incomplete = try await fixture.model("listed:latest")
+        try #require(incomplete.ollamaBlobDigests.contains(child))
+        let second = try await fixture.engine.archive(model: incomplete, options: fixture.options(keepLocalCopy: true))
+        #expect(try await fixture.engine.verifyArchive(manifest: second).mismatches == [
+            "Not in archive: blobs/\(fixture.params), which \(incomplete.relativePath) needs",
+        ])
+    }
+
+    @Test("If the downloaded manifest of a list is damaged in the archive, the others aren't called missing", arguments: [false, true])
+    func verifyingArchiveOfListWithDamagedManifest(isDeleted: Bool) async throws {
+        let fixture = try Fixture()
+        defer { fixture.sandbox.cleanup() }
+        let notDownloaded = "sha256-" + String(repeating: "1", count: 64)
+        let (_, child) = try fixture.store.pullList(
+            "library/listed/latest", config: fixture.config, layers: [fixture.weights], others: [notDownloaded]
+        )
+        try FileManager.default.removeItem(at: fixture.store.entry("library/listed/latest", in: .legacy))
+        let archive = try await fixture.engine.archive(
+            model: fixture.model("listed:latest"), options: fixture.options(keepLocalCopy: true)
+        )
+        let archivedChild = fixture.vault.ollamaBlobURL(for: child)
+        if isDeleted {
+            try FileManager.default.removeItem(at: archivedChild)
+        } else {
+            try Data("{}".utf8).write(to: archivedChild)
+        }
+
+        let report = try await fixture.engine.verifyArchive(manifest: archive)
+        #expect(!report.isIntact)
+        #expect(report.mismatches.count == 1)
+        #expect(report.mismatches.first?.hasPrefix("\(isDeleted ? "Missing file:" : "Size mismatch on") blobs/\(child)") == true)
+    }
+
     /// `archive` as an older app version would have saved it: without the link, which it didn't know about.
     private func changed(
         _ archive: ArchiveManifest, originalRoot: String? = nil, originalRelativePath: String? = nil,

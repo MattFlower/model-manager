@@ -68,6 +68,27 @@ struct OllamaUpdateTests {
             try Data(new.utf8).write(to: manifest)
         }
 
+        /// `archive` with `data` as its Ollama manifest, on the share too.
+        func replacingManifest(of archive: ArchiveManifest, with data: Data) throws -> ArchiveManifest {
+            let path = archive.originalRelativePath
+            try data.write(to: vault.payloadDirectoryURL(for: archive).appendingPathComponent(path))
+            let changed = ArchiveManifest(
+                archiveId: archive.archiveId, modelKey: archive.modelKey, providerId: archive.providerId,
+                displayName: archive.displayName, metadata: archive.metadata, originalRoot: archive.originalRoot,
+                originalRelativePath: path, archiveFolderRelativePath: archive.archiveFolderRelativePath,
+                archivedAt: archive.archivedAt, totalBytes: archive.totalBytes,
+                files: archive.files.map { file in
+                    guard file.relativePath == path else { return file }
+                    return ModelFileRecord(
+                        relativePath: path, sizeBytes: Int64(data.count), sha256: SyntheticSandbox.sha256Hex(data)
+                    )
+                },
+                symlinks: archive.symlinks, ollamaBlobDigests: archive.ollamaBlobDigests, isSingleFile: archive.isSingleFile
+            )
+            try vault.writeManifestAtomically(changed)
+            return changed
+        }
+
         func exists(_ url: URL) -> Bool { FileManager.default.fileExists(atPath: url.path) }
         func hasLocalCopy(of model: LocalModel) -> Bool { FileManager.default.fileExists(atPath: model.fullPath) }
     }
@@ -186,5 +207,93 @@ struct OllamaUpdateTests {
 
         _ = try await fixture.engine().archive(model: model, options: fixture.options())
         #expect(!fixture.hasLocalCopy(of: model))
+    }
+
+    // MARK: - Verifying archives that lack a file (MM-43)
+
+    @Test("Verifying the archive of an Ollama model that lacked a file names the file, and can still free the same local copy")
+    func verifyingArchiveOfIncompleteModel() async throws {
+        let fixture = try Fixture()
+        defer { fixture.sandbox.cleanup() }
+        try FileManager.default.removeItem(at: fixture.oldBlob)
+        let model = try await fixture.scan()
+        let archive = try await fixture.engine().archive(model: model, options: fixture.options(keepLocalCopy: true))
+
+        let report = try await fixture.engine().verifyArchive(manifest: archive)
+        #expect(!report.isHealthy && report.isIntact)
+        #expect(report.verifiedFileCount == archive.files.count)
+        #expect(report.mismatches == [
+            "Not in archive: blobs/\(fixture.oldBlob.lastPathComponent), which \(model.relativePath) needs",
+        ])
+
+        _ = try await fixture.engine().freeLocalSpaceIfArchived(model: model, manifest: archive)
+        #expect(!fixture.hasLocalCopy(of: model))
+        let deletion = try #require(try await fixture.database.fetchAuditLog().first { $0.action == "delete_local" })
+        #expect(deletion.detail.hasSuffix(". Like the local copy, the archive lacks 1 file(s) that the model needs"))
+    }
+
+    @Test("Verifying an archive with a newer Ollama manifest than its files names the new file", arguments: [false, true])
+    func verifyingArchiveWithNewerManifest(anotherArchiveHasFile: Bool) async throws {
+        let fixture = try Fixture()
+        defer { fixture.sandbox.cleanup() }
+        let outdated = try await fixture.scan()
+        let complete = try await fixture.engine().archive(model: outdated, options: fixture.options(keepLocalCopy: true))
+        #expect(try await fixture.engine().verifyArchive(manifest: complete).isHealthy)
+        try fixture.update(outdated)
+        let updated = try await fixture.scan()
+        // What older app versions saved if the update came between the scan and copying the manifest.
+        let archive = try fixture.replacingManifest(of: complete, with: Data(contentsOf: URL(fileURLWithPath: updated.fullPath)))
+        if anotherArchiveHasFile {
+            try FileManager.default.copyItem(at: fixture.newBlob, to: fixture.vault.ollamaBlobURL(for: fixture.newBlob.lastPathComponent))
+        }
+
+        let report = try await fixture.engine().verifyArchive(manifest: archive)
+        #expect(!report.isHealthy)
+        #expect(report.mismatches == [
+            "Not in archive: blobs/\(fixture.newBlob.lastPathComponent), which \(updated.relativePath) needs",
+        ])
+        await expectLocalContentChanged {
+            _ = try await fixture.engine().freeLocalSpaceIfArchived(model: updated, manifest: archive)
+        }
+        #expect(fixture.hasLocalCopy(of: updated) && fixture.exists(fixture.newBlob))
+    }
+
+    @Test("An archive whose Ollama manifest can't be read isn't healthy and can't be used to free the local copy")
+    func verifyingArchiveWithUnreadableManifest() async throws {
+        let fixture = try Fixture()
+        defer { fixture.sandbox.cleanup() }
+        let model = try await fixture.scan()
+        let complete = try await fixture.engine().archive(model: model, options: fixture.options(keepLocalCopy: true))
+        let archive = try fixture.replacingManifest(of: complete, with: Data("{}".utf8))
+
+        let report = try await fixture.engine().verifyArchive(manifest: archive)
+        #expect(!report.isHealthy && !report.isIntact)
+        #expect(report.mismatches == [
+            "Can't be read: \(model.relativePath), so files that it names may not be in the archive",
+        ])
+        await #expect {
+            _ = try await fixture.engine().freeLocalSpaceIfArchived(model: model, manifest: archive)
+        } throws: { error in
+            if case TransferError.verificationFailed = error { true } else { false }
+        }
+        #expect(fixture.hasLocalCopy(of: model))
+    }
+
+    @Test("Verifying reports a damaged file of an Ollama archive only once", arguments: [false, true])
+    func verifyingDamagedArchive(damagesManifest: Bool) async throws {
+        let fixture = try Fixture()
+        defer { fixture.sandbox.cleanup() }
+        let model = try await fixture.scan()
+        let archive = try await fixture.engine().archive(model: model, options: fixture.options(keepLocalCopy: true))
+        if damagesManifest {
+            try Data("{}".utf8).write(to: fixture.vault.payloadDirectoryURL(for: archive).appendingPathComponent(model.relativePath))
+        } else {
+            try FileManager.default.removeItem(at: fixture.vault.ollamaBlobURL(for: fixture.oldBlob.lastPathComponent))
+        }
+
+        let report = try await fixture.engine().verifyArchive(manifest: archive)
+        #expect(!report.isIntact)
+        #expect(report.mismatches.count == 1)
+        #expect(report.mismatches.first?.hasPrefix(damagesManifest ? "Size mismatch on manifests/" : "Missing file: blobs/") == true)
     }
 }

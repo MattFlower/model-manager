@@ -281,19 +281,40 @@ public struct OllamaProvider: ModelProvider {
         return names
     }
 
+    enum BlobLocation {
+        case path(String)
+        case missing
+        /// It belongs to the model, but its contents are known to be wrong, so what it names can't be told.
+        case damaged
+    }
+
     /// The blobs that a model's manifest uses now, or nil if it can't be read. If it's a link to a blob, that is one of them.
     static func blobNames(inManifestAt url: URL, modelsRootPath: String) -> Set<String>? {
-        let blobsPath = modelsRootPath + "/blobs"
-        guard let linkedBlob = linkedBlobName(at: url.path, modelsRootPath: modelsRootPath) else {
-            return blobNames(inDocumentAt: url.path, blobsPath: blobsPath)
+        func locateBlob(_ name: String) -> BlobLocation {
+            let path = modelsRootPath + "/blobs/" + name
+            return isMissing(path) ? .missing : .path(path)
         }
+        guard let linkedBlob = linkedBlobName(at: url.path, modelsRootPath: modelsRootPath) else {
+            return blobNames(inDocumentAt: url.path, locateBlob: locateBlob)
+        }
+        return blobNames(inManifestBlob: linkedBlob, locateBlob: locateBlob)
+    }
+
+    /// The blobs that a manifest in `blobs/` uses, itself included, or nil if it can't be read.
+    static func blobNames(inManifestBlob name: String, locateBlob: (String) -> BlobLocation) -> Set<String>? {
         // Without the manifest, nothing can use the rest of the model's files.
-        if isMissing(blobsPath + "/" + linkedBlob) { return [linkedBlob] }
-        return blobNames(inDocumentAt: blobsPath + "/" + linkedBlob, blobsPath: blobsPath)?.union([linkedBlob])
+        guard case .path(let path) = locateBlob(name) else { return [name] }
+        return blobNames(inDocumentAt: path, locateBlob: locateBlob)?.union([name])
     }
 
     /// The blobs that a manifest, or any manifest in a list, uses now. Nil if it can't be read.
-    private static func blobNames(inDocumentAt path: String, blobsPath: String, isInList: Bool = false) -> Set<String>? {
+    static func blobNames(inDocumentAt path: String, locateBlob: (String) -> BlobLocation) -> Set<String>? {
+        blobNames(inDocumentAt: path, locateBlob: locateBlob, isInList: false)
+    }
+
+    private static func blobNames(
+        inDocumentAt path: String, locateBlob: (String) -> BlobLocation, isInList: Bool
+    ) -> Set<String>? {
         // Reading something else, such as a named pipe, may never end.
         guard let file = try? fileStatus(path, followLinks: true), file.st_mode & S_IFMT == S_IFREG,
               let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
@@ -311,15 +332,16 @@ public struct OllamaProvider: ModelProvider {
                 continue
             }
             guard let blob = validBlobName(fromDigest: digest) else { return nil }
-            // `ollama pull` downloads only the manifest that this Mac can run, so the others use nothing here.
-            if isMissing(blobsPath + "/" + blob) {
+            switch locateBlob(blob) {
+            case .missing:
+                // `ollama pull` downloads only the manifest that this Mac can run, so the others use nothing here.
                 missingManifests.insert(blob)
-                continue
+            case .damaged:
+                names.insert(blob)
+            case .path(let path):
+                guard let used = blobNames(inDocumentAt: path, locateBlob: locateBlob, isInList: true) else { return nil }
+                names.formUnion(used.union([blob]))
             }
-            guard let used = blobNames(inDocumentAt: blobsPath + "/" + blob, blobsPath: blobsPath, isInList: true) else {
-                return nil
-            }
-            names.formUnion(used.union([blob]))
         }
         // With none of them, the model is incomplete.
         return names.isEmpty ? missingManifests : names
