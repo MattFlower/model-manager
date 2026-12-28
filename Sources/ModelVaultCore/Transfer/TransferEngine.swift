@@ -454,7 +454,7 @@ public actor TransferEngine {
                 warnings.append(SafetyWarning(
                     severity: .warning,
                     title: "Local copy already exists for \(name)",
-                    detail: "\(destPath) already exists and will be safely replaced after verification."
+                    detail: "\(MessageText.singleLine(destPath)) already exists and will be safely replaced after verification."
                 ))
             }
 

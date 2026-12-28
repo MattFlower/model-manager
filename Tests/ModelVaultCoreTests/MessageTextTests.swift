@@ -11,16 +11,8 @@ struct MessageTextTests {
     func failedRestoreIsOneParagraph() async throws {
         let sandbox = try SyntheticSandbox()
         defer { sandbox.cleanup() }
-        let vault = VaultStore(rootURL: sandbox.vaultURL)
-        try vault.ensureInitialized()
-        let engine = TransferEngine(vault: vault, database: try CatalogDatabase(path: sandbox.dbURL.path))
-        let options = TransferOptions(localRestoreSafetyBufferBytes: 0, restoreHomeDirectory: sandbox.homeURL.path)
-        let archive = ArchiveManifest(
-            archiveId: UUID().uuidString, modelKey: "omlx:Solo", providerId: .omlx, displayName: Self.name,
-            metadata: ModelMetadata(), originalRoot: "~/.omlx/models", originalRelativePath: "Solo",
-            archiveFolderRelativePath: "archives/omlx/solo", archivedAt: Date(), totalBytes: 1,
-            files: [ModelFileRecord(relativePath: "a.safetensors", sizeBytes: 1, allocatedBytes: 1)]
-        )
+        let (engine, options) = try makeEngine(in: sandbox)
+        let archive = makeArchive(displayName: Self.name)
 
         let error = try #require(await #expect(throws: TransferError.self) {
             try await engine.restore(manifest: archive, options: options)
@@ -30,6 +22,25 @@ struct MessageTextTests {
         let paragraphs = alert.components(separatedBy: "\n\n")
         #expect(paragraphs.count == 2)
         #expect(paragraphs.first?.hasPrefix("\(Self.shownName): Source file missing: /") == true)
+    }
+
+    @Test("The warning that a restore replaces a local copy shows its path on one line")
+    func replacedLocalCopyIsOnOneLine() async throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        let (engine, options) = try makeEngine(in: sandbox)
+        try sandbox.writeFile(".omlx/models/\(Self.name)/a.safetensors", data: Data([1]))
+
+        let report = await engine.preflightRestore(
+            manifests: [makeArchive(displayName: "Solo", originalRelativePath: Self.name)], options: options
+        )
+        let warning = try #require(report.warnings.first)
+        #expect(report.warnings.count == 1)
+        #expect(warning.title == "Local copy already exists for Solo")
+        #expect(warning.detail.contains("/.omlx/models/\(Self.shownName) already exists"))
+        #expect(warning.detail.rangeOfCharacter(from: .newlines) == nil)
+        // Only the warning is escaped. The restore still goes to the real path.
+        #expect(report.dryRunOperations.first?.destination?.hasSuffix("/.omlx/models/\(Self.name)") == true)
     }
 
     @Test("A failure stays on one line whatever the error says, and escaped text isn't escaped again", arguments: [
@@ -64,5 +75,23 @@ struct MessageTextTests {
         #expect(message.rangeOfCharacter(from: .newlines) == nil)
         // The alert must not escape it a second time.
         #expect(MessageText.failure(of: "Solo", error: error) == "Solo: \(message)")
+    }
+
+    private func makeEngine(in sandbox: SyntheticSandbox) throws -> (engine: TransferEngine, options: TransferOptions) {
+        let vault = VaultStore(rootURL: sandbox.vaultURL)
+        try vault.ensureInitialized()
+        return (
+            TransferEngine(vault: vault, database: try CatalogDatabase(path: sandbox.dbURL.path)),
+            TransferOptions(localRestoreSafetyBufferBytes: 0, restoreHomeDirectory: sandbox.homeURL.path)
+        )
+    }
+
+    private func makeArchive(displayName: String, originalRelativePath: String = "Solo") -> ArchiveManifest {
+        ArchiveManifest(
+            archiveId: UUID().uuidString, modelKey: "omlx:Solo", providerId: .omlx, displayName: displayName,
+            metadata: ModelMetadata(), originalRoot: "~/.omlx/models", originalRelativePath: originalRelativePath,
+            archiveFolderRelativePath: "archives/omlx/solo", archivedAt: Date(), totalBytes: 1,
+            files: [ModelFileRecord(relativePath: "a.safetensors", sizeBytes: 1, allocatedBytes: 1)]
+        )
     }
 }
