@@ -170,6 +170,7 @@ public struct OllamaProvider: ModelProvider {
     }
 
     /// Re-computes live local blob reference counts directly from disk (never relies on stale UI state before deleting blobs!).
+    /// Keyed by blob name and without hard links, so these can't be used as `ScanResult.sharedBlobRefCounts`.
     public static func liveLocalBlobRefCounts(in modelsRootPath: String) -> [String: Int] {
         let fm = FileManager.default
         let manifestsRoot = URL(fileURLWithPath: modelsRootPath).appendingPathComponent("manifests")

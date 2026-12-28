@@ -482,8 +482,7 @@ public struct ScanResult: Sendable {
     public let roots: [DiscoveredRoot]
     public let installStatuses: [ProviderID: AppInstallStatus]
     /// How many models and other hard links use each shared file, keyed by absolute path (or by
-    /// `ModelFileRecord.hardLinkID`, if the file has several names). Ollama blobs may also be keyed by blob name, as in
-    /// `OllamaProvider.liveLocalBlobRefCounts`.
+    /// `ModelFileRecord.hardLinkID`, if the file has several names).
     public let sharedBlobRefCounts: [String: Int]
     public let scannedAt: Date
     public let warnings: [SafetyWarning]

@@ -401,6 +401,9 @@ public final class ProviderRegistry: Sendable {
     /// Computes exact reclaimable bytes for a batch of selected models (crucial when several Ollama tags or
     /// Hugging Face repos share blobs, or when folders hold hard links to the same file). Files in `keptBlobPaths` stay
     /// whatever their reference count.
+    ///
+    /// `sharedBlobRefCounts` is keyed like `ScanResult.sharedBlobRefCounts`. A file it doesn't list counts as used only
+    /// by the selection.
     public static func computeBatchReclaimableBytes(
         selected: [LocalModel],
         sharedBlobRefCounts: [String: Int],
@@ -413,7 +416,6 @@ public final class ProviderRegistry: Sendable {
         // Some volumes can hold two names that are equal as strings but not as bytes.
         var selectedHolders: [String: Set<Data>] = [:]
         var blobAllocatedSize: [String: Int64] = [:]
-        var ollamaBlobNames: [String: String] = [:]
         var keptBlobs = Set<String>()
 
         for model in selected {
@@ -428,7 +430,6 @@ public final class ProviderRegistry: Sendable {
                 if model.isInSharedStore(file) {
                     // The model's own link to the file. Its name in the store goes with the last model that uses it.
                     selectedHolders[key, default: []].insert(Data((model.fullPath + "/" + file.relativePath).utf8))
-                    if model.providerId == .ollama { ollamaBlobNames[key] = URL(fileURLWithPath: path).lastPathComponent }
                 } else {
                     // By path, because folders that overlap can list one name in two models.
                     selectedHolders[key, default: []].insert(Data(path.utf8))
@@ -440,7 +441,7 @@ public final class ProviderRegistry: Sendable {
         }
 
         for (key, holders) in selectedHolders {
-            let totalRefs = sharedBlobRefCounts[key] ?? ollamaBlobNames[key].flatMap { sharedBlobRefCounts[$0] } ?? holders.count
+            let totalRefs = sharedBlobRefCounts[key] ?? holders.count
             let size = blobAllocatedSize[key] ?? 0
             if holders.count >= totalRefs && !keptBlobs.contains(key) {
                 reclaimable += size
