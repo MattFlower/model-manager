@@ -139,11 +139,11 @@ public struct ModelFileRecord: Codable, Sendable, Hashable {
     public let modifiedAt: Date?
     public let accessedAt: Date?
     public let isSharedBlob: Bool
-    /// The same for every hard link to one file, so that they can be told to share disk space. Set only in scans of
-    /// Hugging Face repos, for files with several hard links.
+    /// The same for every hard link to one file, so that they can be told to share disk space. Set only in scans, for
+    /// files with several hard links.
     public let hardLinkID: String?
 
-    /// What `ScanResult.sharedBlobRefCounts` lists a Hugging Face shared blob under.
+    /// What `ScanResult.sharedBlobRefCounts` lists a shared file under.
     var sharedBlobKey: String? { hardLinkID ?? absolutePath }
 
     public init(
@@ -249,6 +249,9 @@ public struct LocalModel: Codable, Sendable, Hashable, Identifiable {
     public let fileCount: Int
     public let files: [ModelFileRecord]
     public let symlinks: [SymlinkRecord]
+    /// Paths in the model's folder that aren't in `files`, such as `._` files, but are hard links to a file that may be in
+    /// `files` of this or another model. By `ModelFileRecord.hardLinkID`.
+    public let unlistedHardLinks: [String: [String]]
     public let ollamaBlobDigests: [String]
     public let modifiedAt: Date?
     public let accessedAt: Date?
@@ -273,10 +276,11 @@ public struct LocalModel: Codable, Sendable, Hashable, Identifiable {
         totalBytes: Int64,
         allocatedBytes: Int64,
         reclaimableBytes: Int64? = nil,
-        sharedBytes: Int64 = 0,
+        sharedBytes: Int64? = nil,
         fileCount: Int,
         files: [ModelFileRecord],
         symlinks: [SymlinkRecord] = [],
+        unlistedHardLinks: [String: [String]] = [:],
         ollamaBlobDigests: [String] = [],
         modifiedAt: Date? = nil,
         accessedAt: Date? = nil,
@@ -295,11 +299,13 @@ public struct LocalModel: Codable, Sendable, Hashable, Identifiable {
         self.fullPath = fullPath
         self.totalBytes = totalBytes
         self.allocatedBytes = allocatedBytes
-        self.reclaimableBytes = reclaimableBytes ?? allocatedBytes
+        let sharedBytes = sharedBytes ?? files.filter(\.isSharedBlob).reduce(0) { $0 + $1.allocatedBytes }
+        self.reclaimableBytes = reclaimableBytes ?? allocatedBytes - sharedBytes
         self.sharedBytes = sharedBytes
         self.fileCount = fileCount
         self.files = files
         self.symlinks = symlinks
+        self.unlistedHardLinks = unlistedHardLinks
         self.ollamaBlobDigests = ollamaBlobDigests
         self.modifiedAt = modifiedAt
         self.accessedAt = accessedAt
@@ -308,6 +314,26 @@ public struct LocalModel: Codable, Sendable, Hashable, Identifiable {
         self.secondaryProviders = secondaryProviders
         self.hasIncompleteFiles = hasIncompleteFiles
         self.isMetadataStub = isMetadataStub
+    }
+
+    /// Whether something else may use `file`, so that its disk space can't be counted for this model alone. True for every
+    /// Ollama file, because a model may have started to use one since the scan.
+    func mayShare(_ file: ModelFileRecord) -> Bool {
+        file.isSharedBlob || file.hardLinkID != nil || providerId == .ollama
+    }
+
+    /// Whether `file` is in a store that several models can use: Ollama's blobs folder or Hugging Face's shared store.
+    /// Looks only at the path, not at the disk.
+    func isInSharedStore(_ file: ModelFileRecord) -> Bool {
+        switch providerId {
+        case .ollama:
+            return file.relativePath.hasPrefix("blobs/")
+        case .huggingFace:
+            let hubURL = URL(fileURLWithPath: fullPath).deletingLastPathComponent()
+            return file.absolutePath.map { HuggingFaceSharedBlobStore.isStoreFile($0, hubPath: hubURL.path) } ?? false
+        default:
+            return false
+        }
     }
 }
 
@@ -455,41 +481,17 @@ public struct ScanResult: Sendable {
     public let models: [LocalModel]
     public let roots: [DiscoveredRoot]
     public let installStatuses: [ProviderID: AppInstallStatus]
-    /// Local references per shared blob, keyed by Ollama digest or, for Hugging Face shared blobs, by absolute
-    /// path (or by `ModelFileRecord.hardLinkID`, if the file has several names).
+    /// How many models and other hard links use each shared file, keyed by absolute path (or by
+    /// `ModelFileRecord.hardLinkID`, if the file has several names). Ollama blobs may also be keyed by blob name, as in
+    /// `OllamaProvider.liveLocalBlobRefCounts`.
     public let sharedBlobRefCounts: [String: Int]
     public let scannedAt: Date
     public let warnings: [SafetyWarning]
 
+    /// Counts each file once, however many models use it and whichever of its hard links they use.
     public var totalLocalAllocatedBytes: Int64 {
-        // Note: shared blobs shouldn't be double counted across models
-        var nonOllamaTotal: Int64 = 0
-        var seenSharedBlobs = Set<String>()
-        var seenOllamaBlobs = Set<String>()
-        var ollamaBlobBytes: Int64 = 0
-        var ollamaManifestBytes: Int64 = 0
-
-        for model in models {
-            if model.providerId == .ollama {
-                for file in model.files {
-                    if file.relativePath.hasPrefix("blobs/") {
-                        if seenOllamaBlobs.insert(file.relativePath).inserted {
-                            ollamaBlobBytes += file.allocatedBytes
-                        }
-                    } else {
-                        ollamaManifestBytes += file.allocatedBytes
-                    }
-                }
-            } else {
-                nonOllamaTotal += model.allocatedBytes
-                for file in model.files where file.isSharedBlob {
-                    if let key = file.sharedBlobKey, !seenSharedBlobs.insert(key).inserted {
-                        nonOllamaTotal -= file.allocatedBytes
-                    }
-                }
-            }
-        }
-        return nonOllamaTotal + ollamaBlobBytes + ollamaManifestBytes
+        // What removing every model would free if nothing else used their files.
+        ProviderRegistry.computeBatchReclaimableBytes(selected: models, sharedBlobRefCounts: [:]).reclaimableBytes
     }
 
     public init(

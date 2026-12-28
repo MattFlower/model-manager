@@ -65,16 +65,8 @@ public struct StrayModelScanner: Sendable {
         if !PathHelpers.isDirectory(at: rootURL) {
             let name = rootURL.lastPathComponent
             guard isModelWeightFile(name) else { return [] }
-            let attrs = PathHelpers.fileAttributes(at: rootURL)
-            guard attrs.size >= minimumSingleFileBytes else { return [] }
-            let rec = ModelFileRecord(
-                relativePath: name,
-                absolutePath: rootURL.path,
-                sizeBytes: attrs.size,
-                allocatedBytes: attrs.allocated,
-                modifiedAt: attrs.modified,
-                accessedAt: attrs.accessed
-            )
+            let rec = PathHelpers.fileRecord(at: rootURL, relativePath: name)
+            guard rec.sizeBytes >= minimumSingleFileBytes else { return [] }
             let meta = MetadataSniffer.sniff(
                 name: name,
                 files: [rec],
@@ -87,12 +79,12 @@ public struct StrayModelScanner: Sendable {
                 rootPath: rootURL.deletingLastPathComponent().path,
                 relativePath: name,
                 fullPath: rootURL.path,
-                totalBytes: attrs.size,
-                allocatedBytes: attrs.allocated,
+                totalBytes: rec.sizeBytes,
+                allocatedBytes: rec.allocatedBytes,
                 fileCount: 1,
                 files: [rec],
-                modifiedAt: attrs.modified,
-                accessedAt: attrs.accessed,
+                modifiedAt: rec.modifiedAt,
+                accessedAt: rec.accessedAt,
                 metadata: meta,
                 installStatus: .unknown
             )]
@@ -121,7 +113,7 @@ public struct StrayModelScanner: Sendable {
             )
 
             if isShardedFolder {
-                let walkResult = try PathHelpers.walkDirectory(rootURL: dirURL)
+                let walkResult = try PathHelpers.walkModelFolder(rootURL: dirURL)
                 if walkResult.totalBytes >= minimumSingleFileBytes {
                     let effectiveRoot = depth == 0 ? dirURL.deletingLastPathComponent().path : rootURL.path
                     let rel = depth == 0 ? dirURL.lastPathComponent : PathHelpers.relativePath(of: dirURL, under: rootURL)
@@ -143,6 +135,7 @@ public struct StrayModelScanner: Sendable {
                         fileCount: walkResult.files.count,
                         files: walkResult.files,
                         symlinks: walkResult.symlinks,
+                        unlistedHardLinks: walkResult.unlistedHardLinks,
                         modifiedAt: walkResult.latestModified,
                         accessedAt: walkResult.latestAccessed,
                         metadata: meta,
@@ -163,7 +156,7 @@ public struct StrayModelScanner: Sendable {
                     let skipDirs: Set<String> = ["node_modules", ".git", ".build", "DerivedData", "Library"]
                     if name.hasSuffix(".app") || skipDirs.contains(name) { continue }
                     if name.hasSuffix(".mlmodelc") {
-                        let walkResult = try PathHelpers.walkDirectory(rootURL: item)
+                        let walkResult = try PathHelpers.walkModelFolder(rootURL: item)
                         if walkResult.totalBytes >= minimumSingleFileBytes {
                             let rel = PathHelpers.relativePath(of: item, under: rootURL)
                             let meta = ModelMetadata(format: "CoreML", category: "Stray Model", sourceHost: env.hostName)
@@ -177,6 +170,7 @@ public struct StrayModelScanner: Sendable {
                                 allocatedBytes: walkResult.allocatedBytes,
                                 fileCount: walkResult.files.count,
                                 files: walkResult.files,
+                                unlistedHardLinks: walkResult.unlistedHardLinks,
                                 modifiedAt: walkResult.latestModified,
                                 accessedAt: walkResult.latestAccessed,
                                 metadata: meta,
@@ -187,17 +181,9 @@ public struct StrayModelScanner: Sendable {
                     }
                     try walk(item, depth: depth + 1)
                 } else if isModelWeightFile(name) {
-                    let attrs = PathHelpers.fileAttributes(at: item)
-                    guard attrs.size >= minimumSingleFileBytes else { continue }
+                    let rec = PathHelpers.fileRecord(at: item, relativePath: name)
+                    guard rec.sizeBytes >= minimumSingleFileBytes else { continue }
                     let rel = PathHelpers.relativePath(of: item, under: rootURL)
-                    let rec = ModelFileRecord(
-                        relativePath: name,
-                        absolutePath: item.path,
-                        sizeBytes: attrs.size,
-                        allocatedBytes: attrs.allocated,
-                        modifiedAt: attrs.modified,
-                        accessedAt: attrs.accessed
-                    )
                     let meta = MetadataSniffer.sniff(
                         name: name,
                         files: [rec],
@@ -210,12 +196,12 @@ public struct StrayModelScanner: Sendable {
                         rootPath: rootURL.path,
                         relativePath: rel,
                         fullPath: item.path,
-                        totalBytes: attrs.size,
-                        allocatedBytes: attrs.allocated,
+                        totalBytes: rec.sizeBytes,
+                        allocatedBytes: rec.allocatedBytes,
                         fileCount: 1,
                         files: [rec],
-                        modifiedAt: attrs.modified,
-                        accessedAt: attrs.accessed,
+                        modifiedAt: rec.modifiedAt,
+                        accessedAt: rec.accessedAt,
                         metadata: meta,
                         installStatus: .unknown
                     ))

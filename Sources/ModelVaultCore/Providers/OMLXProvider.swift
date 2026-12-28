@@ -78,16 +78,8 @@ func scanDirectoryPerModel(
         if !PathHelpers.isDirectory(at: url) {
             // Standalone model file directly in root (e.g., .gguf / .safetensors)
             guard isModelWeightFile(url.lastPathComponent) else { return }
-            let attrs = PathHelpers.fileAttributes(at: url)
             let rel = PathHelpers.relativePath(of: url, under: rootURL)
-            let rec = ModelFileRecord(
-                relativePath: rel,
-                absolutePath: url.path,
-                sizeBytes: attrs.size,
-                allocatedBytes: attrs.allocated,
-                modifiedAt: attrs.modified,
-                accessedAt: attrs.accessed
-            )
+            let rec = PathHelpers.fileRecord(at: url, relativePath: rel)
             let meta = MetadataSniffer.sniff(
                 name: url.lastPathComponent,
                 files: [rec],
@@ -100,12 +92,12 @@ func scanDirectoryPerModel(
                 rootPath: root.path,
                 relativePath: rel,
                 fullPath: url.path,
-                totalBytes: attrs.size,
-                allocatedBytes: attrs.allocated,
+                totalBytes: rec.sizeBytes,
+                allocatedBytes: rec.allocatedBytes,
                 fileCount: 1,
                 files: [rec],
-                modifiedAt: attrs.modified,
-                accessedAt: attrs.accessed,
+                modifiedAt: rec.modifiedAt,
+                accessedAt: rec.accessedAt,
                 metadata: meta,
                 installStatus: installStatus,
                 hasIncompleteFiles: PathHelpers.isIncompleteFile(name: url.lastPathComponent)
@@ -136,7 +128,7 @@ func scanDirectoryPerModel(
         }
 
         // Treat this directory as a single logical model ONLY if it actually contains weight or incomplete weight files
-        let walk = try PathHelpers.walkDirectory(rootURL: url)
+        let walk = try PathHelpers.walkModelFolder(rootURL: url)
         let containsModelWeights = walk.files.contains { file in
             let fileName = URL(fileURLWithPath: file.relativePath).lastPathComponent
             return isModelWeightOrIncompleteWeightFile(fileName)
@@ -163,6 +155,7 @@ func scanDirectoryPerModel(
             fileCount: walk.files.count,
             files: walk.files,
             symlinks: walk.symlinks,
+            unlistedHardLinks: walk.unlistedHardLinks,
             modifiedAt: walk.latestModified,
             accessedAt: walk.latestAccessed,
             metadata: meta,

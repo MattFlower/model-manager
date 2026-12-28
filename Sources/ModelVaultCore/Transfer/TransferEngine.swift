@@ -713,12 +713,11 @@ public actor TransferEngine {
             emit(phase: .preFlight, message: "Checking mount, space, and file safety")
             try vault.ensureInitialized()
 
-            let liveSharedRefs = model.providerId == .ollama
-                ? OllamaProvider.liveLocalBlobRefCounts(in: model.rootPath)
-                : HuggingFaceSharedBlobStore.holderCounts(for: [model])
+            let liveOllamaRefs = model.providerId == .ollama
+                ? [model.rootPath: OllamaProvider.liveLocalBlobRefCounts(in: model.rootPath)] : [:]
             let preflight = await preflightArchive(
                 models: [model],
-                sharedBlobRefCounts: liveSharedRefs,
+                sharedBlobRefCounts: ProviderRegistry.holderCounts(for: [model], ollamaRefCounts: liveOllamaRefs),
                 options: options,
                 checkProcesses: false
             )
@@ -1726,9 +1725,7 @@ public actor TransferEngine {
         }
 
         // Directory model: re-walk live directory to ensure no files/symlinks were added, removed, or modified
-        let liveWalk = model.providerId == .huggingFace
-            ? try HuggingFaceSharedBlobStore.walkRepo(at: targetURL)
-            : try PathHelpers.walkDirectory(rootURL: targetURL)
+        let liveWalk = try Self.walkFolder(of: model)
         let liveRelPaths = Set(liveWalk.files.map(\.relativePath))
         let expectedRelPaths = Set(expectedFiles.map(\.relativePath))
 
@@ -1788,7 +1785,7 @@ public actor TransferEngine {
             let manifestURL = URL(fileURLWithPath: model.fullPath)
             if fm.fileExists(atPath: manifestURL.path) {
                 if freesSpaceImmediately {
-                    reclaimed += PathHelpers.fileAttributes(at: manifestURL).allocated
+                    reclaimed += Self.bytesFreedByDeletingFile(at: manifestURL)
                 }
                 try removeOrTrash(url: manifestURL, mode: mode)
                 pruneEmptyParentDirectories(
@@ -1807,7 +1804,7 @@ public actor TransferEngine {
                     let blobURL = blobsRoot.appendingPathComponent(digest)
                     if fm.fileExists(atPath: blobURL.path) {
                         if freesSpaceImmediately {
-                            reclaimed += PathHelpers.fileAttributes(at: blobURL).allocated
+                            reclaimed += Self.bytesFreedByDeletingFile(at: blobURL)
                         }
                         try removeOrTrash(url: blobURL, mode: mode)
                     }
@@ -1828,12 +1825,15 @@ public actor TransferEngine {
                     byRepoAt: targetURL, files: model.files, archives: vault.loadEveryManifest
                 )
             if freesSpaceImmediately {
-                // Files outside the repo folder are counted when they are removed. A file in it that is hard-linked from
+                // Files outside the repo folder are counted when they are removed. A file that is also hard-linked from
                 // elsewhere frees nothing. Look again, because that may have changed since the scan.
-                let storePaths = Set(storeBlobs.map(\.path))
-                let live = model.providerId == .huggingFace ? try? HuggingFaceSharedBlobStore.walkRepo(at: targetURL) : nil
-                reclaimed = (live?.files ?? model.files).reduce(live?.allocatedBytes ?? model.allocatedBytes) { bytes, file in
-                    file.isSharedBlob || storePaths.contains(file.absolutePath ?? "") ? bytes - file.allocatedBytes : bytes
+                if PathHelpers.isDirectory(at: targetURL) {
+                    let storePaths = Set(storeBlobs.map(\.path))
+                    let files = (try? Self.walkFolder(of: model).files) ?? model.files
+                    reclaimed = files.filter { !$0.isSharedBlob && !storePaths.contains($0.absolutePath ?? "") }
+                        .reduce(0) { $0 + $1.allocatedBytes }
+                } else {
+                    reclaimed = Self.bytesFreedByDeletingFile(at: targetURL)
                 }
             }
             if mode == .moveToTrash, !storeBlobs.isEmpty {
@@ -1851,6 +1851,19 @@ public actor TransferEngine {
             separatelyTrashed = removed.trashed
         }
         return LocalCleanupResult(reclaimedBytes: reclaimed, separatelyTrashed: separatelyTrashed)
+    }
+
+    /// What the folder of a model that isn't an Ollama model or a single file holds now, as a scan would report it.
+    private static func walkFolder(of model: LocalModel) throws -> ModelFolderWalk {
+        let folderURL = URL(fileURLWithPath: model.fullPath)
+        return model.providerId == .huggingFace
+            ? try HuggingFaceSharedBlobStore.walkRepo(at: folderURL)
+            : try PathHelpers.walkModelFolder(rootURL: folderURL)
+    }
+
+    /// 0 if the file has another hard link, because that keeps its data on disk.
+    private static func bytesFreedByDeletingFile(at url: URL) -> Int64 {
+        PathHelpers.hardLinkID(ofFileAt: url) == nil ? PathHelpers.fileAttributes(at: url).allocated : 0
     }
 
     /// The files of a Hugging Face model that live in the cache-wide shared store rather than in its repo folder.

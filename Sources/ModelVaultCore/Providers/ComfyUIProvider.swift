@@ -116,7 +116,7 @@ public struct ComfyUIProvider: ModelProvider {
 
                 if PathHelpers.isDirectory(at: item) {
                     // Multi-file model directory inside a ComfyUI category (e.g. Florence2, Diffusers)
-                    let walk = try PathHelpers.walkDirectory(rootURL: item)
+                    let walk = try PathHelpers.walkModelFolder(rootURL: item)
                     let hasWeights = walk.files.contains { file in
                         let fileName = URL(fileURLWithPath: file.relativePath).lastPathComponent
                         return isModelWeightOrIncompleteWeightFile(fileName)
@@ -142,6 +142,7 @@ public struct ComfyUIProvider: ModelProvider {
                         fileCount: walk.files.count,
                         files: walk.files,
                         symlinks: walk.symlinks,
+                        unlistedHardLinks: walk.unlistedHardLinks,
                         modifiedAt: walk.latestModified,
                         accessedAt: walk.latestAccessed,
                         metadata: meta,
@@ -150,15 +151,7 @@ public struct ComfyUIProvider: ModelProvider {
                     ))
                 } else {
                     guard isModelWeightFile(name) || PathHelpers.isIncompleteFile(name: name) else { continue }
-                    let attrs = PathHelpers.fileAttributes(at: item)
-                    let fileRecord = ModelFileRecord(
-                        relativePath: name,
-                        absolutePath: item.path,
-                        sizeBytes: attrs.size,
-                        allocatedBytes: attrs.allocated,
-                        modifiedAt: attrs.modified,
-                        accessedAt: attrs.accessed
-                    )
+                    let fileRecord = PathHelpers.fileRecord(at: item, relativePath: name)
                     let meta = MetadataSniffer.sniff(
                         name: name,
                         files: [fileRecord],
@@ -172,12 +165,12 @@ public struct ComfyUIProvider: ModelProvider {
                         rootPath: root.path,
                         relativePath: rel,
                         fullPath: item.path,
-                        totalBytes: attrs.size,
-                        allocatedBytes: attrs.allocated,
+                        totalBytes: fileRecord.sizeBytes,
+                        allocatedBytes: fileRecord.allocatedBytes,
                         fileCount: 1,
                         files: [fileRecord],
-                        modifiedAt: attrs.modified,
-                        accessedAt: attrs.accessed,
+                        modifiedAt: fileRecord.modifiedAt,
+                        accessedAt: fileRecord.accessedAt,
                         metadata: meta,
                         installStatus: installStatus,
                         hasIncompleteFiles: PathHelpers.isIncompleteFile(name: name)

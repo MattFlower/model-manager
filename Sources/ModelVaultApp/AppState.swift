@@ -255,7 +255,7 @@ public final class AppState {
     }
 
     public var orphanedLocalBytes: Int64 {
-        allEntries.filter { $0.isOrphaned }.reduce(Int64(0)) { $0 + $1.reclaimableOnMac }
+        batchReclaimableBytes(for: allEntries.filter(\.isOrphaned)).reclaimable
     }
 
     public func localBytes(for provider: ProviderID) -> Int64 {
