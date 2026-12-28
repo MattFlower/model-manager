@@ -22,7 +22,7 @@ struct VerifyOutputTests {
     private func resultLine(name: String, mismatches: [String] = []) -> String {
         ModelVaultCLI.resultLine(for: VerificationReport(
             archiveId: "a", modelName: name, verifiedFileCount: 1, totalBytesVerified: 1, uncachedReadBackUsed: true,
-            mismatches: mismatches
+            mismatches: mismatches, isIntact: mismatches.isEmpty
         ))
     }
 }

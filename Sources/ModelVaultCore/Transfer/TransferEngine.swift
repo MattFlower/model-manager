@@ -1555,7 +1555,8 @@ public actor TransferEngine {
 
     // MARK: - Vault Integrity Scrubbing & Safe Cleanup
 
-    /// Verifies every file of an archived model on the NAS against its manifest SHA-256 using F_NOCACHE.
+    /// Verifies every file of an archived model on the NAS against its manifest SHA-256 using F_NOCACHE. Also reports files
+    /// that the model needs but the archive doesn't have.
     public func verifyArchive(
         manifest: ArchiveManifest,
         onProgress: (@Sendable (TransferProgress) -> Void)? = nil
@@ -1565,6 +1566,7 @@ public actor TransferEngine {
         let payloadURL = vault.payloadDirectoryURL(for: manifest)
         var mismatches: [String] = []
         var totalBytes: Int64 = 0
+        var verifiedPaths: Set<String> = []
         var verifiedCount = 0
         var uncachedUsed = true
 
@@ -1616,6 +1618,7 @@ public actor TransferEngine {
                 mismatches.append("SHA-256 mismatch on \(file.relativePath): expected \(expected.prefix(12)), got \(res.sha256.prefix(12))")
             } else {
                 verifiedCount += 1
+                verifiedPaths.insert(file.relativePath)
             }
 
             let speed = throttler.currentSpeed
@@ -1637,6 +1640,12 @@ public actor TransferEngine {
             ))
         }
 
+        let lacking = blobsLacking(inOllamaArchive: manifest, verifiedPaths: verifiedPaths)
+        mismatches += lacking.unreadableManifests.map { "Can't be read: \($0), so files that it names may not be in the archive" }
+        let isIntact = mismatches.isEmpty
+        mismatches += lacking.blobs.sorted { $0.key < $1.key }.map { blob, path in
+            "Not in archive: blobs/\(blob), which \(path) needs"
+        }
         for link in manifest.linksToUnarchivedFiles {
             mismatches.append("Not in archive: \(link.linkPath) is only a link to \(link.target)")
         }
@@ -1659,12 +1668,53 @@ public actor TransferEngine {
             verifiedFileCount: verifiedCount,
             totalBytesVerified: totalBytes,
             uncachedReadBackUsed: uncachedUsed,
-            mismatches: mismatches
+            mismatches: mismatches,
+            isIntact: isIntact
         )
+    }
+
+    /// The blobs that the manifests in an Ollama archive name but the archive lacks, each with the path of a manifest that needs
+    /// it, and the paths of the manifests that can't be read. Leaves out what only a file that isn't in `verifiedPaths` could
+    /// tell, because something else is wrong with that one.
+    private func blobsLacking(
+        inOllamaArchive archive: ArchiveManifest, verifiedPaths: Set<String>
+    ) -> (blobs: [String: String], unreadableManifests: [String]) {
+        guard archive.providerId == .ollama else { return ([:], []) }
+        // The names are digests, so they mean the same in capitals.
+        let archivedBlobs = Set(archive.archivedOllamaBlobNames.map { $0.lowercased() })
+        let verifiedBlobs = Dictionary(
+            verifiedPaths.compactMap(ArchiveManifest.ollamaBlobName).map { ($0.lowercased(), $0) }, uniquingKeysWith: { first, _ in first }
+        )
+        // Other archives' files are in the same folder, but restoring this archive wouldn't bring those back.
+        func locateBlob(_ name: String) -> OllamaProvider.BlobLocation {
+            if let verified = verifiedBlobs[name.lowercased()] { return .path(vault.ollamaBlobURL(for: verified).path) }
+            return archivedBlobs.contains(name.lowercased()) ? .damaged : .missing
+        }
+
+        let payloadURL = vault.payloadDirectoryURL(for: archive)
+        let manifestFiles = archive.files.map(\.relativePath).filter { verifiedPaths.contains($0) && !$0.hasPrefix("blobs/") }
+        let namesByManifest = manifestFiles.map { path in
+            (path, OllamaProvider.blobNames(inDocumentAt: payloadURL.appendingPathComponent(path).path, locateBlob: locateBlob))
+        } + archive.symlinks.map { link in
+            let blob = (link.target as NSString).lastPathComponent
+            return (link.linkPath, OllamaProvider.blobNames(inManifestBlob: blob, locateBlob: locateBlob))
+        }
+
+        var blobs: [String: String] = [:]
+        var unreadableManifests: [String] = []
+        for (path, names) in namesByManifest {
+            guard let names else {
+                unreadableManifests.append(path)
+                continue
+            }
+            for name in names where !archivedBlobs.contains(name.lowercased()) && blobs[name] == nil { blobs[name] = path }
+        }
+        return (blobs, unreadableManifests)
     }
 
     /// Removes a local model copy ONLY after verifying BOTH that the NAS archive is intact
     /// AND that the current local files still match the archived manifest byte-for-byte.
+    /// The archive of an Ollama model may lack files that the model needs, if the local copy lacks them too.
     public func freeLocalSpaceIfArchived(
         model: LocalModel,
         manifest: ArchiveManifest,
@@ -1674,7 +1724,8 @@ public actor TransferEngine {
             throw TransferError.archiveIncomplete(model: model.displayName)
         }
         let report = try await verifyArchive(manifest: manifest)
-        guard report.isHealthy else {
+        // If an Ollama archive lacks a file that is on this Mac, the check of the local files below throws.
+        guard report.isIntact else {
             throw TransferError.verificationFailed(
                 file: model.displayName,
                 expected: "healthy archive",
@@ -1693,6 +1744,8 @@ public actor TransferEngine {
         let detail = cleanupMode == .moveToTrash
             ? "Moved local copy to macOS Trash after verifying archive \(shortId) (empty Trash to reclaim space)"
             : "Freed \(ByteFormatting.format(reclaimed)) after verifying archive \(shortId)"
+        let lacking = report.isHealthy
+            ? "" : ". Like the local copy, the archive lacks \(report.mismatches.count) file(s) that the model needs"
         try? await database.appendAudit(AuditRecord(
             id: cleanup.auditId,
             action: "delete_local",
@@ -1701,7 +1754,7 @@ public actor TransferEngine {
             bytesTransferred: 0,
             bytesReclaimed: reclaimed,
             status: "completed",
-            detail: detail + cleanup.note
+            detail: detail + lacking + cleanup.note
         ))
         return reclaimed
     }
