@@ -1972,6 +1972,49 @@ struct SharedBlobStoreTests {
         #expect(Set(audits.map { "\($0.action) \($0.status)" }) == ["delete_archive failed", "archive failed"])
     }
 
+    @Test("Archiving again deletes what couldn't be deleted of an older archive before", arguments: ["", "payload"])
+    func partlyDeletedOlderArchiveIsFinished(lockedFolder: String) async throws {
+        let fixture = try Fixture(repos: ["Solo"])
+        let fm = FileManager.default
+        defer { fixture.sandbox.cleanup() }
+        let vault = fixture.vault
+        let model = try #require(await fixture.scan().models.first)
+        let older = try fixture.archiveLinksOnly(model)
+        try fm.createDirectory(at: vault.payloadDirectoryURL(for: older), withIntermediateDirectories: true)
+        try Data("old".utf8).write(to: vault.payloadDirectoryURL(for: older).appendingPathComponent("old"))
+        func setLocked(_ isLocked: Bool, in folder: URL) throws {
+            let locked = lockedFolder.isEmpty ? folder : folder.appendingPathComponent(lockedFolder)
+            try fm.setAttributes([.posixPermissions: isLocked ? 0o555 : 0o755], ofItemAtPath: locked.path)
+        }
+        try setLocked(true, in: vault.archiveDirectoryURL(for: older))
+
+        var copyOnly = fixture.options
+        copyOnly.keepLocalCopyOnArchive = true
+        let warnings = Warnings()
+        let second = try await fixture.engine.archive(model: model, options: copyOnly, onWarning: { await warnings.append($0) })
+        // A read-only folder can't be moved, so it stays where it is and in the index.
+        let staged = vault.listStaleStagingEntries().first
+        #expect((staged == nil) == lockedFolder.isEmpty)
+        let left = staged?.url ?? vault.archiveDirectoryURL(for: older)
+        defer { try? setLocked(false, in: left) }
+        #expect(await warnings.messages.count == 1)
+        let shown = staged.map { ".staging/\($0.jobId)" } ?? older.archiveFolderRelativePath
+        #expect(await warnings.messages.first?.contains("in \(shown). Reason: ") == true)
+        #expect(try await fixture.database.fetchAuditLog().filter { $0.action == "delete_archive" }.map(\.status) == ["failed"])
+
+        try setLocked(false, in: left)
+        // Even if no older archive is left to delete.
+        if staged != nil {
+            try fm.removeItem(at: vault.archiveDirectoryURL(for: second))
+            try fm.removeItem(at: vault.indexFileURL(for: second.archiveId))
+        }
+        let third = try await fixture.engine.archive(model: model, options: copyOnly, onWarning: { await warnings.append($0) })
+        #expect(await warnings.messages.count == 1)
+        #expect(!fm.fileExists(atPath: left.path))
+        #expect(vault.listStaleStagingEntries().isEmpty)
+        #expect(try vault.everyArchive(index: vault.loadManifestIndex()).map(\.manifest.archiveId) == [third.archiveId])
+    }
+
     @Test("Deleting or replacing an outdated archive keeps another archive in its folder that this version can't fully read", arguments: [false, true])
     func archiveFromNewerVersionIsNotDeleted(archivesAgain: Bool) async throws {
         let fixture = try Fixture(repos: ["A", "B"])

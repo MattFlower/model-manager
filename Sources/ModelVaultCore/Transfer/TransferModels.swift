@@ -227,6 +227,8 @@ public enum TransferError: Error, LocalizedError {
     case linkedFileMissing(model: String, path: String)
     case archiveNotDeleted(model: String, detail: String)
     case archiveNotMovedBack(folder: String, stagingFolder: String, detail: String)
+    /// `reason` must already be escaped, such as by `MessageText.message(of:)`.
+    case archivePartlyDeleted(model: String, stagingFolder: String, reason: String)
     case ioFailure(path: String, underlying: String)
     case cancelled
 
@@ -259,6 +261,8 @@ public enum TransferError: Error, LocalizedError {
             return "The archive of \(MessageText.singleLine(model)) was NOT deleted from the share. The manifest in its folder can't be read, so the folder might now hold a different archive. (\(MessageText.singleLine(detail)))"
         case .archiveNotMovedBack(let folder, let stagingFolder, let detail):
             return "The archive in \(MessageText.singleLine(folder)) was NOT deleted, but it is now in \(MessageText.singleLine(stagingFolder)) on the share and couldn't be moved back. Move it back to use it again. (\(MessageText.singleLine(detail)))"
+        case .archivePartlyDeleted(let model, let stagingFolder, let reason):
+            return "The archive of \(MessageText.singleLine(model)) couldn't be deleted completely. It can't be used any more, but some of its files still use space on the share, in \(MessageText.singleLine(stagingFolder)). Once the problem is fixed, discard them under Transfers. (\(reason))"
         case .ioFailure(let path, let underlying):
             return "I/O error on \(MessageText.singleLine(path)): \(underlying)"
         case .cancelled:
