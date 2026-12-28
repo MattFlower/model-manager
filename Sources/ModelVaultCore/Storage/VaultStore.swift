@@ -47,7 +47,8 @@ public struct VaultIndexLoadResult: Sendable {
         self.corruptFiles = corruptFiles
     }
 
-    /// All manifests. Throws if any of them couldn't be read, for callers that must not overlook an archive.
+    /// All manifests in the index. Throws if any of them couldn't be read, for callers that must not overlook an archive.
+    /// The index itself may be missing archives: see `VaultStore.unlistedArchives`.
     func everyManifest() throws -> [ArchiveManifest] {
         if let bad = corruptFiles.first {
             throw VaultStoreError.invalidManifest("\(bad.fileName): \(bad.errorDescription)")
@@ -72,6 +73,8 @@ public enum VaultStoreError: Error, LocalizedError {
 
 /// Manages the self-describing archive repository layout on the mounted network share.
 public struct VaultStore: Sendable {
+    private static let archiveManifestFileName = "archive-manifest.json"
+
     public let rootURL: URL
 
     public var metadataURL: URL { rootURL.appendingPathComponent("vault.json") }
@@ -150,16 +153,11 @@ public struct VaultStore: Sendable {
             options: [.skipsHiddenFiles]
         )
 
-        let decoder = JSONDecoder()
-        decoder.dateDecodingStrategy = .iso8601
-
         var manifests: [ArchiveManifest] = []
         var corrupt: [CorruptManifestEntry] = []
         for url in entries where url.pathExtension == "json" {
             do {
-                let data = try Data(contentsOf: url)
-                let manifest = try decoder.decode(ArchiveManifest.self, from: data)
-                manifests.append(manifest)
+                manifests.append(try readManifest(at: url))
             } catch {
                 corrupt.append(CorruptManifestEntry(
                     fileName: url.lastPathComponent,
@@ -177,8 +175,44 @@ public struct VaultStore: Sendable {
         try loadManifestIndex().manifests
     }
 
+    /// Loads the manifest of every archive in the vault, whether or not `index/` lists it. Throws if any of them can't be
+    /// read, for callers that must not overlook an archive.
     func loadEveryManifest() throws -> [ArchiveManifest] {
-        try loadManifestIndex().everyManifest()
+        let index = try loadManifestIndex()
+        return try index.everyManifest() + unlistedArchives(index: index).map { $0.manifest }
+    }
+
+    /// The archives that have a folder in the vault but aren't in `index`, with the manifest from that folder. This
+    /// happens when `index/` is lost: `ensureInitialized` creates it again, and it then lists only newer archives.
+    /// `folder` is where the archive is now, relative to the vault. Throws if an archive folder has no readable manifest.
+    func unlistedArchives(index: VaultIndexLoadResult) throws -> [(folder: String, manifest: ArchiveManifest)] {
+        let listed = Set(index.manifests.map(\.archiveFolderRelativePath))
+        let folders = try subfolders(of: archivesRootURL.lastPathComponent).flatMap(subfolders)
+        return try folders.filter { !listed.contains($0) }.map { folder in
+            let path = "\(folder)/\(Self.archiveManifestFileName)"
+            do {
+                return (folder, try readManifest(at: rootURL.appendingPathComponent(path)))
+            } catch {
+                throw VaultStoreError.invalidManifest("\(path): \(error.localizedDescription)")
+            }
+        }
+    }
+
+    /// The visible entries of a folder in the vault that aren't plain files, as paths relative to the vault.
+    private func subfolders(of folder: String) throws -> [String] {
+        try FileManager.default.contentsOfDirectory(
+            at: rootURL.appendingPathComponent(folder, isDirectory: true),
+            includingPropertiesForKeys: [.isRegularFileKey],
+            options: [.skipsHiddenFiles]
+        ).filter {
+            try $0.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile != true
+        }.map { "\(folder)/\($0.lastPathComponent)" }
+    }
+
+    private func readManifest(at url: URL) throws -> ArchiveManifest {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        return try decoder.decode(ArchiveManifest.self, from: Data(contentsOf: url))
     }
 
     public func indexFileURL(for archiveId: String) -> URL {
@@ -205,7 +239,7 @@ public struct VaultStore: Sendable {
         let archiveDir = archiveDirectoryURL(for: manifest)
         try FileManager.default.createDirectory(at: archiveDir, withIntermediateDirectories: true)
         // Write self-contained manifest inside archive directory AND lightweight index copy
-        try writeJSONAtomically(manifest, to: archiveDir.appendingPathComponent("archive-manifest.json"))
+        try writeJSONAtomically(manifest, to: archiveDir.appendingPathComponent(Self.archiveManifestFileName))
         try writeJSONAtomically(manifest, to: indexFileURL(for: manifest.archiveId))
     }
 

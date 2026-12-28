@@ -520,14 +520,16 @@ struct SharedBlobStoreTests {
         let fixture = try Fixture(repos: ["Solo"])
         defer { fixture.sandbox.cleanup() }
         try fixture.vault.ensureInitialized()
-        try Data("{".utf8).write(to: fixture.vault.indexFileURL(for: "damaged"))
+        try Data("{".utf8).write(to: fixture.vault.indexFileURL(for: "damaged\n[OK]"))
 
         let scan = await fixture.scan()
         let model = try #require(scan.models.first)
         let report = await fixture.engine.preflightArchive(
             models: [model], sharedBlobRefCounts: scan.sharedBlobRefCounts, options: fixture.options, checkProcesses: false
         )
-        #expect(report.warnings.contains { $0.title == "Shared Hugging Face files will stay on Mac" })
+        let warning = try #require(report.warnings.first { $0.title == "Shared Hugging Face files will stay on Mac" })
+        #expect(warning.detail.contains("damaged\\n[OK].json"))
+        #expect(!warning.detail.contains("\n"))
         #expect(try await fixture.freeLocalCopy(of: model) == report.reclaimableLocalBytes)
         #expect(!FileManager.default.fileExists(atPath: model.fullPath))
         #expect(fixture.storeBlobExists)
@@ -726,8 +728,123 @@ struct SharedBlobStoreTests {
         #expect(await retained() == PathHelpers.fileAttributes(at: fixture.storeBlob).allocated)
     }
 
-    @Test("Restoring over a repo keeps the stored file it leaves unused if another repo's links-only archive needs it")
-    func restoreKeepsBlobNeededByArchive() async throws {
+    enum LostFromVault: CaseIterable {
+        case index, indexAndMetadata, indexAndArchiveManifest, indexAndPartOfArchiveManifest
+        var archiveIsReadable: Bool { self == .index || self == .indexAndMetadata }
+    }
+
+    @Test("Cleanup keeps a stored file that a links-only archive needs after the archive index is lost", arguments: LostFromVault.allCases)
+    func lostIndexKeepsBlobNeededByArchive(lost: LostFromVault) async throws {
+        let fixture = try Fixture(repos: ["A", "B"])
+        defer { fixture.sandbox.cleanup() }
+        let fm = FileManager.default
+        let models = await fixture.scan().models.sorted { $0.displayName < $1.displayName }
+        try #require(models.count == 2)
+        let oldArchive = try fixture.archiveLinksOnly(models[0])
+        try fm.removeItem(atPath: models[0].fullPath)
+
+        let archiveManifest = fixture.vault.archiveDirectoryURL(for: oldArchive).appendingPathComponent("archive-manifest.json")
+        try fm.removeItem(at: fixture.vault.indexRootURL)
+        switch lost {
+        case .index: break
+        case .indexAndMetadata: try fm.removeItem(at: fixture.vault.metadataURL)
+        case .indexAndArchiveManifest: try fm.removeItem(at: archiveManifest)
+        case .indexAndPartOfArchiveManifest: try Data("{".utf8).write(to: archiveManifest)
+        }
+
+        let scan = await fixture.scan()
+        let model = try #require(scan.models.first)
+        let report = await fixture.engine.preflightArchive(
+            models: [model], sharedBlobRefCounts: scan.sharedBlobRefCounts, options: fixture.options, checkProcesses: false
+        )
+        #expect(report.sharedLocalBytesRetained == PathHelpers.fileAttributes(at: fixture.storeBlob).allocated)
+        #expect(report.warnings.contains { $0.severity == .warning })
+
+        // Archiving creates `index/` again, listing only the new archive, before it removes the local copy.
+        _ = try await fixture.engine.archive(model: model, options: fixture.options)
+        #expect(try fixture.vault.loadAllManifests().map(\.modelKey) == [model.id])
+        #expect(!fm.fileExists(atPath: model.fullPath))
+        #expect(fixture.storeBlobExists)
+
+        if lost.archiveIsReadable {
+            _ = try await fixture.engine.restore(manifest: oldArchive, options: fixture.options)
+            #expect(try fixture.snapshotContents("A") == Self.weights)
+        }
+    }
+
+    @Test(
+        "Cleanup still deletes an unused stored file after the index is lost if every archive holds its own copy",
+        arguments: [false, true]
+    )
+    func lostIndexDoesNotKeepUnneededBlob(metadataIsLost: Bool) async throws {
+        let fixture = try Fixture(repos: ["A", "B"])
+        defer { fixture.sandbox.cleanup() }
+        let fm = FileManager.default
+        let models = await fixture.scan().models.sorted { $0.displayName < $1.displayName }
+        try #require(models.count == 2)
+        _ = try await fixture.engine.archive(model: models[0], options: fixture.options)
+        try #require(fixture.storeBlobExists)
+        try fm.removeItem(at: fixture.vault.indexRootURL)
+        if metadataIsLost { try fm.removeItem(at: fixture.vault.metadataURL) }
+        for stray in ["notes.txt", ".DS_Store", "huggingface/notes.txt", "huggingface/.DS_Store"] { // Not archives.
+            try Data("x".utf8).write(to: fixture.vault.archivesRootURL.appendingPathComponent(stray))
+        }
+
+        let scan = await fixture.scan()
+        let model = try #require(scan.models.first)
+        let report = await fixture.engine.preflightArchive(
+            models: [model], sharedBlobRefCounts: scan.sharedBlobRefCounts, options: fixture.options, checkProcesses: false
+        )
+        #expect(report.sharedLocalBytesRetained == 0)
+        #expect(try await fixture.freeLocalCopy(of: model) == report.reclaimableLocalBytes)
+        #expect(!fixture.storeBlobExists)
+    }
+
+    @Test("Pre-flight says which folder an unlisted archive is in now, with special characters escaped")
+    func unlistedArchiveIsLocated() async throws {
+        let fixture = try Fixture(repos: ["A", "B"])
+        defer { fixture.sandbox.cleanup() }
+        let fm = FileManager.default
+        let scan = await fixture.scan()
+        let models = scan.models.sorted { $0.displayName < $1.displayName }
+        try #require(models.count == 2)
+        let folder = fixture.vault.archiveDirectoryURL(for: try fixture.archiveLinksOnly(models[0]))
+        try fm.moveItem(at: folder, to: folder.deletingLastPathComponent().appendingPathComponent("recovered\n\\n\u{202E}é"))
+        try fm.removeItem(at: fixture.vault.indexRootURL)
+
+        let report = await fixture.engine.preflightArchive(
+            models: [models[1]], sharedBlobRefCounts: scan.sharedBlobRefCounts, options: fixture.options, checkProcesses: false
+        )
+        let warning = try #require(report.warnings.first { $0.title.contains("org/A") })
+        #expect(warning.detail.contains(#"archives/huggingface/recovered\n\\n\u{202E}é."#))
+    }
+
+    @Test("Archiving a repo again doesn't replace its unlisted links-only archive, so that keeps the stored file")
+    func unlistedArchiveOfSameRepoKeepsBlob() async throws {
+        let fixture = try Fixture(repos: ["Solo"])
+        defer { fixture.sandbox.cleanup() }
+        let scan = await fixture.scan()
+        let model = try #require(scan.models.first)
+        let oldArchive = try fixture.archiveLinksOnly(model)
+        func retained() async -> Int64 {
+            await fixture.engine.preflightArchive(
+                models: [model], sharedBlobRefCounts: scan.sharedBlobRefCounts, options: fixture.options, checkProcesses: false
+            ).sharedLocalBytesRetained
+        }
+        #expect(await retained() == 0)
+        try FileManager.default.removeItem(at: fixture.vault.indexRootURL)
+        #expect(await retained() == PathHelpers.fileAttributes(at: fixture.storeBlob).allocated)
+
+        _ = try await fixture.engine.archive(model: model, options: fixture.options)
+        #expect(FileManager.default.fileExists(atPath: fixture.vault.archiveDirectoryURL(for: oldArchive).path))
+        #expect(fixture.storeBlobExists)
+    }
+
+    @Test(
+        "Restoring over a repo keeps the stored file it leaves unused if another repo's links-only archive needs it",
+        arguments: [false, true]
+    )
+    func restoreKeepsBlobNeededByArchive(indexIsLost: Bool) async throws {
         let fixture = try Fixture(repos: ["A", "B"])
         defer { fixture.sandbox.cleanup() }
         let models = await fixture.scan().models.sorted { $0.displayName < $1.displayName }
@@ -738,6 +855,7 @@ struct SharedBlobStoreTests {
         var options = fixture.options
         options.keepLocalCopyOnArchive = true
         let fullArchive = try await fixture.engine.archive(model: models[1], options: options)
+        if indexIsLost { try FileManager.default.removeItem(at: fixture.vault.indexRootURL) }
         _ = try await fixture.engine.restore(manifest: fullArchive, options: options)
         #expect(try fixture.snapshotContents("B") == Self.weights)
         #expect(fixture.storeBlobExists)

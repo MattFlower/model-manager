@@ -273,7 +273,7 @@ public actor TransferEngine {
             }
         }
 
-        let kept = Self.sharedBlobsKeptForArchives(whenArchiving: models, index: index)
+        let kept = sharedBlobsKeptForArchives(whenArchiving: models, index: index)
         warnings += kept.warnings
         let batch = ProviderRegistry.computeBatchReclaimableBytes(
             selected: models,
@@ -334,30 +334,40 @@ public actor TransferEngine {
     }
 
     /// The shared files of `models` that cleanup will keep because an archive in the vault needs them, by path.
-    private static func sharedBlobsKeptForArchives(
+    private func sharedBlobsKeptForArchives(
         whenArchiving models: [LocalModel],
         index: Result<VaultIndexLoadResult, any Error>
     ) -> (paths: Set<String>, warnings: [SafetyWarning]) {
-        let sources = models.filter { !sharedStoreBlobs(of: $0).isEmpty }
+        let sources = models.filter { !Self.sharedStoreBlobs(of: $0).isEmpty }
         guard !sources.isEmpty else { return ([], []) }
 
-        let archives: [ArchiveManifest]
+        let listed: [ArchiveManifest]
+        let unlisted: [(folder: String, manifest: ArchiveManifest)]
         do {
-            archives = try index.get().everyManifest()
+            let index = try {
+                do {
+                    return try index.get()
+                } catch VaultStoreError.vaultNotMounted where FileManager.default.fileExists(atPath: vault.archivesRootURL.path) {
+                    // The vault lost its metadata and index. Archiving creates both again before cleanup looks for archives.
+                    return VaultIndexLoadResult(manifests: [], corruptFiles: [])
+                }
+            }()
+            let replacedKeys = Set(models.map(\.id)) // Archiving these again makes their old archives in the index go away.
+            listed = try index.everyManifest().filter { !replacedKeys.contains($0.modelKey) }
+            unlisted = try vault.unlistedArchives(index: index)
         } catch VaultStoreError.vaultNotMounted {
             return ([], []) // There is no vault yet, so there are no archives.
         } catch {
-            return (Set(sources.flatMap { sharedStoreBlobs(of: $0) }.map(\.path)), [SafetyWarning(
+            return (Set(sources.flatMap { Self.sharedStoreBlobs(of: $0) }.map(\.path)), [SafetyWarning(
                 severity: .warning,
                 title: "Shared Hugging Face files will stay on Mac",
-                detail: "Part of the archive index on the share can't be read. An archive listed there might need the shared files, so none will be deleted."
+                detail: "Not every archive on the share can be read. One of them might need the shared files, so none will be deleted. (\(Self.singleLine(error.localizedDescription)))"
             )])
         }
 
         var paths: Set<String> = []
         var warnings: [SafetyWarning] = []
-        let replacedKeys = Set(models.map(\.id)) // Archiving these again makes their old archives go away.
-        for archive in archives where archive.isIncomplete && !replacedKeys.contains(archive.modelKey) {
+        for (archive, unlistedFolder) in listed.map({ ($0, nil) }) + unlisted.map({ ($0.manifest, $0.folder) }) where archive.isIncomplete {
             let needed = sources.reduce(into: Set<String>()) { needed, model in
                 let repoURL = URL(fileURLWithPath: model.fullPath)
                 let blobs = HuggingFaceSharedBlobStore.storeBlobs(in: model.files, ofRepoAt: repoURL, neededBy: archive)
@@ -365,8 +375,13 @@ public actor TransferEngine {
             }
             guard !needed.isEmpty else { continue }
             paths.formUnion(needed)
-            let advice = archive.isFixedByArchivingAgain
-                ? " To fix the archive, restore \(archive.displayName) and archive it again." : ""
+            let advice = if let unlistedFolder {
+                " The archive isn't in the share's index, so it isn't shown in the app. It's in \(Self.singleLine(unlistedFolder))."
+            } else if archive.isFixedByArchivingAgain {
+                " To fix the archive, restore \(archive.displayName) and archive it again."
+            } else {
+                ""
+            }
             warnings.append(SafetyWarning(
                 severity: .warning,
                 title: "The archive of \(archive.displayName) needs files on this Mac",
@@ -374,6 +389,17 @@ public actor TransferEngine {
             ))
         }
         return (paths, warnings)
+    }
+
+    /// Escapes line breaks, text direction controls and other invisible characters, so that a file name from the share
+    /// can't change how a message reads. Backslashes are escaped too, so different names stay different.
+    private static func singleLine(_ text: String) -> String {
+        text.unicodeScalars.map { scalar in
+            switch scalar.properties.generalCategory {
+            case .control, .format, .lineSeparator, .paragraphSeparator: scalar.escaped(asASCII: true)
+            default: scalar == "\\" ? "\\\\" : String(scalar)
+            }
+        }.joined()
     }
 
     public func preflightRestore(
