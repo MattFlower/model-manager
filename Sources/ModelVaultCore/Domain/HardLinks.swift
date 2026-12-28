@@ -29,6 +29,23 @@ typealias ModelFolderWalk = (
     latestModified: Date?, latestAccessed: Date?, hasIncomplete: Bool, unlistedHardLinks: [String: [String]]
 )
 
+extension ModelFileRecord {
+    /// This file of a scan, recorded as one of several hard links to a file.
+    func hardLink(_ hardLinkID: String?, allocatedBytes: Int64, isShared: Bool) -> ModelFileRecord {
+        ModelFileRecord(
+            relativePath: relativePath,
+            absolutePath: absolutePath,
+            sizeBytes: sizeBytes,
+            allocatedBytes: allocatedBytes,
+            sha256: sha256,
+            modifiedAt: modifiedAt,
+            accessedAt: accessedAt,
+            isSharedBlob: isShared,
+            hardLinkID: hardLinkID
+        )
+    }
+}
+
 /// Hard links to one file share its disk space, and it stays on disk until the last of them is removed.
 extension PathHelpers {
     /// For `ModelFileRecord.hardLinkID`: nil if the file has only one name, or can't be read.
@@ -70,15 +87,8 @@ extension PathHelpers {
             let isShared = names > max(indices.count, namesInFolder[identity]?.count ?? 0)
             for (position, index) in indices.enumerated() {
                 let file = files[index]
-                files[index] = ModelFileRecord(
-                    relativePath: file.relativePath,
-                    absolutePath: file.absolutePath,
-                    sizeBytes: file.sizeBytes,
-                    allocatedBytes: position == 0 ? file.allocatedBytes : 0,
-                    modifiedAt: file.modifiedAt,
-                    accessedAt: file.accessedAt,
-                    isSharedBlob: isShared,
-                    hardLinkID: identity.text
+                files[index] = file.hardLink(
+                    identity.text, allocatedBytes: position == 0 ? file.allocatedBytes : 0, isShared: isShared
                 )
                 if position > 0 { allocatedBytes -= file.allocatedBytes }
             }
@@ -95,7 +105,7 @@ extension PathHelpers {
 
     /// The names that each file with several hard links has in `folder`, relative to it, including names that a walk leaves
     /// out. Doesn't use `FileManager`, which leaves out `._` files.
-    private static func hardLinkNames(in folder: URL) -> [FileIdentity: [String]] {
+    static func hardLinkNames(in folder: URL) -> [FileIdentity: [String]] {
         var names: [FileIdentity: [String]] = [:]
         folder.path.withCString { path in
             var roots: [UnsafeMutablePointer<CChar>?] = [UnsafeMutablePointer(mutating: path), nil]

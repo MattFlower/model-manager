@@ -640,6 +640,102 @@ struct SharedBlobStoreTests {
         #expect(!fixture.storeBlobExists)
     }
 
+    @Test("A hard link and a store link in one repo to the same stored file count its disk space once", arguments: [
+        SyntheticSandbox.sha256Hex(weights), "second-etag",
+    ], [false, true])
+    func hardLinkAndStoreLinkInOneRepo(hardLinked: String, usedByAnotherRepo: Bool) async throws {
+        let fixture = try Fixture(repos: usedByAnotherRepo ? ["A", "B"] : ["A"])
+        defer { fixture.sandbox.cleanup() }
+        func scanRepo() async throws -> (model: LocalModel, scan: ScanResult) {
+            let scan = await fixture.scan()
+            return (try #require(scan.models.first { $0.displayName == "org/A" }), scan)
+        }
+        let before = try await scanRepo()
+
+        // Moving the repo to the Trash replaced only one of its two links, and the move then failed.
+        try fixture.addLink("models--org--A/blobs/second-etag", to: "../../blobs/c3/\(Self.xetHash)")
+        let replaced = fixture.hub.appendingPathComponent("models--org--A/blobs/\(hardLinked)")
+        try FileManager.default.removeItem(at: replaced)
+        try FileManager.default.linkItem(at: fixture.storeBlob, to: replaced)
+
+        let (model, scan) = try await scanRepo()
+        #expect(model.totalBytes == before.model.totalBytes + Int64(Self.weights.count)) // An archive holds both.
+        #expect(model.allocatedBytes == before.model.allocatedBytes)
+        #expect(model.files.reduce(0) { $0 + $1.allocatedBytes } == model.allocatedBytes)
+        #expect(model.sharedBytes == before.model.sharedBytes)
+        #expect(model.reclaimableBytes == before.model.reclaimableBytes)
+        #expect(scan.totalLocalAllocatedBytes == before.scan.totalLocalAllocatedBytes)
+        let batch = ProviderRegistry.computeBatchReclaimableBytes(selected: [model], sharedBlobRefCounts: scan.sharedBlobRefCounts)
+        #expect(batch == (model.reclaimableBytes, model.sharedBytes))
+
+        #expect(try await fixture.freeLocalCopy(of: model) == model.reclaimableBytes)
+        #expect(fixture.storeBlobExists == usedByAnotherRepo)
+    }
+
+    @Test("A stored file is shared if .refs lists only the other repo that uses it", arguments: [false, true])
+    func refsLeaveOutOwnLink(hasHardLink: Bool) async throws {
+        let fixture = try Fixture(repos: ["A", "B"])
+        defer { fixture.sandbox.cleanup() }
+        if hasHardLink {
+            let hardLink = fixture.hub.appendingPathComponent("models--org--A/blobs/second-etag")
+            try FileManager.default.linkItem(at: fixture.storeBlob, to: hardLink)
+        }
+        try fixture.listOnly("B")
+
+        let model = try #require(await fixture.scan().models.first { $0.displayName == "org/A" })
+        #expect(model.sharedBytes == PathHelpers.fileAttributes(at: fixture.storeBlob).allocated)
+        #expect(try await fixture.freeLocalCopy(of: model) == model.reclaimableBytes)
+        #expect(fixture.storeBlobExists)
+    }
+
+    @Test("Whether a link in .refs is the repo's own doesn't depend on how it is spelled", arguments: [
+        ("models--org--A/../models--org--B", true), ("./models--org--A", false),
+    ])
+    func unusualRefsSpelling(listedRepo: String, isShared: Bool) async throws {
+        let fixture = try Fixture(repos: isShared ? ["A", "B"] : ["A"])
+        defer { fixture.sandbox.cleanup() }
+        let etag = SyntheticSandbox.sha256Hex(Self.weights)
+        try Data("models--org--A/blobs/\(etag)\n\(listedRepo)/blobs/\(etag)\n".utf8).write(to: fixture.refs)
+
+        let model = try #require(await fixture.scan().models.first { $0.displayName == "org/A" })
+        #expect(model.sharedBytes == (isShared ? PathHelpers.fileAttributes(at: fixture.storeBlob).allocated : 0))
+        #expect(try await fixture.freeLocalCopy(of: model) == model.reclaimableBytes)
+        #expect(fixture.storeBlobExists == isShared)
+    }
+
+    @Test("A second name that scans leave out doesn't make a stored file shared", arguments: [false, true])
+    func ignoredNameOfStoredFile(isSymlink: Bool) async throws {
+        let fixture = try Fixture(repos: ["Solo"])
+        defer { fixture.sandbox.cleanup() }
+        let ignored = "models--org--Solo/blobs/._weights"
+        if isSymlink {
+            try fixture.addLink(ignored, to: "../../blobs/c3/\(Self.xetHash)")
+        } else {
+            try FileManager.default.linkItem(at: fixture.storeBlob, to: fixture.hub.appendingPathComponent(ignored))
+        }
+
+        let model = try #require(await fixture.scan().models.first)
+        #expect(model.sharedBytes == 0)
+        #expect(try await fixture.freeLocalCopy(of: model) == model.allocatedBytes)
+        #expect(!fixture.storeBlobExists)
+    }
+
+    @Test("A stored file is shared even if two repos' links to it are hard links to one symlink")
+    func hardLinkedSymlinks() async throws {
+        let fixture = try Fixture(repos: ["A", "B"])
+        defer { fixture.sandbox.cleanup() }
+        let links = ["A", "B"].map {
+            fixture.hub.appendingPathComponent("models--org--\($0)/blobs/\(SyntheticSandbox.sha256Hex(Self.weights))").path
+        }
+        try FileManager.default.removeItem(atPath: links[1])
+        try #require(linkat(AT_FDCWD, links[0], AT_FDCWD, links[1], 0) == 0)
+
+        let model = try #require(await fixture.scan().models.first { $0.displayName == "org/A" })
+        #expect(model.sharedBytes == PathHelpers.fileAttributes(at: fixture.storeBlob).allocated)
+        #expect(try await fixture.freeLocalCopy(of: model) == model.reclaimableBytes)
+        #expect(try fixture.snapshotContents("B") == Self.weights)
+    }
+
     @Test("Links are followed however they are spelled", arguments: ["./../../blobs/c3/", "../../models--org--Solo/../blobs/c3/"])
     func unusualLinkSpelling(prefix: String) async throws {
         let fixture = try Fixture(repos: ["Solo"])

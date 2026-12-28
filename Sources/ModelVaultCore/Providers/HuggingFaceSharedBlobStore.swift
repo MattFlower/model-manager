@@ -29,10 +29,18 @@ enum HuggingFaceSharedBlobStore {
             remainingLinks.append(link)
         }
 
+        let filesInFolder = walk.files.indices
         for (blobURL, links) in linksByBlob {
             let attrs = PathHelpers.fileAttributes(at: blobURL)
-            let isShared = holderCount(of: blobURL) > links.count
             let hardLinkID = PathHelpers.hardLinkID(ofFileAt: blobURL)
+            // The repo folder can also hold hard links to the stored file, such as when `replaceStoreLinks` could replace
+            // only some of the links. They are names of the same file, so its disk space is counted for the links below.
+            let hardLinks = hardLinkID == nil ? [] : filesInFolder.filter { walk.files[$0].hardLinkID == hardLinkID }
+            let isShared = isHeld(blobURL, outsideRepoAt: repoURL)
+            for index in hardLinks {
+                walk.allocatedBytes -= walk.files[index].allocatedBytes
+                walk.files[index] = walk.files[index].hardLink(hardLinkID, allocatedBytes: 0, isShared: isShared)
+            }
             for (index, link) in links.enumerated() {
                 walk.files.append(ModelFileRecord(
                     relativePath: link.linkPath,
@@ -159,6 +167,32 @@ enum HuggingFaceSharedBlobStore {
             return .max
         }
         return references.count + Int(file.st_nlink) - 1
+    }
+
+    /// Whether another repo's blob, or a hard link that isn't in this repo's folder, keeps this file's data on disk. True
+    /// when that can't be established.
+    private static func isHeld(_ blobURL: URL, outsideRepoAt repoURL: URL) -> Bool {
+        // Read from the folder again, because the walk can list a file that is renamed meanwhile under both names. Read
+        // before the file's link count, so that a link made in between can only make the file look shared.
+        let namesInRepo = PathHelpers.hardLinkID(ofFileAt: blobURL) == nil ? [:] : PathHelpers.hardLinkNames(in: repoURL)
+        guard let references = liveReferences(to: blobURL), let file = try? fileStatus(blobURL.path, followLinks: false),
+              let repo = try? fileStatus(repoURL.path, followLinks: true),
+              Int(file.st_nlink) - 1 <= namesInRepo[FileIdentity(file)]?.count ?? 0 else { return true }
+        // Not compared by number, because `.refs` may leave out some of this repo's links.
+        let hubURL = blobURL.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        return references.contains { !isInside(FileIdentity(repo), path: hubURL.appendingPathComponent($0).path) }
+    }
+
+    /// Whether `path` is in `folder` or a folder in it, however it is spelled. False if that can't be established.
+    private static func isInside(_ folder: FileIdentity, path: String) -> Bool {
+        var parent = (path as NSString).deletingLastPathComponent
+        var previous: FileIdentity?
+        while let info = try? fileStatus(parent, followLinks: true), FileIdentity(info) != previous { // "/.." is "/".
+            if FileIdentity(info) == folder { return true }
+            previous = FileIdentity(info)
+            parent += "/.."
+        }
+        return false
     }
 
     /// The `<hub>/blobs/<xx>/<xet-hash>` file that `linkURL` resolves to, or nil if it leads anywhere else.
