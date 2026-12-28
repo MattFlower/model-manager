@@ -398,12 +398,16 @@ public struct ArchiveManifest: Codable, Sendable, Hashable, Identifiable {
     }
 
     /// The names of the files in `ollama-blobs/` that this Ollama archive uses. The manifest lists them in both
-    /// `ollamaBlobDigests` and `files`, and if it was edited or damaged, either list may leave some out.
+    /// `ollamaBlobDigests` and `files`, and if it was edited or damaged, either list may leave some out, or name a file with
+    /// a roundabout path such as `./<name>`. Only the end of a path is returned, whatever folder the path leads to.
     var ollamaBlobNames: Set<String> {
         guard providerId == .ollama else { return [] }
         let prefix = "blobs/"
         let inFiles = files.map(\.relativePath).filter { $0.hasPrefix(prefix) }.map { String($0.dropFirst(prefix.count)) }
-        return Set(ollamaBlobDigests).union(inFiles)
+        return Set((ollamaBlobDigests + inFiles).compactMap { path in
+            // By scalar, because a slash and an accent after it are one character.
+            path.unicodeScalars.split(separator: "/").map(String.init).last { $0 != "." }
+        })
     }
 
     /// This manifest with another path for its folder, to compare manifests that may spell the same path differently.

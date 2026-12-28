@@ -1663,14 +1663,9 @@ public actor TransferEngine {
         var auditDetail = "Removed archive \(MessageText.singleLine(String(manifest.archiveId.prefix(8)))) from share"
         if manifest.providerId == .ollama {
             do {
-                // The share may ignore case, so a name in another case can lead to the same file.
-                let stillUsed = Set(try vault.ollamaArchiveBlobRefCounts().keys.map { $0.lowercased() })
-                for name in manifest.ollamaBlobNames where !stillUsed.contains(name.lowercased()) {
-                    // A damaged manifest may name something else, such as "" for the whole folder, or a path out of it.
-                    let blobURL = vault.ollamaBlobURL(for: name)
-                    if !name.contains("/"), fm.fileExists(atPath: blobURL.path), !PathHelpers.isDirectory(at: blobURL) {
-                        try? fm.removeItem(at: blobURL)
-                    }
+                for blob in try vault.unusedOllamaBlobs(of: manifest) {
+                    // Not `removeItem`: if this is a folder, that deletes everything in it.
+                    unlink(blob.path)
                 }
             } catch VaultStoreError.vaultNotMounted(let path)
                 where !hasIndexEntry && stagedFolder == nil && !fm.fileExists(atPath: vault.archivesRootURL.path) {
