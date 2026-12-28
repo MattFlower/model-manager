@@ -305,7 +305,27 @@ public struct VaultStore: Sendable {
         try exists(archiveDirectoryURL(for: manifest))
     }
 
-    private func exists(_ url: URL, followLinks: Bool = true) throws -> Bool {
+    /// The link where `manifest` says its folder is. If the link is broken, no manifest tells which archive it's for, so this
+    /// returns nil unless its name ends with the archive's ID, as `TransferEngine.archive` names every archive folder.
+    func link(inPlaceOfFolderOf manifest: ArchiveManifest) -> URL? {
+        let url = archiveDirectoryURL(for: manifest)
+        // The share may ignore case.
+        let hasOwnName = url.lastPathComponent.lowercased().hasSuffix("--\(manifest.archiveId.prefix(8))".lowercased())
+        return hasOwnName && linkTarget(url) != nil ? url : nil
+    }
+
+    /// The path that a link leads to, as it is written in the link. Returns nil if `url` isn't a link.
+    func linkTarget(_ url: URL) -> String? {
+        try? FileManager.default.destinationOfSymbolicLink(atPath: url.path)
+    }
+
+    /// A unique name in the same folder for a link that is being deleted. A relative link still leads to the same place from
+    /// there. The name starts with a dot, so `subfolders` leaves it out, even if deleting the link is interrupted.
+    func hiddenURL(forDeleting link: URL) -> URL {
+        link.deletingLastPathComponent().appendingPathComponent(".\(UUID().uuidString)-deleted-link")
+    }
+
+    func exists(_ url: URL, followLinks: Bool = true) throws -> Bool {
         do {
             _ = try fileStatus(url.path, followLinks: followLinks)
             return true
@@ -398,10 +418,14 @@ public struct VaultStore: Sendable {
     /// Not `moveItem`: between volumes it copies the folder and then deletes it by its path, whatever it holds by then.
     private func rename(_ folder: URL, toStagingFolder name: String) throws -> URL {
         let destination = stagingDirectoryURL(for: name)
-        guard Darwin.rename(folder.path, destination.path) == 0 else {
+        try rename(folder, to: destination)
+        return destination
+    }
+
+    func rename(_ url: URL, to destination: URL) throws {
+        guard Darwin.rename(url.path, destination.path) == 0 else {
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
-        return destination
     }
 
     /// Whether a `.staging/` folder may hold an archive that is still needed. That is so for one from `moveToStaging`,
