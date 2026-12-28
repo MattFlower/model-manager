@@ -231,6 +231,34 @@ struct SharedBlobStoreTests {
         #expect(restored.totalBytes == model.totalBytes)
     }
 
+    @Test("In a hub that is a link, a stored file is counted, kept while a repo uses it, and freed with the last one")
+    func linkedHub() async throws {
+        let fixture = try Fixture(repos: ["A", "B"])
+        defer { fixture.sandbox.cleanup() }
+        let before = await fixture.scan()
+        try fixture.sandbox.moveAndLink(".cache/huggingface/hub")
+
+        let scan = await fixture.scan()
+        try #require(scan.models.count == 2 && Set(scan.models.map(\.id)) == Set(before.models.map(\.id)))
+        #expect(scan.totalLocalAllocatedBytes == before.totalLocalAllocatedBytes)
+        for models in [scan.models, [scan.models[0]]] {
+            let bytes = ProviderRegistry.computeBatchReclaimableBytes(selected: models, sharedBlobRefCounts: scan.sharedBlobRefCounts)
+            let expected = ProviderRegistry.computeBatchReclaimableBytes(
+                selected: before.models.filter { model in models.contains { $0.id == model.id } },
+                sharedBlobRefCounts: before.sharedBlobRefCounts
+            )
+            #expect(bytes == expected)
+        }
+
+        let first = try await fixture.engine.archive(model: scan.models[0], options: fixture.options)
+        #expect(fixture.storeBlobExists)
+        let second = try await fixture.engine.archive(model: scan.models[1], options: fixture.options)
+        #expect(!fixture.storeBlobExists)
+        for archive in [first, second] { _ = try await fixture.engine.restore(manifest: archive, options: fixture.options) }
+        for repo in ["A", "B"] { #expect(try fixture.snapshotContents(repo) == Self.weights) }
+        #expect(PathHelpers.isSymlink(at: fixture.hub))
+    }
+
     @Test("Archiving one repo keeps a stored file another repo still uses")
     func cleanupKeepsBlobUsedByAnotherRepo() async throws {
         let fixture = try Fixture(repos: ["A", "B"])

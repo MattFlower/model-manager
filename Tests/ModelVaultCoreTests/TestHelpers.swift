@@ -59,6 +59,18 @@ struct SyntheticSandbox {
         return url
     }
 
+    /// Moves a folder to `elsewhere/<same path>`, as if to another drive, and leaves a link to it in its place. Returns where
+    /// the folder is now.
+    @discardableResult
+    func moveAndLink(_ relativeToHome: String) throws -> URL {
+        let link = homeURL.appendingPathComponent(relativeToHome)
+        let folder = homeURL.appendingPathComponent("elsewhere/" + relativeToHome)
+        try FileManager.default.createDirectory(at: folder.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try FileManager.default.moveItem(at: link, to: folder)
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: folder)
+        return folder
+    }
+
     static func sha256Hex(_ data: Data) -> String {
         SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }

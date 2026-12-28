@@ -116,6 +116,62 @@ struct TransferEngineTests {
         #expect(restoredOllama[0].hasIncompleteFiles == false)
     }
 
+    @Test("A model in a location that is a link is removed from the folder it leads to, and restored there")
+    func linkedLocationRoundtrip() async throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        let weights = Data(repeating: 0x21, count: 8 * 1024)
+        try sandbox.writeFile(".omlx/models/org/A/model.safetensors", data: weights)
+        let engine = TransferEngine(vault: VaultStore(rootURL: sandbox.vaultURL), database: try CatalogDatabase(path: sandbox.dbURL.path))
+        var options = testOptions(home: sandbox.homeURL)
+        func scan() async -> [LocalModel] { await ProviderRegistry().scanAll(env: sandbox.environment()).models }
+
+        // An archive from before the folder was moved is of the same model.
+        options.keepLocalCopyOnArchive = true
+        let older = try await engine.archive(model: try #require(await scan().first), options: options)
+        let folder = try sandbox.moveAndLink(".omlx/models")
+        let file = folder.appendingPathComponent("org/A/model.safetensors")
+        let model = try #require(await scan().first)
+        #expect(try await engine.freeLocalSpaceIfArchived(
+            model: model, manifest: older, cleanupMode: .deleteImmediatelyAfterVerify
+        ) == model.allocatedBytes)
+        #expect(!FileManager.default.fileExists(atPath: file.path))
+
+        _ = try await engine.restore(manifest: older, options: options)
+        #expect(try Data(contentsOf: file) == weights)
+        #expect(await scan().map(\.id) == [model.id])
+
+        options.keepLocalCopyOnArchive = false
+        let newer = try await engine.archive(model: try #require(await scan().first), options: options)
+        #expect(!FileManager.default.fileExists(atPath: file.path))
+        #expect(newer.originalRoot == older.originalRoot)
+        _ = try await engine.restore(manifest: newer, options: options)
+        #expect(try Data(contentsOf: file) == weights)
+        #expect(PathHelpers.isSymlink(at: sandbox.homeURL.appendingPathComponent(".omlx/models")))
+    }
+
+    @Test("A stray model whose folder was scanned by a link to it can be archived and restored")
+    func linkedStrayModelRoundtrip() async throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        let weights = Data(repeating: 0x21, count: 8 * 1024)
+        try sandbox.writeFile("Downloads/A/model.safetensors.index.json", data: Data("{}".utf8))
+        try sandbox.writeFile("Downloads/A/model-00001-of-00001.safetensors", data: weights)
+        try sandbox.moveAndLink("Downloads/A")
+        let link = sandbox.homeURL.appendingPathComponent("Downloads/A")
+
+        let scanner = StrayModelScanner(claimedRoots: [], minimumSingleFileBytes: 1024)
+        let model = try #require(try await scanner.scan(directory: link.path, env: sandbox.environment()).first)
+        #expect(model.fileCount == 2)
+
+        let engine = TransferEngine(vault: VaultStore(rootURL: sandbox.vaultURL), database: try CatalogDatabase(path: sandbox.dbURL.path))
+        let archive = try await engine.archive(model: model, options: testOptions(home: sandbox.homeURL))
+        #expect(!FileManager.default.fileExists(atPath: link.path))
+        _ = try await engine.restore(manifest: archive, options: testOptions(home: sandbox.homeURL))
+        #expect(PathHelpers.isSymlink(at: link))
+        #expect(try Data(contentsOf: link.appendingPathComponent("model-00001-of-00001.safetensors")) == weights)
+    }
+
     /// Two archived Ollama models that share their weights in the vault, and no longer have a local copy.
     private struct OllamaArchives {
         let sandbox: SyntheticSandbox

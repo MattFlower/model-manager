@@ -176,6 +176,12 @@ public enum PathHelpers {
         return URL(fileURLWithPath: String(cString: path), isDirectory: true)
     }
 
+    /// The folder to pass to `FileManager` to list the one at `url`: the folder that a link leads to, or else `url` itself.
+    /// `FileManager` can't list the URL of a link, only of a folder below one.
+    static func listableFolder(_ url: URL) -> URL {
+        isSymlink(at: url) ? canonicalFolder(url) : url
+    }
+
     /// Safely computes the relative path of `itemURL` inside `rootURL` without resolving leaf symlinks
     /// and while normalizing macOS `/private/var` vs `/var` path prefixes.
     public static func relativePath(of itemURL: URL, under rootURL: URL) -> String {

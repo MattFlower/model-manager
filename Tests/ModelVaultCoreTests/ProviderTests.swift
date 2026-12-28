@@ -142,6 +142,80 @@ struct ProviderTests {
         #expect(byName["AtomicChat/FLUX-GGUF-Stub"]?.isMetadataStub == true)
     }
 
+    @Test("Moving a scan location elsewhere and leaving a link in its place doesn't change its models")
+    func linkedLocations() async throws {
+        // Without links in the path of the home folder, as on a real Mac.
+        let sandbox = try SyntheticSandbox(in: PathHelpers.canonicalFolder(FileManager.default.temporaryDirectory))
+        defer { sandbox.cleanup() }
+        try sandbox.createHuggingFaceModel()
+        try sandbox.createComfyUIFixtures()
+        try sandbox.createOMLXAndMTPLXFixtures()
+        let weights = Data(repeating: 0x21, count: 8 * 1024)
+        try sandbox.writeFile(".omlx/models/org/Llama/model.safetensors", data: weights)
+        try sandbox.writeFile("ComfyUI-Installs/Main/models/vae/Folder/vae.safetensors", data: weights)
+        try sandbox.writeFile("my-models/org/Mistral/mistral.gguf", data: weights)
+        try sandbox.writeFile("my-models/single.gguf", data: weights)
+
+        func scan() async -> [String: LocalModel] {
+            let result = await ProviderRegistry().scanAll(env: sandbox.environment(), customFolders: ["~/my-models"])
+            return Dictionary(uniqueKeysWithValues: result.models.map { ($0.id, $0) })
+        }
+        let before = await scan()
+        try #require(before.count == 9)
+
+        for location in [
+            ".cache/huggingface/hub", ".omlx/models", ".mtplx/models", "Documents/ComfyUI/models", "ComfyUI-Installs", "my-models",
+        ] {
+            try sandbox.moveAndLink(location)
+        }
+        let after = await scan()
+        #expect(Set(after.keys) == Set(before.keys))
+        for (id, model) in after {
+            #expect(model.displayName == before[id]?.displayName)
+            #expect(model.files.map(\.relativePath) == before[id]?.files.map(\.relativePath))
+            #expect(model.symlinks == before[id]?.symlinks)
+            #expect(model.totalBytes == before[id]?.totalBytes)
+        }
+    }
+
+    @Test("A custom folder that is a link is scanned however its path is typed", arguments: ["~/link", "~/link/", "~/link//", "~/link/.", "~/link2"])
+    func linkedCustomFolder(path: String) async throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        try sandbox.writeFile("link/org/A/a.gguf", data: Data(repeating: 0x21, count: 8 * 1024))
+        try sandbox.moveAndLink("link")
+        try FileManager.default.createSymbolicLink(
+            atPath: sandbox.homeURL.appendingPathComponent("link2").path, withDestinationPath: "link"
+        )
+
+        let scan = await ProviderRegistry().scanAll(env: sandbox.environment(), customFolders: [path])
+        #expect(scan.models.map(\.relativePath) == ["org/A"])
+    }
+
+    @Test("A stray scan of a link to a folder finds what is in the folder")
+    func linkedStrayFolder() async throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        let weights = Data(repeating: 0x21, count: 8 * 1024)
+        try sandbox.writeFile("Scratch/org/A/model.safetensors", data: weights)
+        try sandbox.writeFile("Scratch/org/A/config.json", data: Data("{}".utf8))
+        try sandbox.writeFile("Scratch/org/single.gguf", data: weights)
+        try sandbox.writeFile("Scratch/org/B.mlmodelc/weights/weight.bin", data: weights)
+
+        let scanner = StrayModelScanner(claimedRoots: [], minimumSingleFileBytes: 1024)
+        let folder = sandbox.homeURL.appendingPathComponent("Scratch").path
+        let before = try await scanner.scan(directory: folder, env: sandbox.environment())
+        try #require(Set(before.map(\.relativePath)) == ["org/A", "org/single.gguf", "org/B.mlmodelc"])
+
+        try sandbox.moveAndLink("Scratch")
+        let after = try await scanner.scan(directory: folder, env: sandbox.environment())
+        #expect(Set(after.map(\.id)) == Set(before.map(\.id)))
+
+        let target = sandbox.homeURL.appendingPathComponent("elsewhere/Scratch").resolvingSymlinksInPath().path
+        let claimed = StrayModelScanner(claimedRoots: [target], minimumSingleFileBytes: 1024)
+        #expect(try await claimed.scan(directory: folder, env: sandbox.environment()).isEmpty)
+    }
+
     /// Writes a file that is large enough for the stray scan, but takes up little space.
     private func writeStrayFile(_ relativeToHome: String, in sandbox: SyntheticSandbox) throws -> URL {
         let url = try sandbox.writeFile(relativeToHome, data: Data(count: 4096))
