@@ -280,6 +280,14 @@ struct ProviderTests {
         #expect(Set(strays.map(\.displayName)) == [shard.lastPathComponent, "Whole"])
     }
 
+    @Test("The links in a relative path are looked for from the working directory")
+    func linksInRelativePath() {
+        // `/tmp` is a link.
+        let folder = FileManager.default.currentDirectoryPath
+        #expect(PathHelpers.foldersOfLinks(on: "/tmp/A") == ["/"])
+        #expect(PathHelpers.foldersOfLinks(on: "tmp/A") == PathHelpers.foldersOfLinks(on: folder + "/tmp/A"))
+    }
+
     @Test("Following a loop of links ends")
     func loopOfLinks() throws {
         let sandbox = try SyntheticSandbox()

@@ -176,11 +176,14 @@ public enum PathHelpers {
         return URL(fileURLWithPath: String(cString: path), isDirectory: true)
     }
 
-    /// The folder of each link that is followed to get to the absolute path `path`, including links that other links lead to.
+    /// The folder of each link that is followed to get to `path`, including links that other links lead to. A relative path starts
+    /// at the working directory.
     static func foldersOfLinks(on path: String) -> [String] {
         var folders: [String] = []
         var folder = URL(fileURLWithPath: "/")
-        var remaining = Array(components(path).reversed())
+        let isAbsolute = path.unicodeScalars.first == "/"
+        let absolutePath = isAbsolute ? path : FileManager.default.currentDirectoryPath + "/" + path
+        var remaining = Array(components(absolutePath).reversed())
         while let part = remaining.popLast() {
             if part == "." { continue }
             if part == ".." {
