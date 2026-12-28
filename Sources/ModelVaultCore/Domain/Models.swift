@@ -139,6 +139,12 @@ public struct ModelFileRecord: Codable, Sendable, Hashable {
     public let modifiedAt: Date?
     public let accessedAt: Date?
     public let isSharedBlob: Bool
+    /// The same for every hard link to one file, so that they can be told to share disk space. Set only in scans of
+    /// Hugging Face repos, for files with several hard links.
+    public let hardLinkID: String?
+
+    /// What `ScanResult.sharedBlobRefCounts` lists a Hugging Face shared blob under.
+    var sharedBlobKey: String? { hardLinkID ?? absolutePath }
 
     public init(
         relativePath: String,
@@ -148,7 +154,8 @@ public struct ModelFileRecord: Codable, Sendable, Hashable {
         sha256: String? = nil,
         modifiedAt: Date? = nil,
         accessedAt: Date? = nil,
-        isSharedBlob: Bool = false
+        isSharedBlob: Bool = false,
+        hardLinkID: String? = nil
     ) {
         self.relativePath = relativePath
         self.absolutePath = absolutePath
@@ -158,6 +165,7 @@ public struct ModelFileRecord: Codable, Sendable, Hashable {
         self.modifiedAt = modifiedAt
         self.accessedAt = accessedAt
         self.isSharedBlob = isSharedBlob
+        self.hardLinkID = hardLinkID
     }
 }
 
@@ -447,7 +455,8 @@ public struct ScanResult: Sendable {
     public let models: [LocalModel]
     public let roots: [DiscoveredRoot]
     public let installStatuses: [ProviderID: AppInstallStatus]
-    /// Local references per shared blob, keyed by Ollama digest or by absolute path for Hugging Face shared blobs.
+    /// Local references per shared blob, keyed by Ollama digest or, for Hugging Face shared blobs, by absolute
+    /// path (or by `ModelFileRecord.hardLinkID`, if the file has several names).
     public let sharedBlobRefCounts: [String: Int]
     public let scannedAt: Date
     public let warnings: [SafetyWarning]
@@ -455,7 +464,7 @@ public struct ScanResult: Sendable {
     public var totalLocalAllocatedBytes: Int64 {
         // Note: shared blobs shouldn't be double counted across models
         var nonOllamaTotal: Int64 = 0
-        var seenSharedPaths = Set<String>()
+        var seenSharedBlobs = Set<String>()
         var seenOllamaBlobs = Set<String>()
         var ollamaBlobBytes: Int64 = 0
         var ollamaManifestBytes: Int64 = 0
@@ -474,7 +483,7 @@ public struct ScanResult: Sendable {
             } else {
                 nonOllamaTotal += model.allocatedBytes
                 for file in model.files where file.isSharedBlob {
-                    if let path = file.absolutePath, !seenSharedPaths.insert(path).inserted {
+                    if let key = file.sharedBlobKey, !seenSharedBlobs.insert(key).inserted {
                         nonOllamaTotal -= file.allocatedBytes
                     }
                 }

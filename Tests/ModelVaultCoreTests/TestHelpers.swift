@@ -156,3 +156,43 @@ struct SyntheticSandbox {
         try writeFile(".mtplx/models/deepseek-r1-distill-7b/weights.safetensors", data: mtplxWeight)
     }
 }
+
+/// Stands in for the macOS Trash: a folder in the sandbox that remembers where each item came from.
+final class FakeTrash: @unchecked Sendable {
+    private let lock = NSLock()
+    private let folder: URL
+    private var originals: [String: URL] = [:]
+    private var refusesItems = false
+
+    init(folder: URL) {
+        self.folder = folder
+    }
+
+    /// The names of the items in it, as Finder would list them.
+    var items: [String] { lock.withLock { originals.keys.sorted() } }
+
+    func refuseItems() { lock.withLock { refusesItems = true } }
+
+    /// Like macOS, gives the item another name if the Trash already has one with its name.
+    func moveIn(_ url: URL) throws -> URL {
+        try lock.withLock {
+            if refusesItems { throw CocoaError(.fileWriteNoPermission) }
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            var name = url.lastPathComponent
+            while originals[name] != nil { name += " 2" }
+            let itemURL = folder.appendingPathComponent(name)
+            try FileManager.default.moveItem(at: url, to: itemURL)
+            originals[name] = url
+            return itemURL
+        }
+    }
+
+    /// Finder's "Put Back".
+    func putBack(_ name: String) throws {
+        try lock.withLock {
+            guard let original = originals[name] else { throw CocoaError(.fileNoSuchFile) }
+            try FileManager.default.moveItem(at: folder.appendingPathComponent(name), to: original)
+            originals[name] = nil
+        }
+    }
+}

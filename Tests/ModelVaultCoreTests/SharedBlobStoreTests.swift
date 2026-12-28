@@ -18,6 +18,8 @@ struct SharedBlobStoreTests {
         let registry = ProviderRegistry()
         let engine: TransferEngine
         let vault: VaultStore
+        let database: CatalogDatabase
+        let trash: FakeTrash
 
         init(repos: [String]) throws {
             sandbox = try SyntheticSandbox()
@@ -26,7 +28,9 @@ struct SharedBlobStoreTests {
             storeBlob = hub.appendingPathComponent("blobs/\(prefix)/\(xetHash)")
             refs = hub.appendingPathComponent("blobs/\(prefix)/\(xetHash).refs")
             vault = VaultStore(rootURL: sandbox.vaultURL)
-            engine = TransferEngine(vault: vault, database: try CatalogDatabase(path: sandbox.dbURL.path))
+            database = try CatalogDatabase(path: sandbox.dbURL.path)
+            trash = FakeTrash(folder: sandbox.baseURL.appendingPathComponent("Trash", isDirectory: true))
+            engine = TransferEngine(vault: vault, database: database, moveToTrash: trash.moveIn)
 
             let etag = SyntheticSandbox.sha256Hex(weights)
             let fm = FileManager.default
@@ -80,11 +84,14 @@ struct SharedBlobStoreTests {
         }
 
         /// Archives `model`, then removes the local copy. Returns the bytes reported as freed.
-        func freeLocalCopy(of model: LocalModel) async throws -> Int64 {
+        @discardableResult
+        func freeLocalCopy(
+            of model: LocalModel, mode: LocalCleanupMode = .deleteImmediatelyAfterVerify
+        ) async throws -> Int64 {
             var copyOnly = options
             copyOnly.keepLocalCopyOnArchive = true
             let manifest = try await engine.archive(model: model, options: copyOnly)
-            return try await engine.freeLocalSpaceIfArchived(model: model, manifest: manifest)
+            return try await engine.freeLocalSpaceIfArchived(model: model, manifest: manifest, cleanupMode: mode)
         }
 
         /// Saves an archive like versions before shared-store support did: with the repo's links, but not the stored files
@@ -243,6 +250,252 @@ struct SharedBlobStoreTests {
         _ = try await fixture.engine.restore(manifest: manifest, options: options)
         #expect(!fixture.storeBlobExists)
         #expect(try fixture.snapshotContents("Solo") == Self.weights)
+    }
+
+    @Test("A repo goes to the Trash with its weights as one item, and putting that back restores the model", arguments: [false, true])
+    func trashKeepsRepoTogether(whileArchiving: Bool) async throws {
+        let fixture = try Fixture(repos: ["Solo"])
+        defer { fixture.sandbox.cleanup() }
+        let model = try #require(await fixture.scan().models.first)
+
+        if whileArchiving {
+            var options = fixture.options
+            options.cleanupMode = .moveToTrash
+            _ = try await fixture.engine.archive(model: model, options: options)
+        } else {
+            #expect(try await fixture.freeLocalCopy(of: model, mode: .moveToTrash) == 0)
+        }
+        #expect(fixture.trash.items == ["models--org--Solo"])
+        #expect(!FileManager.default.fileExists(atPath: model.fullPath))
+        #expect(!fixture.storeBlobExists)
+        #expect(!FileManager.default.fileExists(atPath: fixture.refs.path))
+        let audit = try #require(try await fixture.database.fetchAuditLog(limit: 1).first)
+        #expect(audit.detail.contains("Trash") && !audit.detail.contains("separate items"))
+
+        try fixture.trash.putBack("models--org--Solo")
+        #expect(try fixture.snapshotContents("Solo") == Self.weights)
+
+        // The copy that was put back still matches its archive, so it can be moved to the Trash again.
+        let restored = try #require(await fixture.scan().models.first)
+        #expect(restored.id == model.id)
+        #expect(restored.totalBytes == model.totalBytes)
+        #expect(!restored.hasIncompleteFiles)
+        let manifest = try #require(try fixture.vault.loadAllManifests().first)
+        _ = try await fixture.engine.freeLocalSpaceIfArchived(model: restored, manifest: manifest, cleanupMode: .moveToTrash)
+        #expect(fixture.trash.items == ["models--org--Solo"])
+    }
+
+    @Test("Repos that share weights each keep them in the Trash, whichever is put back", arguments: ["A", "B"])
+    func trashedReposDontNeedEachOther(putBack: String) async throws {
+        let fixture = try Fixture(repos: ["A", "B"])
+        defer { fixture.sandbox.cleanup() }
+        let models = await fixture.scan().models.sorted { $0.displayName < $1.displayName }
+        try #require(models.count == 2)
+
+        try await fixture.freeLocalCopy(of: models[0], mode: .moveToTrash)
+        #expect(fixture.storeBlobExists)
+        #expect(try fixture.snapshotContents("B") == Self.weights)
+
+        try await fixture.freeLocalCopy(of: models[1], mode: .moveToTrash)
+        #expect(!fixture.storeBlobExists)
+        #expect(fixture.trash.items == ["models--org--A", "models--org--B"])
+
+        try fixture.trash.putBack("models--org--\(putBack)")
+        #expect(try fixture.snapshotContents(putBack) == Self.weights)
+    }
+
+    @Test("Every link in a trashed repo to the same stored file is replaced")
+    func trashKeepsDuplicateLinks() async throws {
+        let fixture = try Fixture(repos: ["Solo"])
+        defer { fixture.sandbox.cleanup() }
+        try fixture.addLink("models--org--Solo/blobs/second-etag", to: "../../blobs/c3/\(Self.xetHash)")
+        let model = try #require(await fixture.scan().models.first)
+
+        try await fixture.freeLocalCopy(of: model, mode: .moveToTrash)
+        #expect(fixture.trash.items == ["models--org--Solo"])
+        #expect(!fixture.storeBlobExists)
+
+        try fixture.trash.putBack("models--org--Solo")
+        #expect(try fixture.snapshotContents("Solo") == Self.weights)
+        let second = fixture.hub.appendingPathComponent("models--org--Solo/blobs/second-etag")
+        #expect(try Data(contentsOf: second) == Self.weights)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: second.deletingLastPathComponent().path).count == 2)
+
+        // Both names are one file on disk.
+        let restored = try #require(await fixture.scan().models.first)
+        #expect(restored.allocatedBytes == model.allocatedBytes)
+        #expect(restored.reclaimableBytes == model.allocatedBytes)
+        #expect(try await fixture.freeLocalCopy(of: restored) == model.allocatedBytes)
+    }
+
+    @Test("A repo that kept its weights through the Trash doesn't claim space that another repo still uses", arguments: [false, true])
+    func weightsHeldByAnotherRepoAreNotReclaimable(trashFails: Bool) async throws {
+        let fixture = try Fixture(repos: ["A", "B"])
+        defer { fixture.sandbox.cleanup() }
+        let blobBytes = PathHelpers.fileAttributes(at: fixture.storeBlob).allocated
+        let before = try #require(await fixture.scan().models.first { $0.displayName == "org/A" })
+        if trashFails {
+            fixture.trash.refuseItems()
+            await #expect(throws: CocoaError.self) { try await fixture.freeLocalCopy(of: before, mode: .moveToTrash) }
+        } else {
+            try await fixture.freeLocalCopy(of: before, mode: .moveToTrash)
+            try fixture.trash.putBack("models--org--A")
+        }
+
+        let scan = await fixture.scan()
+        let model = try #require(scan.models.first { $0.displayName == "org/A" })
+        #expect(model.allocatedBytes == before.allocatedBytes)
+        #expect(model.sharedBytes == blobBytes)
+        #expect(model.reclaimableBytes == before.reclaimableBytes)
+        let batch = ProviderRegistry.computeBatchReclaimableBytes(selected: [model], sharedBlobRefCounts: scan.sharedBlobRefCounts)
+        #expect(batch.reclaimableBytes == model.reclaimableBytes)
+        #expect(batch.remainingSharedBytes == blobBytes)
+
+        #expect(try await fixture.freeLocalCopy(of: model) == model.reclaimableBytes)
+        #expect(try fixture.snapshotContents("B") == Self.weights)
+        #expect(try #require(await fixture.scan().models.first).sharedBytes == 0)
+    }
+
+    @Test("A trashed repo doesn't need the stored file that cleanup keeps when in doubt")
+    func trashKeepsBlobWhenInDoubt() async throws {
+        let fixture = try Fixture(repos: ["Solo"])
+        defer { fixture.sandbox.cleanup() }
+        try FileManager.default.removeItem(at: fixture.refs)
+        let model = try #require(await fixture.scan().models.first)
+
+        try await fixture.freeLocalCopy(of: model, mode: .moveToTrash)
+        #expect(fixture.trash.items == ["models--org--Solo"])
+        #expect(fixture.storeBlobExists)
+
+        try FileManager.default.removeItem(at: fixture.storeBlob)
+        try fixture.trash.putBack("models--org--Solo")
+        #expect(try fixture.snapshotContents("Solo") == Self.weights)
+    }
+
+    @Test("Repos that were put back count their shared weights once, and all of it as reclaimable when both are selected", arguments: [
+        ["A"], ["A", "B"],
+    ])
+    func batchOfReposThatWerePutBack(trashed: [String]) async throws {
+        let fixture = try Fixture(repos: ["A", "B"])
+        defer { fixture.sandbox.cleanup() }
+        let blobBytes = PathHelpers.fileAttributes(at: fixture.storeBlob).allocated
+        let before = await fixture.scan()
+        for name in trashed {
+            try await fixture.freeLocalCopy(of: #require(before.models.first { $0.displayName == "org/\(name)" }), mode: .moveToTrash)
+        }
+        for name in trashed { try fixture.trash.putBack("models--org--\(name)") }
+
+        let scan = await fixture.scan()
+        try #require(scan.models.count == 2)
+        #expect(scan.models.allSatisfy { $0.sharedBytes == blobBytes })
+        #expect(scan.totalLocalAllocatedBytes == before.totalLocalAllocatedBytes)
+        let both = ProviderRegistry.computeBatchReclaimableBytes(selected: scan.models, sharedBlobRefCounts: scan.sharedBlobRefCounts)
+        #expect(both.reclaimableBytes == scan.totalLocalAllocatedBytes)
+        #expect(both.remainingSharedBytes == 0)
+        for model in scan.models {
+            let one = ProviderRegistry.computeBatchReclaimableBytes(selected: [model], sharedBlobRefCounts: scan.sharedBlobRefCounts)
+            #expect(one.remainingSharedBytes == blobBytes)
+        }
+
+        var freed: Int64 = 0
+        for model in scan.models { freed += try await fixture.freeLocalCopy(of: model) }
+        #expect(freed == both.reclaimableBytes)
+    }
+
+    @Test("Weights hard-linked between two caches are reclaimable only with every repo of both")
+    func batchAcrossTwoCaches() async throws {
+        let fixture = try Fixture(repos: ["A", "B"])
+        defer { fixture.sandbox.cleanup() }
+        let fm = FileManager.default
+        let blobBytes = PathHelpers.fileAttributes(at: fixture.storeBlob).allocated
+        let secondHub = fixture.sandbox.homeURL.appendingPathComponent("second-hub")
+        try fm.copyItem(at: fixture.hub, to: secondHub)
+        let store = secondHub.appendingPathComponent("blobs/c3/\(Self.xetHash)")
+        try fm.removeItem(at: store)
+        try fm.linkItem(at: fixture.storeBlob, to: store)
+        for (old, new) in [("A", "C"), ("B", "D")] {
+            try fm.moveItem(at: secondHub.appendingPathComponent("models--org--\(old)"), to: secondHub.appendingPathComponent("models--org--\(new)"))
+        }
+        let etag = SyntheticSandbox.sha256Hex(Self.weights)
+        try Data(["C", "D"].map { "models--org--\($0)/blobs/\(etag)\n" }.joined().utf8).write(to: store.appendingPathExtension("refs"))
+
+        let scan = await fixture.registry.scanAll(env: fixture.sandbox.environment(extraEnv: ["HUGGINGFACE_HUB_CACHE": secondHub.path]))
+        try #require(scan.models.map(\.displayName).sorted() == ["org/A", "org/B", "org/C", "org/D"])
+        func remaining(_ names: String...) -> Int64 {
+            let selected = scan.models.filter { names.contains($0.displayName) }
+            return ProviderRegistry.computeBatchReclaimableBytes(
+                selected: selected, sharedBlobRefCounts: scan.sharedBlobRefCounts
+            ).remainingSharedBytes
+        }
+        #expect(remaining("org/A", "org/B") == blobBytes)
+        #expect(remaining("org/A", "org/B", "org/C") == blobBytes)
+        #expect(remaining("org/A", "org/B", "org/C", "org/D") == 0)
+    }
+
+    @Test("A second name that scans leave out doesn't make a repo's own file shared")
+    func ignoredHardLinkInRepo() async throws {
+        let fixture = try Fixture(repos: [])
+        defer { fixture.sandbox.cleanup() }
+        let file = try fixture.sandbox.writeFile(".cache/huggingface/hub/models--org--Solo/blobs/weight.gguf", data: Self.weights)
+        try FileManager.default.linkItem(at: file, to: file.deletingLastPathComponent().appendingPathComponent("._weight.gguf"))
+
+        let model = try #require(await fixture.scan().models.first)
+        #expect(model.sharedBytes == 0)
+        #expect(try await fixture.freeLocalCopy(of: model) == model.allocatedBytes)
+    }
+
+    @Test("Weights that can't go in with the repo are trashed separately, and the audit log names them", arguments: [false, true])
+    func separatelyTrashedWeightsAreNamed(whileArchiving: Bool) async throws {
+        let fixture = try Fixture(repos: ["Solo"])
+        defer { fixture.sandbox.cleanup() }
+        let model = try #require(await fixture.scan().models.first)
+        // The Trash already has an item with the stored file's name, so the file gets another name there.
+        _ = try fixture.trash.moveIn(fixture.sandbox.writeFile("other/\(Self.xetHash)", data: Data("other".utf8)))
+        let nameInTrash = Self.xetHash + " 2"
+        // A folder that can't be written to stands in for a store on another volume: neither allows the hard link.
+        let etag = SyntheticSandbox.sha256Hex(Self.weights)
+        let blobs = fixture.hub.appendingPathComponent("models--org--Solo/blobs")
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: blobs.path)
+        defer {
+            for folder in [blobs, fixture.sandbox.baseURL.appendingPathComponent("Trash/models--org--Solo/blobs")] {
+                try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: folder.path)
+            }
+        }
+
+        if whileArchiving {
+            var options = fixture.options
+            options.cleanupMode = .moveToTrash
+            _ = try await fixture.engine.archive(model: model, options: options)
+        } else {
+            try await fixture.freeLocalCopy(of: model, mode: .moveToTrash)
+        }
+        #expect(fixture.trash.items == [Self.xetHash, nameInTrash, "models--org--Solo"])
+        let audit = try #require(try await fixture.database.fetchAuditLog(limit: 1).first)
+        #expect(audit.detail.contains("separate items"))
+        #expect(audit.detail.hasSuffix(": \(nameInTrash)"))
+
+        for item in [nameInTrash, "models--org--Solo"] { try fixture.trash.putBack(item) }
+        #expect(try fixture.snapshotContents("Solo") == Self.weights)
+        #expect(try FileManager.default.destinationOfSymbolicLink(atPath: blobs.appendingPathComponent(etag).path) == "../../blobs/c3/\(Self.xetHash)")
+        #expect(try #require(await fixture.scan().models.first).sharedBytes == 0) // Its .refs file stayed, so it is still tracked.
+    }
+
+    @Test("A repo that can't be moved to the Trash still works, and leaves nothing unused in the store")
+    func failedTrashKeepsRepoWorking() async throws {
+        let fixture = try Fixture(repos: ["Solo"])
+        defer { fixture.sandbox.cleanup() }
+        let model = try #require(await fixture.scan().models.first)
+        fixture.trash.refuseItems()
+
+        await #expect(throws: CocoaError.self) {
+            try await fixture.freeLocalCopy(of: model, mode: .moveToTrash)
+        }
+        #expect(fixture.trash.items.isEmpty)
+        #expect(try fixture.snapshotContents("Solo") == Self.weights)
+        #expect(!fixture.storeBlobExists)
+        let after = try #require(await fixture.scan().models.first)
+        #expect(after.totalBytes == model.totalBytes)
+        #expect(after.reclaimableBytes == after.allocatedBytes)
     }
 
     @Test("Two links in one repo to the same stored file count its disk space once")
