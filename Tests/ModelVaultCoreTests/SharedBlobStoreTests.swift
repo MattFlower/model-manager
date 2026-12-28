@@ -2694,7 +2694,7 @@ struct SharedBlobStoreTests {
         let error = await #expect(throws: TransferError.self) { try await fixture.engine.deleteArchive(manifest: archive) }
         #expect(error?.localizedDescription.contains(archive.archiveFolderRelativePath) == true)
         #expect(try fixture.vault.loadAllManifests().map(\.archiveId) == [archive.archiveId])
-        #expect(try await fixture.database.fetchAllManifests().map(\.archiveId) == [archive.archiveId])
+        #expect(try await fixture.database.fetchManifests(of: fixture.vault).map(\.archiveId) == [archive.archiveId])
 
         try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: locked.path)
         try #require(fm.fileExists(atPath: folder.path))
@@ -2713,7 +2713,7 @@ struct SharedBlobStoreTests {
 
         try await fixture.engine.deleteArchive(manifest: archive)
         #expect(try fixture.vault.loadAllManifests().isEmpty)
-        #expect(try await fixture.database.fetchAllManifests().isEmpty)
+        #expect(try await fixture.database.fetchManifests(of: fixture.vault).isEmpty)
     }
 
     @Test("Archiving again warns about an older archive whose files can't be deleted, even if it then can't free the local copy")

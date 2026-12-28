@@ -21,7 +21,7 @@ Local AI models quickly consume hundreds of gigabytes across fragmented location
 
 1. **Zero Data Loss (Verify Before Delete):** Never delete local files until every archived file has been copied to staging, independently read back from the NAS (bypassing macOS cache via `F_NOCACHE`), verified by SHA-256, and atomically committed.
 2. **Provider-Aware Semantics:** Each model ecosystem has an explicit adapter that understands its directory structure, configuration files, symlinks, and blob sharing.
-3. **Self-Describing, Offline-Browsable Vault:** The network share holds human-readable manifests so archives survive Mac wipes; a local SQLite mirror lets you browse archived models even when the NAS is disconnected.
+3. **Self-Describing, Offline-Browsable Vault:** The network share holds human-readable manifests so archives survive Mac wipes; a local SQLite mirror, with a separate list for each vault, lets you browse archived models even when the NAS is disconnected.
 4. **Native macOS Ergonomics:** Lightweight SwiftUI UI, instant Finder integration, automatic `/Volumes` mount/unmount tracking, and sleep prevention during active transfers.
 
 ---
