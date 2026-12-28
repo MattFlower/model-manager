@@ -400,7 +400,7 @@ public actor TransferEngine {
             let destPath = URL(fileURLWithPath: destRoot).appendingPathComponent(manifest.originalRelativePath).path
             let hasLocalCopy = FileManager.default.fileExists(atPath: destPath)
             let unarchived = manifest.unarchivedFiles(inRoot: destRoot)
-            let missingCount = unarchived.filter { !Self.willWork($0.link, leadingTo: $0.path, afterReplacing: destPath) }.count
+            let missingCount = Self.missingFiles(among: unarchived, afterReplacing: destPath).count
             let wouldReplaceWithIncomplete = hasLocalCopy && missingCount > 0
             if missingCount > 0 {
                 warnings.append(SafetyWarning(
@@ -508,6 +508,14 @@ public actor TransferEngine {
             warnings: warnings,
             dryRunOperations: dryRun
         )
+    }
+
+    /// The paths of the `unarchived` files of an archive that won't be there once the local copy at `repoPath` has been
+    /// replaced.
+    private static func missingFiles(
+        among unarchived: [(link: SymlinkRecord, path: String)], afterReplacing repoPath: String
+    ) -> [String] {
+        unarchived.filter { !willWork($0.link, leadingTo: $0.path, afterReplacing: repoPath) }.map(\.path)
     }
 
     /// Whether an archived link will work once the local copy at `repoPath` has been replaced. It must lead to a file
@@ -1354,6 +1362,12 @@ public actor TransferEngine {
                             displacedBlobs = HuggingFaceSharedBlobStore.storeBlobsUsedOnly(
                                 byRepoAt: finalDestURL, files: replaced.files, archives: vault.loadEveryManifest
                             )
+                        }
+                        // Pre-flight checked this too, but a linked file may have been deleted since. Keep this check right
+                        // before the removal, after anything slow.
+                        let unarchived = manifest.unarchivedFiles(inRoot: expandedRoot)
+                        if let missing = Self.missingFiles(among: unarchived, afterReplacing: finalDestURL.path).first {
+                            throw TransferError.linkedFileMissing(model: manifest.displayName, path: missing)
                         }
                         try fm.removeItem(at: finalDestURL)
                     }

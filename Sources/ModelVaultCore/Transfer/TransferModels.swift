@@ -223,6 +223,7 @@ public enum TransferError: Error, LocalizedError {
     case uncachedVerificationUnavailable(file: String)
     case localContentChanged(model: String, detail: String)
     case archiveIncomplete(model: String)
+    case linkedFileMissing(model: String, path: String)
     case ioFailure(path: String, underlying: String)
     case cancelled
 
@@ -246,6 +247,13 @@ public enum TransferError: Error, LocalizedError {
             return "Local files for \(model) changed since scanning/archiving (\(detail)). Local copy was NOT deleted to prevent data loss."
         case .archiveIncomplete(let model):
             return "The archive of \(model) holds only links to some of its files, so it can't stand in for the local copy. Local copy was NOT deleted."
+        case .linkedFileMissing(let model, let path):
+            // The path comes from the archive. A line break in it could look like the start of another model's error.
+            // Backslashes are escaped too, so that different paths never look the same.
+            let path = path.unicodeScalars.map { scalar in
+                scalar == "\\" || CharacterSet.newlines.contains(scalar) ? scalar.escaped(asASCII: true) : String(scalar)
+            }.joined()
+            return "The archive of \(model) holds only a link to \(path), which is not on this Mac, so the restored model wouldn't work. Local copy was NOT touched."
         case .ioFailure(let path, let underlying):
             return "I/O error on \(path): \(underlying)"
         case .cancelled:

@@ -595,6 +595,53 @@ struct SharedBlobStoreTests {
         #expect(await severities() == [.warning])
     }
 
+    @Test("A linked file that disappears during a restore stops it before the local copy is replaced", arguments: [
+        TransferPhase.staging, .committing,
+    ])
+    func linkedFileDisappearsDuringRestore(phase: TransferPhase) async throws {
+        let fixture = try Fixture(repos: ["Solo"])
+        defer { fixture.sandbox.cleanup() }
+        let fm = FileManager.default
+        let model = try #require(await fixture.scan().models.first)
+        let archive = try fixture.archiveLinksOnly(model)
+        let localBlob = URL(fileURLWithPath: model.fullPath).appendingPathComponent("blobs/\(Self.etag)")
+        let storeBlob = fixture.storeBlob
+
+        // The stored file moves into the local copy, which therefore still works, but the archived link no longer does.
+        var refused = false
+        do {
+            _ = try await fixture.engine.restore(manifest: archive, options: fixture.options) { progress in
+                guard progress.phase == phase, FileManager.default.fileExists(atPath: storeBlob.path) else { return }
+                try? FileManager.default.removeItem(at: localBlob)
+                try? FileManager.default.moveItem(at: storeBlob, to: localBlob)
+            }
+        } catch TransferError.linkedFileMissing(_, let path) {
+            refused = path == storeBlob.path
+        }
+        #expect(!fixture.storeBlobExists)
+        #expect(refused)
+        #expect(try fixture.snapshotContents("Solo") == Self.weights)
+        #expect(try fm.contentsOfDirectory(atPath: fixture.hub.path).allSatisfy { !$0.hasPrefix(".modelvault-restore-") })
+
+        // With no local copy to lose, the incomplete archive can still be restored.
+        try fm.removeItem(atPath: model.fullPath)
+        _ = try await fixture.engine.restore(manifest: archive, options: fixture.options)
+        #expect(PathHelpers.isSymlink(at: localBlob))
+    }
+
+    @Test("A missing file's path stays on one line of the error message and can be told from similar paths", arguments: [
+        (path: "/store/modèle v1", shown: "/store/modèle v1"),
+        ("/store/a\r\n\nOther: failed", "/store/a\\r\\n\\nOther: failed"),
+        ("/store/a\rb", "/store/a\\rb"),
+        ("/store/a\\nb", "/store/a\\\\nb"),
+        ("/store/a\u{2028}b", "/store/a\\u{2028}b"),
+    ])
+    func missingFilePathInMessage(path: String, shown: String) {
+        let message = TransferError.linkedFileMissing(model: "org/Solo", path: path).localizedDescription
+        #expect(message.contains("a link to \(shown), which"))
+        #expect(message.rangeOfCharacter(from: .newlines) == nil)
+    }
+
     enum SnapshotFolder: CaseIterable {
         case file, nestedFile, linkToFile, empty, emptySubfolder, brokenLink, linkIntoLocalCopy, linkedFolder, folderInLocalCopy
         // The local copy is itself a link. Restoring replaces only that link, so paths through it stop working.
