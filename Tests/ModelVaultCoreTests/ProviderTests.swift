@@ -246,6 +246,49 @@ struct ProviderTests {
         #expect(!strays.flatMap(\.files).contains { $0.relativePath.hasSuffix(weights.lastPathComponent) })
     }
 
+    @Test(
+        "A stray scan doesn't list a folder as one model if a link in it leads to another location",
+        arguments: ["A/managed", "A/managed/.", "a/MANAGED", "A/parent/managed", "Chain", "Relative", "A/up/../managed"]
+    )
+    func strayFolderAroundLinkToClaimedLocation(location: String) async throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        let shard = try writeStrayFile("Scratch/A/model-00001-of-00001.safetensors", in: sandbox)
+        try sandbox.writeFile("Scratch/A/model.safetensors.index.json", data: Data("{}".utf8))
+        _ = try writeStrayFile("Drive/managed/B/weights.gguf", in: sandbox)
+        try sandbox.writeFile("Scratch/A/up/note.txt", data: Data("{}".utf8))
+        // A model with a link that no location goes through is still one model.
+        _ = try writeStrayFile("Scratch/Whole/model-00001-of-00001.safetensors", in: sandbox)
+        try sandbox.writeFile("Scratch/Whole/model.safetensors.index.json", data: Data("{}".utf8))
+        let drive = sandbox.homeURL.appendingPathComponent("Drive").path
+        for (link, target) in [
+            ("A/managed", drive + "/managed"), ("A/parent", "../../Drive"), ("Whole/managed", drive + "/managed"),
+            ("Chain", sandbox.homeURL.path + "/Scratch/A/managed"), ("Relative", "A/parent/managed"),
+        ] {
+            try FileManager.default.createSymbolicLink(
+                atPath: sandbox.homeURL.appendingPathComponent("Scratch/" + link).path, withDestinationPath: target
+            )
+        }
+        // Only volumes that ignore case have the folder by the other spelling.
+        guard FileManager.default.fileExists(atPath: sandbox.homeURL.appendingPathComponent("Scratch/" + location).path) else { return }
+
+        let scan = await ProviderRegistry().scanAll(
+            env: sandbox.environment(), customFolders: ["~/Scratch/" + location], includeStrayScanIn: ["~/Scratch"]
+        )
+        #expect(scan.models.filter { $0.providerId == .custom }.map(\.displayName) == ["B"])
+        let strays = scan.models.filter { $0.providerId == .stray }
+        #expect(Set(strays.map(\.displayName)) == [shard.lastPathComponent, "Whole"])
+    }
+
+    @Test("Following a loop of links ends")
+    func loopOfLinks() throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        let link = sandbox.homeURL.appendingPathComponent("loop").path
+        try FileManager.default.createSymbolicLink(atPath: link, withDestinationPath: "loop")
+        #expect(PathHelpers.foldersOfLinks(on: link).count == 32)
+    }
+
     @Test("A stray scan doesn't list a folder with a config file, or a Core ML model, as one model if another location is inside it")
     func otherStrayFoldersAroundClaimedLocations() async throws {
         let sandbox = try SyntheticSandbox()

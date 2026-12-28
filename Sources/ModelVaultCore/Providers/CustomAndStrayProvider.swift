@@ -45,7 +45,11 @@ public struct StrayModelScanner: Sendable {
     public let maxDepth: Int
     /// The components of each claimed root's path, with links followed and names spelled as on disk.
     private let claimedComponents: [[Substring]]
+    /// The same for the folders that hold the links on the way to a claimed root. Without such a link, its provider can't find
+    /// the root any more.
+    private let claimedLinkFolders: [[Substring]]
 
+    /// `claimedRoots` can have links in their paths. Give them as their providers have them, so that those links are kept.
     public init(
         claimedRoots: Set<String>,
         minimumSingleFileBytes: Int64 = 50 * 1024 * 1024, // 50 MB default threshold for stray files
@@ -55,6 +59,7 @@ public struct StrayModelScanner: Sendable {
         self.minimumSingleFileBytes = minimumSingleFileBytes
         self.maxDepth = maxDepth
         self.claimedComponents = claimedRoots.map(Self.canonicalComponents)
+        self.claimedLinkFolders = claimedRoots.flatMap(PathHelpers.foldersOfLinks).map(Self.canonicalComponents)
     }
 
     public func scan(directory: String, env: ProviderEnvironment) async throws -> [LocalModel] {
@@ -225,9 +230,10 @@ public struct StrayModelScanner: Sendable {
         return claimedComponents.contains { path.starts(with: $0) }
     }
 
+    /// Whether a claimed root, or a link on the way to one, is in the folder at `url`.
     private func containsClaimedRoot(_ url: URL) -> Bool {
         let path = Self.canonicalComponents(url.path)
-        return claimedComponents.contains { $0.starts(with: path) }
+        return (claimedComponents + claimedLinkFolders).contains { $0.starts(with: path) }
     }
 
     private static func canonicalComponents(_ path: String) -> [Substring] {
