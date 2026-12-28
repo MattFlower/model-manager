@@ -772,6 +772,28 @@ struct SharedBlobStoreTests {
         }
     }
 
+    @Test("Cleanup finds an unlisted archive when macOS hides its folder or the folder that holds it", arguments: [false, true])
+    func hiddenUnlistedArchiveKeepsBlob(hidesParent: Bool) async throws {
+        let fixture = try Fixture(repos: ["A", "B"])
+        defer { fixture.sandbox.cleanup() }
+        let fm = FileManager.default
+        let models = await fixture.scan().models.sorted { $0.displayName < $1.displayName }
+        try #require(models.count == 2)
+        let oldArchive = try fixture.archiveLinksOnly(models[0])
+        try fm.removeItem(atPath: models[0].fullPath)
+        try fm.removeItem(at: fixture.vault.indexRootURL)
+
+        let archiveFolder = fixture.vault.archiveDirectoryURL(for: oldArchive)
+        var folder = hidesParent ? archiveFolder.deletingLastPathComponent() : archiveFolder
+        var hidden = URLResourceValues()
+        hidden.isHidden = true
+        try folder.setResourceValues(hidden)
+
+        _ = try await fixture.freeLocalCopy(of: models[1])
+        #expect(!fm.fileExists(atPath: models[1].fullPath))
+        #expect(fixture.storeBlobExists)
+    }
+
     @Test(
         "Cleanup still deletes an unused stored file after the index is lost if every archive holds its own copy",
         arguments: [false, true]
@@ -788,6 +810,11 @@ struct SharedBlobStoreTests {
         if metadataIsLost { try fm.removeItem(at: fixture.vault.metadataURL) }
         for stray in ["notes.txt", ".DS_Store", "huggingface/notes.txt", "huggingface/.DS_Store"] { // Not archives.
             try Data("x".utf8).write(to: fixture.vault.archivesRootURL.appendingPathComponent(stray))
+        }
+        for systemFolder in [".@__thumb/cache", "huggingface/.@__thumb/cache", "huggingface/.\u{301}cache"] {
+            try fm.createDirectory(
+                at: fixture.vault.archivesRootURL.appendingPathComponent(systemFolder), withIntermediateDirectories: true
+            )
         }
 
         let scan = await fixture.scan()
