@@ -375,23 +375,24 @@ public actor TransferEngine {
             }
             guard !needed.isEmpty else { continue }
             paths.formUnion(needed)
+            let name = Self.singleLine(archive.displayName)
             let advice = if let unlistedFolder {
                 " The archive isn't in the share's index, so it isn't shown in the app. It's in \(Self.singleLine(unlistedFolder))."
             } else if archive.isFixedByArchivingAgain {
-                " To fix the archive, restore \(archive.displayName) and archive it again."
+                " To fix the archive, restore \(name) and archive it again."
             } else {
                 ""
             }
             warnings.append(SafetyWarning(
                 severity: .warning,
-                title: "The archive of \(archive.displayName) needs files on this Mac",
+                title: "The archive of \(name) needs files on this Mac",
                 detail: "It holds only links to \(needed.count) shared file(s) of this selection, so those will stay on disk.\(advice)"
             ))
         }
         return (paths, warnings)
     }
 
-    /// Escapes line breaks, text direction controls and other invisible characters, so that a file name from the share
+    /// Escapes line breaks, text direction controls and other invisible characters, so that a name from the share
     /// can't change how a message reads. Backslashes are escaped too, so different names stay different.
     private static func singleLine(_ text: String) -> String {
         text.unicodeScalars.map { scalar in
@@ -422,6 +423,7 @@ public actor TransferEngine {
         var seenRestoreOllamaBlobs = Set<String>()
 
         for manifest in manifests {
+            let name = Self.singleLine(manifest.displayName)
             let destRoot = PathHelpers.expandTilde(manifest.originalRoot, home: options.restoreHomeDirectory)
             let destPath = URL(fileURLWithPath: destRoot).appendingPathComponent(manifest.originalRelativePath).path
             let hasLocalCopy = FileManager.default.fileExists(atPath: destPath)
@@ -432,22 +434,22 @@ public actor TransferEngine {
                 warnings.append(SafetyWarning(
                     severity: wouldReplaceWithIncomplete ? .blocking : .warning,
                     title: wouldReplaceWithIncomplete
-                        ? "Restoring \(manifest.displayName) would replace the local copy with an incomplete one"
-                        : "\(manifest.displayName) will be incomplete after restoring",
+                        ? "Restoring \(name) would replace the local copy with an incomplete one"
+                        : "\(name) will be incomplete after restoring",
                     detail: "The archive holds only links to \(unarchived.count) file(s), and \(missingCount) of those are not on this Mac."
                 ))
             } else if !unarchived.isEmpty {
                 let advice = manifest.isFixedByArchivingAgain ? " Archive it again afterwards to save them." : ""
                 warnings.append(SafetyWarning(
                     severity: .warning,
-                    title: "The archive of \(manifest.displayName) is incomplete",
+                    title: "The archive of \(name) is incomplete",
                     detail: "It holds only links to \(unarchived.count) file(s). Those are still on this Mac, so the restored model will work.\(advice)"
                 ))
             }
             if hasLocalCopy && !wouldReplaceWithIncomplete {
                 warnings.append(SafetyWarning(
                     severity: .warning,
-                    title: "Local copy already exists for \(manifest.displayName)",
+                    title: "Local copy already exists for \(name)",
                     detail: "\(destPath) already exists and will be safely replaced after verification."
                 ))
             }
@@ -1590,17 +1592,27 @@ public actor TransferEngine {
     }
 
     /// Deletes an archived model from the NAS (safely refcounting Ollama shared blobs on the NAS!).
-    /// If its folder now holds a different archive, that folder stays.
+    /// If its folder now holds a different archive, that folder stays. If the folder has a manifest that can't be opened,
+    /// it might hold a different archive, so nothing is deleted.
     public func deleteArchive(manifest: ArchiveManifest) async throws {
         let fm = FileManager.default
         let indexFile = vault.indexFileURL(for: manifest.archiveId)
         let archiveDir = vault.archiveDirectoryURL(for: manifest)
+        let removesFolder: Bool
+        do {
+            removesFolder = try fm.fileExists(atPath: archiveDir.path) && !vault.folderHoldsAnotherArchive(than: manifest)
+        } catch {
+            throw TransferError.archiveNotDeleted(
+                model: Self.singleLine(manifest.displayName),
+                detail: Self.singleLine("\(manifest.archiveFolderRelativePath): \(error.localizedDescription)")
+            )
+        }
 
         // Remove index entry first so refcount calculations reflect remaining archives
         if fm.fileExists(atPath: indexFile.path) {
             try fm.removeItem(at: indexFile)
         }
-        if fm.fileExists(atPath: archiveDir.path), !vault.folderHoldsAnotherArchive(than: manifest) {
+        if removesFolder {
             try fm.removeItem(at: archiveDir)
         }
 
