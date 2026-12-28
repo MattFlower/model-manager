@@ -1699,6 +1699,33 @@ struct SharedBlobStoreTests {
         #expect(try fixture.snapshotContents("A") == Self.weights)
     }
 
+    @Test("Pre-flight finds a listed archive in the index if the index spells its folder path differently", arguments: [
+        "archives/huggingface/./NAME", "archives//huggingface/NAME/", "archives/huggingface/../huggingface/NAME",
+    ], [false, true])
+    func otherSpellingOfListedFolderIsListed(spelling: String, indexLeavesOutLinks: Bool) async throws {
+        let fixture = try Fixture(repos: ["A", "B"])
+        defer { fixture.sandbox.cleanup() }
+        let models = await fixture.scan().models.sorted { $0.displayName < $1.displayName }
+        try #require(models.count == 2)
+        let archive = try fixture.archiveLinksOnly(models[0])
+        let entry = fixture.vault.indexFileURL(for: archive.archiveId)
+        let name = fixture.vault.archiveDirectoryURL(for: archive).lastPathComponent
+        try setJSONField("archiveFolderRelativePath", to: spelling.replacingOccurrences(of: "NAME", with: name), in: entry)
+        if indexLeavesOutLinks { try setJSONField("symlinks", to: [Any](), in: entry) }
+
+        let report = await fixture.engine.preflightArchive(
+            models: [models[1]], options: fixture.options, checkProcesses: false
+        )
+        #expect(report.sharedLocalBytesRetained == PathHelpers.fileAttributes(at: fixture.storeBlob).allocated)
+        let warnings = report.warnings.filter { $0.title.contains("org/A") }
+        #expect(warnings.count == 1)
+        let detail = try #require(warnings.first?.detail)
+        #expect(!detail.contains("isn't in the share's index"))
+        // The spelling alone doesn't make the archive's two manifests different.
+        #expect(detail.contains("don't match") == indexLeavesOutLinks)
+        #expect(detail.contains("archive it again") == !indexLeavesOutLinks)
+    }
+
     @Test("Archiving a repo again replaces its links-only archive even if that has two different manifests")
     func differentManifestsOfReplacedArchiveDoNotKeepBlob() async throws {
         let fixture = try Fixture(repos: ["Solo"])

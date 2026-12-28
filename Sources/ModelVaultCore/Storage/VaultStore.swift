@@ -63,6 +63,7 @@ struct VaultArchive: Sendable {
     /// The manifest from `index/`, or from the archive's folder if `index/` doesn't list the archive.
     let manifest: ArchiveManifest
     /// Manifests in the folder of a listed archive that aren't the same as `manifest`. Any of them may be the right one.
+    /// Leaves out those that only spell the path of the same folder differently.
     let differentManifests: [ArchiveManifest]
     /// Where the archive is now, relative to the vault, if `index/` doesn't list it.
     let unlistedFolder: String?
@@ -225,21 +226,34 @@ public struct VaultStore: Sendable {
         let secondPass = try readArchiveFolders().filter { again in !firstPass.contains { $0 == again } }
 
         // `place` is the folder that `index` would list for the archive.
-        let inFolders = (firstPass + secondPass).map { (place: $0.folder, folder: $0.folder, manifest: $0.manifest) }
-            + staged.map { (place: $0.manifest.archiveFolderRelativePath, folder: $0.folder, manifest: $0.manifest) }
+        let inFolders = (firstPass + secondPass).map { (place: resolvedPath($0.folder), folder: $0.folder, manifest: $0.manifest) }
+            + staged.map { (place: resolvedPath($0.manifest.archiveFolderRelativePath), folder: $0.folder, manifest: $0.manifest) }
         let foldersByPlace = Dictionary(grouping: inFolders) { $0.place }
-        let listedIds = Dictionary(grouping: listed, by: \.archiveFolderRelativePath).mapValues { Set($0.map(\.archiveId)) }
+        let listedIds = Dictionary(grouping: listed) { resolvedPath($0.archiveFolderRelativePath) }
+            .mapValues { Set($0.map(\.archiveId)) }
 
         return listed.map { manifest in
-            let own = (foldersByPlace[manifest.archiveFolderRelativePath] ?? []).map { $0.manifest }
+            let place = resolvedPath(manifest.archiveFolderRelativePath)
+            let own = (foldersByPlace[place] ?? []).map { $0.manifest }
+            let resolved = manifest.withArchiveFolder(place)
             return VaultArchive(
                 manifest: manifest,
-                differentManifests: own.filter { $0.archiveId == manifest.archiveId && $0 != manifest },
+                differentManifests: own.filter {
+                    $0.archiveId == manifest.archiveId
+                        && $0.withArchiveFolder(resolvedPath($0.archiveFolderRelativePath)) != resolved
+                },
                 unlistedFolder: nil
             )
         } + inFolders.filter { listedIds[$0.place]?.contains($0.manifest.archiveId) != true }.map {
             VaultArchive(manifest: $0.manifest, differentManifests: [], unlistedFolder: $0.folder)
         }
+    }
+
+    /// The full path of `folder`, which is relative to the vault, without `.`, `..` and repeated slashes. A manifest that
+    /// was edited by hand or by another tool can spell the path of its folder with those. Only for comparing paths: `..`
+    /// is resolved by name, because the folder may not exist.
+    private func resolvedPath(_ folder: String) -> String {
+        rootURL.appendingPathComponent(folder, isDirectory: true).standardizedFileURL.path
     }
 
     /// Every folder in `archives/`, relative to the vault, with its manifest.

@@ -354,7 +354,7 @@ public struct ArchiveManifest: Codable, Sendable, Hashable, Identifiable {
     /// Stored tilde-relative when under $HOME (e.g. "~/.omlx/models") for portability.
     public let originalRoot: String
     public let originalRelativePath: String
-    public let archiveFolderRelativePath: String
+    public private(set) var archiveFolderRelativePath: String
     public let archivedAt: Date
     public let totalBytes: Int64
     public let files: [ModelFileRecord]
@@ -404,6 +404,13 @@ public struct ArchiveManifest: Codable, Sendable, Hashable, Identifiable {
         let prefix = "blobs/"
         let inFiles = files.map(\.relativePath).filter { $0.hasPrefix(prefix) }.map { String($0.dropFirst(prefix.count)) }
         return Set(ollamaBlobDigests).union(inFiles)
+    }
+
+    /// This manifest with another path for its folder, to compare manifests that may spell the same path differently.
+    func withArchiveFolder(_ path: String) -> ArchiveManifest {
+        var copy = self
+        copy.archiveFolderRelativePath = path
+        return copy
     }
 
     /// True if this Hugging Face archive holds only a link to some of its files. A restored copy then works only where
