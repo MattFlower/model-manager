@@ -259,7 +259,7 @@ public final class AppState {
     }
 
     public func localBytes(for provider: ProviderID) -> Int64 {
-        allEntries.filter { $0.providerId == provider }.reduce(Int64(0)) { $0 + $1.sizeOnMac }
+        scanResult?.localAllocatedBytes(for: provider) ?? 0
     }
 
     public func providerInstallStatus(_ provider: ProviderID) -> AppInstallStatus {

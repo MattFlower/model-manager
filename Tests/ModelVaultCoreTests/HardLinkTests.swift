@@ -32,9 +32,30 @@ struct HardLinkTests {
         #expect(scan.models.allSatisfy { $0.allocatedBytes == bytes && $0.sharedBytes == bytes && $0.reclaimableBytes == 0 })
         #expect(scan.totalLocalAllocatedBytes == bytes)
         for model in scan.models {
+            #expect(scan.localAllocatedBytes(for: model.providerId) == bytes)
             #expect(batch(scan.models.filter { $0.id != model.id }, in: scan) == (0, bytes))
         }
         #expect(batch(scan.models, in: scan) == (bytes, 0))
+    }
+
+    @Test("A provider's disk usage counts a file that several of its models use once, and leaves out other providers")
+    func diskUsageOfOneProvider() async throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        let sharedBlobName = try sandbox.createOllamaSharedBlobFixtures().sharedBlobName
+        let sharedBlob = sandbox.homeURL.appendingPathComponent(".ollama/models/blobs/\(sharedBlobName)")
+        let file = try sandbox.writeFile("my-models/A/a.gguf", data: Self.weights)
+        _ = try link(file, to: "my-models/B/b.gguf", in: sandbox)
+        let bytes = PathHelpers.fileAttributes(at: file).allocated
+
+        let scan = await ProviderRegistry().scanAll(env: sandbox.environment(), customFolders: ["~/my-models"])
+        let ollama = scan.models.filter { $0.providerId == .ollama }
+        try #require(ollama.count == 2 && scan.models.count == 4)
+        #expect(scan.localAllocatedBytes(for: .custom) == bytes)
+        #expect(scan.localAllocatedBytes(for: .ollama)
+            == ollama.reduce(0) { $0 + $1.allocatedBytes } - PathHelpers.fileAttributes(at: sharedBlob).allocated)
+        #expect(scan.localAllocatedBytes(for: .ollama) + bytes == scan.totalLocalAllocatedBytes)
+        #expect(scan.localAllocatedBytes(for: .huggingFace) == 0)
     }
 
     @Test("A stray file that has another name is marked as shared, whether it is found in a folder or scanned by itself")

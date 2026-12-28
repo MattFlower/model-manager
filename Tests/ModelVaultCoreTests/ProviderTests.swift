@@ -141,4 +141,43 @@ struct ProviderTests {
         #expect(byName["mlx-community/Qwen4-Stub"]?.isMetadataStub == true)
         #expect(byName["AtomicChat/FLUX-GGUF-Stub"]?.isMetadataStub == true)
     }
+
+    /// Writes a file that is large enough for the stray scan, but takes up little space.
+    private func writeStrayFile(_ relativeToHome: String, in sandbox: SyntheticSandbox) throws -> URL {
+        let url = try sandbox.writeFile(relativeToHome, data: Data(count: 4096))
+        let handle = try FileHandle(forWritingTo: url)
+        try handle.truncate(atOffset: 64 * 1024 * 1024)
+        try handle.close()
+        return url
+    }
+
+    @Test("Disk usage counts a stray model once if the folder it is in was scanned too")
+    func strayModelScannedTwice() async throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        let file = try writeStrayFile("Downloads/model.gguf", in: sandbox)
+        let shard = try writeStrayFile("Downloads/A/model-00001-of-00001.safetensors", in: sandbox)
+        let index = try sandbox.writeFile("Downloads/A/model.safetensors.index.json", data: Data("{}".utf8))
+        let bytes = [file, shard, index].reduce(0) { $0 + PathHelpers.fileAttributes(at: $1).allocated }
+
+        let folders = [file, shard].map { $0.deletingLastPathComponent().path }
+        let scan = await ProviderRegistry().scanAll(env: sandbox.environment(), includeStrayScanIn: folders + [file.path])
+        try #require(scan.models.count == 4 && Set(scan.models.map(\.id)).count == 2)
+        #expect(scan.localAllocatedBytes(for: .stray) == bytes)
+        #expect(scan.totalLocalAllocatedBytes == bytes)
+    }
+
+    @Test("Disk usage counts two stray models whose paths give them the same ID")
+    func strayModelsWithSameID() async throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        let files = [try writeStrayFile("A/B:C.gguf", in: sandbox), try writeStrayFile("A:B/C.gguf", in: sandbox)]
+        let bytes = files.reduce(0) { $0 + PathHelpers.fileAttributes(at: $1).allocated }
+
+        let folders = files.map { $0.deletingLastPathComponent().path }
+        let scan = await ProviderRegistry().scanAll(env: sandbox.environment(), includeStrayScanIn: folders)
+        try #require(scan.models.count == 2 && Set(scan.models.map(\.id)).count == 1)
+        #expect(scan.localAllocatedBytes(for: .stray) == bytes)
+        #expect(scan.totalLocalAllocatedBytes == bytes)
+    }
 }
