@@ -38,6 +38,7 @@ ModelVault/
 │   ├── ModelVaultCLI/         # CLI utility (`modelvault scan`, `archive`, `restore`, `verify`)
 │   └── ModelVaultApp/         # Native macOS SwiftUI desktop app
 └── Tests/
+    ├── ModelVaultCLITests/    # CLI output tests
     └── ModelVaultCoreTests/   # Provider unit tests, refcounting, symlink roundtrips, fault-injection tests
 ```
 

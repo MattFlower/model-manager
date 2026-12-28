@@ -168,13 +168,13 @@ struct ModelVaultCLI {
             for manifest in incomplete {
                 let advice = manifest.isFixedByArchivingAgain
                     ? " Restore it on a Mac that still has those files, then archive it again." : ""
-                print("  [WARN] \(sanitizeSingleLine(manifest.displayName)): holds only links to \(manifest.linksToUnarchivedFiles.count) of its files.\(advice)")
+                print("  [WARN] \(MessageText.singleLine(manifest.displayName)): holds only links to \(manifest.linksToUnarchivedFiles.count) of its files.\(advice)")
             }
         }
         if !index.corruptFiles.isEmpty {
             fputs("Corrupt/unreadable index files: \(index.corruptFiles.count)\n", stderr)
             for item in index.corruptFiles {
-                fputs("  [FAIL] \(sanitizeSingleLine(item.fileName)): \(sanitizeSingleLine(item.errorDescription))\n", stderr)
+                fputs("  [FAIL] \(MessageText.singleLine(item.fileName)): \(MessageText.singleLine(item.errorDescription))\n", stderr)
             }
             exit(1)
         }
@@ -197,25 +197,28 @@ struct ModelVaultCLI {
         var failures = 0
         for bad in index.corruptFiles {
             failures += 1
-            print("  [FAIL] index/\(sanitizeSingleLine(bad.fileName)): \(sanitizeSingleLine(bad.errorDescription))")
+            print("  [FAIL] index/\(MessageText.singleLine(bad.fileName)): \(MessageText.singleLine(bad.errorDescription))")
         }
         for manifest in index.manifests {
             let report = try await engine.verifyArchive(manifest: manifest)
-            if report.isHealthy {
-                print("  [OK]   \(manifest.displayName) (\(report.verifiedFileCount) files, \(ByteFormatting.format(report.totalBytesVerified)))")
-            } else {
+            if !report.isHealthy {
                 failures += 1
-                print("  [FAIL] \(manifest.displayName): \(report.mismatches.joined(separator: "; "))")
             }
+            print(resultLine(for: report))
         }
         if failures > 0 {
             exit(1)
         }
     }
 
-    static func sanitizeSingleLine(_ text: String) -> String {
-        text.replacingOccurrences(of: "\r", with: "\\r")
-            .replacingOccurrences(of: "\n", with: "\\n")
+    /// What `verify` prints about one archive. It's always one line, because a line break in a name or path from the share
+    /// could look like the start of another archive's result.
+    static func resultLine(for report: VerificationReport) -> String {
+        let name = MessageText.singleLine(report.modelName)
+        if report.isHealthy {
+            return "  [OK]   \(name) (\(report.verifiedFileCount) files, \(ByteFormatting.format(report.totalBytesVerified)))"
+        }
+        return "  [FAIL] \(name): \(report.mismatches.map(MessageText.singleLine).joined(separator: "; "))"
     }
 
     static func flagValue(_ name: String, in args: [String]) -> String? {

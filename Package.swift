@@ -33,6 +33,10 @@ let package = Package(
         .testTarget(
             name: "ModelVaultCoreTests",
             dependencies: ["ModelVaultCore"]
+        ),
+        .testTarget(
+            name: "ModelVaultCLITests",
+            dependencies: ["ModelVaultCLI", "ModelVaultCore"]
         )
     ]
 )
