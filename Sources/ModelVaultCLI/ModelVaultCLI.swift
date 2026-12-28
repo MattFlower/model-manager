@@ -103,7 +103,11 @@ struct ModelVaultCLI {
             guard let items = grouped[providerId], !items.isEmpty else { continue }
             let status = scan.installStatuses[providerId] ?? .unknown
             let statusTag = status == .notInstalled ? " [APP NOT INSTALLED]" : ""
-            let subtotal = items.reduce(Int64(0)) { $0 + $1.reclaimableBytes }
+            // Counted for the whole group, because a file shared only by listed models is freed once all of them are removed.
+            let subtotal = ProviderRegistry.computeBatchReclaimableBytes(
+                selected: items,
+                sharedBlobRefCounts: scan.sharedBlobRefCounts
+            ).reclaimableBytes
             print("== \(providerId.displayName)\(statusTag) (\(items.count) models, \(ByteFormatting.format(subtotal)) reclaimable) ==")
             for m in items {
                 let sharedNote = m.sharedBytes > 0 ? " (+\(ByteFormatting.format(m.sharedBytes)) shared)" : ""
