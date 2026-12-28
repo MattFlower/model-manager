@@ -125,7 +125,7 @@ struct HardLinkTests {
         let bytes = PathHelpers.fileAttributes(at: blob).allocated
         let scan = await ProviderRegistry().scanAll(env: sandbox.environment())
         let model = try #require(scan.models.first { $0.ollamaBlobDigests.contains(blobName) })
-        #expect(try #require(model.files.first { $0.absolutePath == blob.path }).isSharedBlob == false)
+        #expect(try #require(model.files.first { $0.relativePath == "blobs/\(blobName)" }).isSharedBlob == false)
         let before = batch([model], in: scan)
 
         if byHardLink {
@@ -234,5 +234,122 @@ struct HardLinkTests {
         try #require(scan.models.count == 2)
         #expect(batch(scan.models, in: scan) == (0, bytes))
         #expect(scan.totalLocalAllocatedBytes == bytes)
+    }
+}
+
+/// Files that several models list because one scanned folder is inside another (MM-26).
+@Suite("Overlapping Scanned Folders")
+struct OverlappingFolderTests {
+    private static let weights = Data((0..<(96 * 1024)).map { UInt8($0 % 249) })
+
+    private func batch(_ models: [LocalModel], in scan: ScanResult) -> (reclaimableBytes: Int64, remainingSharedBytes: Int64) {
+        ProviderRegistry.computeBatchReclaimableBytes(selected: models, sharedBlobRefCounts: scan.sharedBlobRefCounts)
+    }
+
+    @Test("Files in a custom folder inside another one are counted once, however its path is typed", arguments: [
+        "~/my-models/A", "~/link/A", "~/MY-MODELS/a",
+    ])
+    func nestedCustomFolders(inner: String) async throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        try sandbox.writeFile("my-models/A/a.gguf", data: Self.weights)
+        try sandbox.writeFile("my-models/A/sub/b.gguf", data: Self.weights)
+        try sandbox.writeFile("my-models/C/c.gguf", data: Self.weights)
+        try FileManager.default.createSymbolicLink(
+            at: sandbox.homeURL.appendingPathComponent("link"),
+            withDestinationURL: sandbox.homeURL.appendingPathComponent("my-models")
+        )
+        // A volume that tells upper and lower case apart has no folder with the last path.
+        guard FileManager.default.fileExists(atPath: sandbox.environment().expand(inner)) else { return }
+
+        let outerOnly = await ProviderRegistry().scanAll(env: sandbox.environment(), customFolders: ["~/my-models"])
+        #expect(outerOnly.totalLocalAllocatedBytes == outerOnly.models.reduce(0) { $0 + $1.allocatedBytes })
+
+        let scan = await ProviderRegistry().scanAll(env: sandbox.environment(), customFolders: ["~/my-models", inner])
+        try #require(scan.models.count == 4)
+        #expect(scan.totalLocalAllocatedBytes == outerOnly.totalLocalAllocatedBytes)
+        #expect(batch(scan.models, in: scan) == (scan.totalLocalAllocatedBytes, 0))
+        for model in scan.models { #expect(batch([model], in: scan) == (model.allocatedBytes, 0)) }
+    }
+
+    @Test("A custom folder that holds another provider's folder doesn't add that provider's files to the total")
+    func customFolderAroundProviderFolder() async throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        try sandbox.writeFile(".omlx/models/Qwen/model.safetensors", data: Self.weights)
+        let before = await ProviderRegistry().scanAll(env: sandbox.environment())
+
+        let scan = await ProviderRegistry().scanAll(env: sandbox.environment(), customFolders: ["~/.omlx"])
+        #expect(Set(scan.models.map(\.providerId)) == [.omlx, .custom])
+        #expect(scan.totalLocalAllocatedBytes == before.totalLocalAllocatedBytes)
+    }
+
+    @Test("Files in a stray scan folder are counted once if a folder in it, or the file itself, is scanned too", arguments: [
+        "~/Downloads/models", "~/Downloads/models/a.gguf", "~/Downloads/models/A.GGUF",
+    ])
+    func nestedStrayFolders(inner: String) async throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        let file = try sandbox.writeFile("Downloads/models/a.gguf", data: Self.weights)
+        // A volume that tells upper and lower case apart has no file with the last path.
+        guard FileManager.default.fileExists(atPath: sandbox.environment().expand(inner)) else { return }
+        // Stray scans leave out files under 50 MB. A sparse file has that size without using the space.
+        let handle = try FileHandle(forWritingTo: file)
+        try handle.truncate(atOffset: 64 * 1024 * 1024)
+        try handle.close()
+
+        let scan = await ProviderRegistry().scanAll(
+            env: sandbox.environment(), includeStrayScanIn: ["~/Downloads", inner]
+        )
+        try #require(scan.models.count == 2)
+        #expect(scan.totalLocalAllocatedBytes == PathHelpers.fileAttributes(at: file).allocated)
+    }
+
+    @Test("An Ollama blob inside a custom folder's model is counted once, and is freed with that model whatever tags use it")
+    func ollamaFolderInsideModel() async throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        let blobName = try sandbox.createOllamaSharedBlobFixtures().sharedBlobName
+        let before = await ProviderRegistry().scanAll(env: sandbox.environment())
+        // With weights directly in it, the whole Ollama folder is one model of the custom folder.
+        let extra = try sandbox.writeFile(".ollama/models/extra.gguf", data: Self.weights)
+        let extraBytes = PathHelpers.fileAttributes(at: extra).allocated
+        let blob = sandbox.homeURL.appendingPathComponent(".ollama/models/blobs/\(blobName)")
+        let blobBytes = PathHelpers.fileAttributes(at: blob).allocated
+
+        let scan = await ProviderRegistry().scanAll(env: sandbox.environment(), customFolders: ["~/.ollama"])
+        let folder = try #require(scan.models.first { $0.providerId == .custom })
+        let tags = scan.models.filter { $0.providerId == .ollama }
+        try #require(folder.files.contains { $0.relativePath == "blobs/\(blobName)" })
+        try #require(tags.count == 2)
+        #expect(scan.totalLocalAllocatedBytes == before.totalLocalAllocatedBytes + extraBytes)
+        #expect(batch([tags[0]], in: scan).remainingSharedBytes == blobBytes)
+        #expect(batch([folder, tags[0]], in: scan) == (scan.totalLocalAllocatedBytes, 0))
+        #expect(batch([folder], in: scan) == (scan.totalLocalAllocatedBytes, 0))
+    }
+
+    private func model(_ name: String, listing files: [ModelFileRecord]) -> LocalModel {
+        LocalModel(
+            providerId: .custom, displayName: name, rootPath: "/models", relativePath: name, fullPath: "/models/\(name)",
+            totalBytes: 0, allocatedBytes: files.reduce(0) { $0 + $1.allocatedBytes }, fileCount: files.count, files: files
+        )
+    }
+
+    @Test("Files whose names differ only in how an accent is encoded are counted separately")
+    func namesWithEquivalentUnicode() {
+        // macOS volumes don't allow both in one folder, but others do.
+        let files = ["caf\u{e9}", "cafe\u{301}"].map {
+            ModelFileRecord(relativePath: $0, absolutePath: "/models/A/\($0)", sizeBytes: 4096)
+        }
+        #expect(ProviderRegistry.computeBatchReclaimableBytes(selected: [model("A", listing: files)], sharedBlobRefCounts: [:]) == (8192, 0))
+    }
+
+    @Test("A file that one model lists twice, with its disk space only once, keeps that space", arguments: [[4096, 0], [0, 4096]])
+    func fileListedTwiceByOneModel(allocated: [Int64]) {
+        // As for a repo with two links to one file in Hugging Face's shared store.
+        let files = allocated.enumerated().map { index, bytes in
+            ModelFileRecord(relativePath: "blobs/\(index)", absolutePath: "/hub/blobs/x", sizeBytes: 4096, allocatedBytes: bytes)
+        }
+        #expect(ProviderRegistry.computeBatchReclaimableBytes(selected: [model("A", listing: files)], sharedBlobRefCounts: [:]) == (4096, 0))
     }
 }

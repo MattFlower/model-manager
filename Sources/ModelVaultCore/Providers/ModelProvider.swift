@@ -399,8 +399,8 @@ public final class ProviderRegistry: Sendable {
     }
 
     /// Computes exact reclaimable bytes for a batch of selected models (crucial when several Ollama tags or
-    /// Hugging Face repos share blobs, or when folders hold hard links to the same file). Files in `keptBlobPaths` stay
-    /// whatever their reference count.
+    /// Hugging Face repos share blobs, when folders hold hard links to the same file, or when one scanned folder is inside
+    /// another). Files in `keptBlobPaths` stay whatever their reference count.
     ///
     /// `sharedBlobRefCounts` is keyed like `ScanResult.sharedBlobRefCounts`. A file it doesn't list counts as used only
     /// by the selection.
@@ -418,14 +418,22 @@ public final class ProviderRegistry: Sendable {
         var blobAllocatedSize: [String: Int64] = [:]
         var keptBlobs = Set<String>()
 
+        // The disk space of each file whose only name goes with a selected model, by path in UTF-8. Folders that overlap can
+        // list one file in several models.
+        var removedFiles: [Data: Int64] = [:]
+
         for model in selected {
             reclaimable += model.allocatedBytes
             for file in model.files {
                 guard let path = file.absolutePath, let key = file.sharedBlobKey else { continue }
-                let isKept = keptBlobPaths.contains(path)
-                guard model.mayShare(file) || isKept else { continue }
-                if isKept { keptBlobs.insert(key) }
                 reclaimable -= file.allocatedBytes
+                let isKept = keptBlobPaths.contains(path)
+                guard model.mayShare(file) || isKept else {
+                    let name = Data(path.utf8)
+                    removedFiles[name] = max(removedFiles[name] ?? 0, file.allocatedBytes)
+                    continue
+                }
+                if isKept { keptBlobs.insert(key) }
                 blobAllocatedSize[key] = max(blobAllocatedSize[key] ?? 0, file.allocatedBytes)
                 if model.isInSharedStore(file) {
                     // The model's own link to the file. Its name in the store goes with the last model that uses it.
@@ -440,7 +448,9 @@ public final class ProviderRegistry: Sendable {
             }
         }
 
-        for (key, holders) in selectedHolders {
+        reclaimable += removedFiles.values.reduce(0, +)
+        // A file may be shared in one model, such as an Ollama blob, and be removed with the folder of another.
+        for (key, holders) in selectedHolders where removedFiles[Data(key.utf8)] == nil {
             let totalRefs = sharedBlobRefCounts[key] ?? holders.count
             let size = blobAllocatedSize[key] ?? 0
             if holders.count >= totalRefs && !keptBlobs.contains(key) {

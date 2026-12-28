@@ -65,7 +65,9 @@ public struct StrayModelScanner: Sendable {
         if !PathHelpers.isDirectory(at: rootURL) {
             let name = rootURL.lastPathComponent
             guard isModelWeightFile(name) else { return [] }
-            let rec = PathHelpers.fileRecord(at: rootURL, relativePath: name)
+            // Spelled as a scan of its folder would list it, so that totals recognise the file if both are scanned.
+            let path = (try? rootURL.resourceValues(forKeys: [.canonicalPathKey]))?.canonicalPath ?? rootURL.path
+            let rec = PathHelpers.fileRecord(at: URL(fileURLWithPath: path), relativePath: name)
             guard rec.sizeBytes >= minimumSingleFileBytes else { return [] }
             let meta = MetadataSniffer.sniff(
                 name: name,

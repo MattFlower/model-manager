@@ -37,7 +37,8 @@ public struct OllamaProvider: ModelProvider {
         let fm = FileManager.default
         let rootURL = URL(fileURLWithPath: root.path)
         let manifestsRoot = rootURL.appendingPathComponent("manifests")
-        let blobsRoot = rootURL.appendingPathComponent("blobs")
+        // Canonical, so that a scan of a folder around this one lists the blobs under the same paths.
+        let blobsRoot = PathHelpers.canonicalFolder(rootURL.appendingPathComponent("blobs"))
 
         guard PathHelpers.isDirectory(at: manifestsRoot) else {
             return []

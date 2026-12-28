@@ -59,6 +59,8 @@ Supported built-in providers:
 
 **Hard links:** scans of every provider record the device and inode number of files that have several names. Total disk usage counts such a file once, and a selection's reclaimable size includes it only if every name of the file, and every model that uses it, is in the selection.
 
+**Overlapping scan locations:** locations with the same path are scanned once. If one location is inside another, both are scanned, because each can find models that the other doesn't. Two models may then list the same file; totals compare files by path and count it once.
+
 ---
 
 ## 4. Network Share Vault Layout
