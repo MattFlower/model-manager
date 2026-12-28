@@ -370,7 +370,7 @@ public actor TransferEngine {
             return (Set(sources.flatMap { Self.sharedStoreBlobs(of: $0) }.map(\.path)), [SafetyWarning(
                 severity: .warning,
                 title: "Shared Hugging Face files will stay on Mac",
-                detail: "Not every archive on the share can be read. One of them might need the shared files, so none will be deleted. (\(Self.singleLine(error.localizedDescription)))"
+                detail: "Not every archive on the share can be read. One of them might need the shared files, so none will be deleted. (\(MessageText.singleLine(error.localizedDescription)))"
             )])
         }
 
@@ -384,9 +384,9 @@ public actor TransferEngine {
             }
             guard !needed.isEmpty else { continue }
             paths.formUnion(needed)
-            let name = Self.singleLine(archive.displayName)
+            let name = MessageText.singleLine(archive.displayName)
             let advice = if let unlistedFolder {
-                " The archive isn't in the share's index, so it isn't shown in the app. It's in \(Self.singleLine(unlistedFolder))."
+                " The archive isn't in the share's index, so it isn't shown in the app. It's in \(MessageText.singleLine(unlistedFolder))."
             } else if archive.isFixedByArchivingAgain {
                 " To fix the archive, restore \(name) and archive it again."
             } else {
@@ -399,17 +399,6 @@ public actor TransferEngine {
             ))
         }
         return (paths, warnings)
-    }
-
-    /// Escapes line breaks, text direction controls and other invisible characters, so that a name from the share
-    /// can't change how a message reads. Backslashes are escaped too, so different names stay different.
-    private static func singleLine(_ text: String) -> String {
-        text.unicodeScalars.map { scalar in
-            switch scalar.properties.generalCategory {
-            case .control, .format, .lineSeparator, .paragraphSeparator: scalar.escaped(asASCII: true)
-            default: scalar == "\\" ? "\\\\" : String(scalar)
-            }
-        }.joined()
     }
 
     public func preflightRestore(
@@ -432,7 +421,7 @@ public actor TransferEngine {
         var seenRestoreOllamaBlobs = Set<String>()
 
         for manifest in manifests {
-            let name = Self.singleLine(manifest.displayName)
+            let name = MessageText.singleLine(manifest.displayName)
             let destRoot = PathHelpers.expandTilde(manifest.originalRoot, home: options.restoreHomeDirectory)
             let destPath = URL(fileURLWithPath: destRoot).appendingPathComponent(manifest.originalRelativePath).path
             let hasLocalCopy = FileManager.default.fileExists(atPath: destPath)
@@ -1616,8 +1605,8 @@ public actor TransferEngine {
             removesFolder = try fm.fileExists(atPath: archiveDir.path) && !vault.folderHoldsAnotherArchive(than: manifest)
         } catch {
             throw TransferError.archiveNotDeleted(
-                model: Self.singleLine(manifest.displayName),
-                detail: Self.singleLine("\(manifest.archiveFolderRelativePath): \(error.localizedDescription)")
+                model: manifest.displayName,
+                detail: "\(manifest.archiveFolderRelativePath): \(error.localizedDescription)"
             )
         }
 
@@ -1649,7 +1638,7 @@ public actor TransferEngine {
                 throw VaultStoreError.vaultNotMounted(path)
             } catch {
                 // The archive itself is already gone, so finish deleting it.
-                auditDetail += ". Its files in ollama-blobs/ were kept, because not every archive on the share can be read and one of them might need them. (\(Self.singleLine(error.localizedDescription)))"
+                auditDetail += ". Its files in ollama-blobs/ were kept, because not every archive on the share can be read and one of them might need them. (\(MessageText.singleLine(error.localizedDescription)))"
             }
         }
 

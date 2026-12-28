@@ -531,7 +531,7 @@ public final class AppState {
                         break
                     }
                 } catch {
-                    failedMessages.append("\(entry.displayName): \(error.localizedDescription)")
+                    failedMessages.append(MessageText.failure(of: entry.displayName, error: error))
                 }
                 transferringEntryIDs.remove(entry.id)
             }
@@ -575,7 +575,8 @@ public final class AppState {
                 if report.isHealthy {
                     bannerMessage = "Verified \(report.modelName): \(report.verifiedFileCount) files healthy (\(ByteFormatting.format(report.totalBytesVerified)))."
                 } else {
-                    errorAlertMessage = "Archive verification FAILED for \(report.modelName):\n" + report.mismatches.joined(separator: "\n")
+                    errorAlertMessage = "Archive verification FAILED for \(MessageText.singleLine(report.modelName)):\n"
+                        + report.mismatches.map(MessageText.singleLine).joined(separator: "\n")
                 }
             } catch {
                 activeProgress = nil
@@ -660,7 +661,7 @@ public final class AppState {
                         ))
                     }
                 } catch {
-                    failures.append("\(entry.displayName): \(error.localizedDescription)")
+                    failures.append(MessageText.failure(of: entry.displayName, error: error))
                 }
             }
 

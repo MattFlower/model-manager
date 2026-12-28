@@ -228,6 +228,7 @@ public enum TransferError: Error, LocalizedError {
     case ioFailure(path: String, underlying: String)
     case cancelled
 
+    /// Names and paths can come from an archive on the share, so this escapes them.
     public var errorDescription: String? {
         switch self {
         case .preFlightBlocked(let warnings):
@@ -235,30 +236,25 @@ public enum TransferError: Error, LocalizedError {
         case .insufficientSpace(let required, let available, let buffer):
             return "Insufficient free space: need \(ByteFormatting.format(required)) + \(ByteFormatting.format(buffer)) safety buffer, but only \(ByteFormatting.format(available)) available."
         case .sourceMissing(let path):
-            return "Source file missing: \(path)"
+            return "Source file missing: \(MessageText.singleLine(path))"
         case .destinationConflict(let path):
-            return "Destination already exists: \(path)"
+            return "Destination already exists: \(MessageText.singleLine(path))"
         case .verificationFailed(let file, let expected, let actual):
-            return "SHA-256 verification FAILED for \(file) (expected \(expected.prefix(12))…, got \(actual.prefix(12))…). Local copy was NOT touched."
+            return "SHA-256 verification FAILED for \(MessageText.singleLine(file)) (expected \(expected.prefix(12))…, got \(actual.prefix(12))…). Local copy was NOT touched."
         case .sizeMismatch(let file, let expected, let actual):
-            return "File size mismatch for \(file) (expected \(expected) bytes, got \(actual) bytes). Local copy was NOT touched."
+            return "File size mismatch for \(MessageText.singleLine(file)) (expected \(expected) bytes, got \(actual) bytes). Local copy was NOT touched."
         case .uncachedVerificationUnavailable(let file):
-            return "Could not enable F_NOCACHE uncached verification for \(file). Local copy was NOT touched."
+            return "Could not enable F_NOCACHE uncached verification for \(MessageText.singleLine(file)). Local copy was NOT touched."
         case .localContentChanged(let model, let detail):
-            return "Local files for \(model) changed since scanning/archiving (\(detail)). Local copy was NOT deleted to prevent data loss."
+            return "Local files for \(MessageText.singleLine(model)) changed since scanning/archiving (\(MessageText.singleLine(detail))). Local copy was NOT deleted to prevent data loss."
         case .archiveIncomplete(let model):
-            return "The archive of \(model) holds only links to some of its files, so it can't stand in for the local copy. Local copy was NOT deleted."
+            return "The archive of \(MessageText.singleLine(model)) holds only links to some of its files, so it can't stand in for the local copy. Local copy was NOT deleted."
         case .linkedFileMissing(let model, let path):
-            // The path comes from the archive. A line break in it could look like the start of another model's error.
-            // Backslashes are escaped too, so that different paths never look the same.
-            let path = path.unicodeScalars.map { scalar in
-                scalar == "\\" || CharacterSet.newlines.contains(scalar) ? scalar.escaped(asASCII: true) : String(scalar)
-            }.joined()
-            return "The archive of \(model) holds only a link to \(path), which is not on this Mac, so the restored model wouldn't work. Local copy was NOT touched."
+            return "The archive of \(MessageText.singleLine(model)) holds only a link to \(MessageText.singleLine(path)), which is not on this Mac, so the restored model wouldn't work. Local copy was NOT touched."
         case .archiveNotDeleted(let model, let detail):
-            return "The archive of \(model) was NOT deleted from the share. The manifest in its folder can't be read, so the folder might now hold a different archive. (\(detail))"
+            return "The archive of \(MessageText.singleLine(model)) was NOT deleted from the share. The manifest in its folder can't be read, so the folder might now hold a different archive. (\(MessageText.singleLine(detail)))"
         case .ioFailure(let path, let underlying):
-            return "I/O error on \(path): \(underlying)"
+            return "I/O error on \(MessageText.singleLine(path)): \(underlying)"
         case .cancelled:
             return "Transfer cancelled. Local files remain intact."
         }
