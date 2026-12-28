@@ -562,16 +562,20 @@ struct TransferEngineTests {
         #expect(found.allSatisfy { $0.unlistedFolder == nil && $0.differentManifests.isEmpty })
     }
 
-    @Test("An archive is counted once if its manifests spell its folder path differently", arguments: [false, true])
-    func otherSpellingOfFolderIsCountedOnce(isInStaging: Bool) async throws {
+    @Test("An archive is counted once if its manifests spell its folder path differently", arguments: [
+        "archives/ollama/./NAME", "archives/ollama/../ollama/NAME",
+        "scratch/\u{301}/../../archives/ollama/NAME", // The accent and the slash before it are one `Character`.
+    ], [false, true])
+    func otherSpellingOfFolderIsCountedOnce(spelling: String, isInStaging: Bool) async throws {
         let archives = try await OllamaArchives(options: testOptions)
         defer { archives.sandbox.cleanup() }
         let vault = archives.vault
         let folder = vault.archiveDirectoryURL(for: archives.kept)
         try setJSONField(
-            "archiveFolderRelativePath", to: "archives/ollama/./\(folder.lastPathComponent)",
+            "archiveFolderRelativePath", to: spelling.replacingOccurrences(of: "NAME", with: folder.lastPathComponent),
             in: vault.indexFileURL(for: archives.kept.archiveId)
         )
+        try FileManager.default.createDirectory(atPath: vault.rootURL.path + "/scratch/\u{301}", withIntermediateDirectories: true)
         if isInStaging { _ = try vault.moveToStaging(folder, deleting: archives.deleted.archiveId) }
 
         let found = try vault.everyArchive(index: vault.loadManifestIndex())

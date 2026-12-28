@@ -439,15 +439,12 @@ public struct ArchiveManifest: Codable, Sendable, Hashable, Identifiable {
     func unarchivedFiles(inRoot root: String) -> [(link: SymlinkRecord, path: String)] {
         guard providerId == .huggingFace else { return [] }
         // The repo folder may not exist here, so ".." can only be resolved by name.
-        func resolve(_ path: String) -> [Substring] {
-            path.split(separator: "/").reduce(into: []) { parts, part in
-                if part == ".." { _ = parts.popLast() } else if part != "." { parts.append(part) }
-            }
-        }
         let repoPath = root + "/" + originalRelativePath
-        let repo = resolve(repoPath)
+        let repo = PathHelpers.componentsResolvedByName(repoPath)
         return symlinks.compactMap { link in
-            let target = resolve(link.target.hasPrefix("/") ? link.target : "\(repoPath)/\(link.linkPath)/../\(link.target)")
+            let target = PathHelpers.componentsResolvedByName(
+                link.target.hasPrefix("/") ? link.target : "\(repoPath)/\(link.linkPath)/../\(link.target)"
+            )
             return target.starts(with: repo) ? nil : (link, "/" + target.joined(separator: "/"))
         }
     }

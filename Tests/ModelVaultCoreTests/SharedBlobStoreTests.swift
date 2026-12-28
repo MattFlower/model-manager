@@ -1726,6 +1726,57 @@ struct SharedBlobStoreTests {
         #expect(detail.contains("archive it again") == !indexLeavesOutLinks)
     }
 
+    @Test("Pre-flight says that shared files stay if archiving again can't reach the older archive by its path in the index", arguments: [
+        "archives/huggingface/missing/../NAME", // Goes through a folder that doesn't exist.
+        "link/../archives/huggingface/NAME", // `..` is the parent of the folder that the link leads to.
+    ])
+    func unreachableListedFolderKeepsBlob(spelling: String) async throws {
+        let fixture = try Fixture(repos: ["Solo"])
+        defer { fixture.sandbox.cleanup() }
+        let fm = FileManager.default
+        let model = try #require(await fixture.scan().models.first)
+        let oldArchive = try fixture.archiveLinksOnly(model)
+        let folder = fixture.vault.archiveDirectoryURL(for: oldArchive)
+        let elsewhere = fixture.sandbox.baseURL.appendingPathComponent("elsewhere/folder")
+        try fm.createDirectory(at: elsewhere, withIntermediateDirectories: true)
+        try fm.createSymbolicLink(at: fixture.vault.rootURL.appendingPathComponent("link"), withDestinationURL: elsewhere)
+        try setJSONField(
+            "archiveFolderRelativePath", to: spelling.replacingOccurrences(of: "NAME", with: folder.lastPathComponent),
+            in: fixture.vault.indexFileURL(for: oldArchive.archiveId)
+        )
+
+        let report = await fixture.engine.preflightArchive(
+            models: [model], options: fixture.options, checkProcesses: false
+        )
+        #expect(report.sharedLocalBytesRetained == PathHelpers.fileAttributes(at: fixture.storeBlob).allocated)
+        #expect(report.warnings.contains { $0.detail.contains("It's in \(oldArchive.archiveFolderRelativePath).") })
+
+        _ = try await fixture.engine.archive(model: model, options: fixture.options)
+        #expect(fm.fileExists(atPath: folder.path))
+        #expect(fixture.storeBlobExists)
+    }
+
+    @Test("Pre-flight says that an archive's manifests don't match if the one in its folder gives a path that doesn't lead there")
+    func unreachablePathInFolderManifestIsDifferent() async throws {
+        let fixture = try Fixture(repos: ["A", "B"])
+        defer { fixture.sandbox.cleanup() }
+        let models = await fixture.scan().models.sorted { $0.displayName < $1.displayName }
+        try #require(models.count == 2)
+        let archive = try fixture.archiveLinksOnly(models[0])
+        let folder = fixture.vault.archiveDirectoryURL(for: archive)
+        try setJSONField(
+            "archiveFolderRelativePath", to: "archives/huggingface/missing/../\(folder.lastPathComponent)",
+            in: folder.appendingPathComponent("archive-manifest.json")
+        )
+
+        let report = await fixture.engine.preflightArchive(
+            models: [models[1]], options: fixture.options, checkProcesses: false
+        )
+        let warnings = report.warnings.filter { $0.title.contains("org/A") }
+        #expect(warnings.count == 1)
+        #expect(warnings.first?.detail.contains("\(archive.archiveFolderRelativePath) don't match") == true)
+    }
+
     @Test("Archiving a repo again replaces its links-only archive even if that has two different manifests")
     func differentManifestsOfReplacedArchiveDoNotKeepBlob() async throws {
         let fixture = try Fixture(repos: ["Solo"])
