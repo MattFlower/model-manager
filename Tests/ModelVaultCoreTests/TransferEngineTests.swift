@@ -467,6 +467,24 @@ struct TransferEngineTests {
         #expect(found.allSatisfy { $0.unlistedFolder == nil && $0.differentManifests.isEmpty })
     }
 
+    @Test("An archive is counted once if its manifests spell its folder path differently", arguments: [false, true])
+    func otherSpellingOfFolderIsCountedOnce(isInStaging: Bool) async throws {
+        let archives = try await OllamaArchives(options: testOptions)
+        defer { archives.sandbox.cleanup() }
+        let vault = archives.vault
+        let folder = vault.archiveDirectoryURL(for: archives.kept)
+        try setJSONField(
+            "archiveFolderRelativePath", to: "archives/ollama/./\(folder.lastPathComponent)",
+            in: vault.indexFileURL(for: archives.kept.archiveId)
+        )
+        if isInStaging { _ = try vault.moveToStaging(folder, deleting: archives.deleted.archiveId) }
+
+        let found = try vault.everyArchive(index: vault.loadManifestIndex())
+        #expect(found.count == 2)
+        #expect(found.allSatisfy { $0.unlistedFolder == nil && $0.differentManifests.isEmpty })
+        #expect(try vault.ollamaArchiveBlobRefCounts()[archives.sharedBlob.lastPathComponent] == 2)
+    }
+
     enum StagedFolder: CaseIterable {
         case holdsAnotherArchive, hasNoManifest, isStillListed
     }
