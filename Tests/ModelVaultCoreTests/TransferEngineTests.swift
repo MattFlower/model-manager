@@ -255,6 +255,224 @@ struct TransferEngineTests {
         #expect(try await archives.database.fetchAllManifests().map(\.archiveId) == [archives.kept.archiveId])
     }
 
+    /// Runs `action` before an archive folder is moved into `.staging/` or back.
+    private struct ArchiveMoveHook: TransferFaultHook {
+        let action: @Sendable (_ isMoveBack: Bool) throws -> Void
+
+        func beforeCopyFile(relativePath: String, destinationURL: URL) async throws {}
+        func afterCopyBeforeVerify(relativePath: String, destinationURL: URL) async throws {}
+        func beforeMoveArchiveFolder(from source: URL, to destination: URL) async throws {
+            try action(source.deletingLastPathComponent().lastPathComponent == ".staging")
+        }
+    }
+
+    /// Deletes `archives.deleted` while another computer puts `archives.kept`, which the index doesn't list, in its folder
+    /// right after the app checked it. `beforeMoveBack` runs before the app moves that folder back.
+    private func deleteArchiveWhileFolderIsReplaced(
+        _ archives: OllamaArchives,
+        beforeMoveBack: @escaping @Sendable (_ folder: URL) throws -> Void = { _ in }
+    ) async throws {
+        let vault = archives.vault
+        let folder = vault.archiveDirectoryURL(for: archives.deleted)
+        let replacement = vault.archiveDirectoryURL(for: archives.kept)
+        let movedAside = archives.sandbox.baseURL.appendingPathComponent("moved-aside")
+        try FileManager.default.removeItem(at: vault.indexFileURL(for: archives.kept.archiveId))
+        let hook = ArchiveMoveHook { isMoveBack in
+            if isMoveBack { return try beforeMoveBack(folder) }
+            try FileManager.default.moveItem(at: folder, to: movedAside)
+            try FileManager.default.moveItem(at: replacement, to: folder)
+        }
+        let engine = TransferEngine(vault: vault, database: archives.database, faultHook: hook)
+        try await engine.deleteArchive(manifest: archives.deleted)
+    }
+
+    /// Puts `archives.kept` back where its manifest says it is, and checks that it can be restored.
+    private func expectKeptArchiveRestores(_ archives: OllamaArchives, from folder: URL) async throws {
+        try FileManager.default.moveItem(at: folder, to: archives.vault.archiveDirectoryURL(for: archives.kept))
+        let restored = try await archives.engine.restore(manifest: archives.kept, options: testOptions(home: archives.sandbox.homeURL))
+        #expect(FileManager.default.fileExists(atPath: restored))
+    }
+
+    @Test("Deleting an archive keeps a different one that is put in its folder during the deletion")
+    func deletingArchiveKeepsArchiveThatReplacesIt() async throws {
+        let archives = try await OllamaArchives(options: testOptions)
+        defer { archives.sandbox.cleanup() }
+        let vault = archives.vault
+
+        try await deleteArchiveWhileFolderIsReplaced(archives)
+        #expect(try vault.loadAllManifests().isEmpty)
+        #expect(vault.listStaleStagingEntries().isEmpty)
+        #expect(archives.exists(archives.sharedBlob))
+        #expect(!archives.exists(archives.unsharedBlob))
+        try await expectKeptArchiveRestores(archives, from: vault.archiveDirectoryURL(for: archives.deleted))
+    }
+
+    @Test("Deleting an archive deletes nothing if its folder is replaced by one whose manifest is still to come")
+    func deletingArchiveKeepsUnfinishedFolderThatReplacesIt() async throws {
+        let archives = try await OllamaArchives(options: testOptions)
+        defer { archives.sandbox.cleanup() }
+        let vault = archives.vault
+        let folder = vault.archiveDirectoryURL(for: archives.deleted)
+        try FileManager.default.removeItem(
+            at: vault.archiveDirectoryURL(for: archives.kept).appendingPathComponent("archive-manifest.json")
+        )
+        let partialFile = vault.archiveDirectoryURL(for: archives.kept).appendingPathComponent("partial")
+        try Data("partial".utf8).write(to: partialFile)
+
+        let error = await #expect(throws: TransferError.self) { try await deleteArchiveWhileFolderIsReplaced(archives) }
+        #expect(error?.localizedDescription.contains(archives.deleted.archiveFolderRelativePath) == true)
+        #expect(archives.exists(folder.appendingPathComponent("partial")))
+        #expect(vault.listStaleStagingEntries().isEmpty)
+        #expect(try vault.loadAllManifests().map(\.archiveId) == [archives.deleted.archiveId])
+        #expect(archives.exists(archives.sharedBlob) && archives.exists(archives.unsharedBlob))
+    }
+
+    @Test("An archive that a deletion couldn't move back from .staging stays there with its shared files", arguments: [false, true])
+    func archiveLeftInStagingIsKept(isInterrupted: Bool) async throws {
+        let archives = try await OllamaArchives(options: testOptions)
+        defer { archives.sandbox.cleanup() }
+        let vault = archives.vault
+
+        let error = await #expect(throws: TransferError.self) {
+            try await deleteArchiveWhileFolderIsReplaced(archives) { folder in
+                if isInterrupted { throw CancellationError() }
+                try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            }
+        }
+        let left = try #require(vault.listStaleStagingEntries().first)
+        #expect(error?.localizedDescription.contains(".staging/\(left.jobId)") == true)
+        #expect(try vault.loadAllManifests().map(\.archiveId) == [archives.deleted.archiveId])
+
+        // The app's cleanup of staging folders keeps it, and says where it belongs.
+        let refusal = #expect(throws: VaultStoreError.self) { try vault.removeStagingEntry(jobId: left.jobId) }
+        #expect(refusal?.localizedDescription.contains(archives.kept.archiveFolderRelativePath) == true)
+
+        // Deleting the other archive for good keeps the files that this one needs.
+        try await archives.engine.deleteArchive(manifest: archives.deleted)
+        #expect(try vault.loadAllManifests().isEmpty)
+        #expect(archives.exists(archives.sharedBlob))
+        #expect(!archives.exists(archives.unsharedBlob))
+        try await expectKeptArchiveRestores(archives, from: left.url)
+    }
+
+    @Test("An archive that is moved back from .staging while archives are being read isn't overlooked", arguments: [false, true])
+    func archiveMovedBackDuringScanIsFound(isReplacedMeanwhile: Bool) async throws {
+        let archives = try await OllamaArchives(options: testOptions)
+        defer { archives.sandbox.cleanup() }
+        let vault = archives.vault
+        let fm = FileManager.default
+        let folder = vault.archiveDirectoryURL(for: archives.kept)
+        let staged = try vault.moveToStaging(folder, deleting: archives.deleted.archiveId)
+        try fm.removeItem(at: vault.indexFileURL(for: archives.kept.archiveId))
+        if isReplacedMeanwhile { try fm.copyItem(at: vault.archiveDirectoryURL(for: archives.deleted), to: folder) }
+
+        let found = try vault.everyArchive(index: vault.loadManifestIndex()) {
+            if isReplacedMeanwhile { try fm.removeItem(at: folder) }
+            try fm.moveItem(at: staged, to: folder)
+        }
+        let kept = found.filter { $0.manifest.archiveId == archives.kept.archiveId }
+        #expect(kept.map(\.unlistedFolder) == [archives.kept.archiveFolderRelativePath])
+    }
+
+    @Test("An archive in .staging that the index lists isn't reported as missing from the index")
+    func listedArchiveInStagingIsListedOnce() async throws {
+        let archives = try await OllamaArchives(options: testOptions)
+        defer { archives.sandbox.cleanup() }
+        let vault = archives.vault
+        _ = try vault.moveToStaging(vault.archiveDirectoryURL(for: archives.kept), deleting: archives.deleted.archiveId)
+
+        let found = try vault.everyArchive(index: vault.loadManifestIndex())
+        #expect(Set(found.map(\.manifest.archiveId)) == [archives.deleted.archiveId, archives.kept.archiveId])
+        #expect(found.count == 2)
+        #expect(found.allSatisfy { $0.unlistedFolder == nil && $0.differentManifests.isEmpty })
+    }
+
+    enum StagedFolder: CaseIterable {
+        case holdsAnotherArchive, hasNoManifest, isStillListed
+    }
+
+    @Test("Cleaning up .staging keeps a folder that may hold an archive that is still needed", arguments: StagedFolder.allCases, [false, true])
+    func stagingCleanupKeepsNeededArchive(staged state: StagedFolder, inOtherCase: Bool) async throws {
+        let archives = try await OllamaArchives(options: testOptions)
+        defer { archives.sandbox.cleanup() }
+        let vault = archives.vault
+        let archive = state == .isStillListed ? archives.deleted : archives.kept
+        let staged = try vault.moveToStaging(vault.archiveDirectoryURL(for: archive), deleting: archives.deleted.archiveId)
+        if state == .hasNoManifest { try FileManager.default.removeItem(at: staged.appendingPathComponent("archive-manifest.json")) }
+        if state != .isStillListed { try FileManager.default.removeItem(at: vault.indexFileURL(for: archives.deleted.archiveId)) }
+
+        // On a volume where case matters, a name in another case leads nowhere, and there is no error.
+        let name = staged.lastPathComponent
+        let jobId = inOtherCase ? name.replacingOccurrences(of: "-deleting-", with: "-DELETING-") : name
+        if archives.exists(vault.stagingDirectoryURL(for: jobId)) {
+            #expect(throws: VaultStoreError.self) { try vault.removeStagingEntry(jobId: jobId) }
+        }
+        #expect(archives.exists(staged))
+    }
+
+    @Test("The error about an archive in .staging escapes the folder name from its manifest")
+    func stagedArchiveErrorEscapesFolderName() async throws {
+        let archives = try await OllamaArchives(options: testOptions)
+        defer { archives.sandbox.cleanup() }
+        let vault = archives.vault
+        let staged = try vault.moveToStaging(vault.archiveDirectoryURL(for: archives.kept), deleting: archives.deleted.archiveId)
+        try setJSONField(
+            "archiveFolderRelativePath", to: "archives/ollama/a\nb\u{202E}", in: staged.appendingPathComponent("archive-manifest.json")
+        )
+
+        let error = #expect(throws: VaultStoreError.self) { try vault.removeStagingEntry(jobId: staged.lastPathComponent) }
+        #expect(error?.localizedDescription.contains(#"archives/ollama/a\nb\u{202E} on"#) == true)
+    }
+
+    @Test("A transfer whose job ID looks like a deletion's can be cleaned up, and doesn't stop archives from being read")
+    func transferNamedLikeDeletionIsCleanedUp() async throws {
+        let archives = try await OllamaArchives(options: testOptions)
+        defer { archives.sandbox.cleanup() }
+        let vault = archives.vault
+        let staged = vault.stagingDirectoryURL(for: "retry-deleting-cache")
+        try FileManager.default.createDirectory(at: staged.appendingPathComponent("payload"), withIntermediateDirectories: true)
+
+        #expect(try vault.everyArchive(index: vault.loadManifestIndex()).count == 2)
+        try vault.removeStagingEntry(jobId: staged.lastPathComponent)
+        #expect(!archives.exists(staged))
+    }
+
+    @Test("What an interrupted deletion leaves of an archive can be cleaned up, and keeps no shared files", arguments: [false, true])
+    func leftoverOfDeletedArchiveIsCleanedUp(isPartlyDeleted: Bool) async throws {
+        let archives = try await OllamaArchives(options: testOptions)
+        defer { archives.sandbox.cleanup() }
+        let vault = archives.vault
+        var staged = try vault.moveToStaging(vault.archiveDirectoryURL(for: archives.deleted), deleting: archives.deleted.archiveId)
+        try FileManager.default.removeItem(at: vault.indexFileURL(for: archives.deleted.archiveId))
+        if isPartlyDeleted {
+            staged = try vault.markAsDeleted(staged)
+            try FileManager.default.removeItem(at: staged.appendingPathComponent("archive-manifest.json"))
+        }
+
+        #expect(try vault.ollamaArchiveBlobRefCounts()[archives.sharedBlob.lastPathComponent] == 1)
+        #expect(vault.listStaleStagingEntries().map(\.jobId) == [staged.lastPathComponent])
+        try vault.removeStagingEntry(jobId: staged.lastPathComponent)
+        #expect(!archives.exists(staged))
+    }
+
+    @Test("An archive stays usable if its index entry can't be deleted")
+    func archiveStaysUsableIfIndexEntryStays() async throws {
+        let archives = try await OllamaArchives(options: testOptions)
+        defer { archives.sandbox.cleanup() }
+        let vault = archives.vault
+        let fm = FileManager.default
+        try fm.setAttributes([.posixPermissions: 0o555], ofItemAtPath: vault.indexRootURL.path)
+
+        await #expect(throws: (any Error).self) { try await archives.engine.deleteArchive(manifest: archives.deleted) }
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: vault.indexRootURL.path)
+        #expect(vault.listStaleStagingEntries().isEmpty)
+        #expect(try await archives.engine.verifyArchive(manifest: archives.deleted).isHealthy)
+
+        try await archives.engine.deleteArchive(manifest: archives.deleted)
+        #expect(!archives.exists(vault.archiveDirectoryURL(for: archives.deleted)))
+        #expect(vault.listStaleStagingEntries().isEmpty)
+    }
+
     @Test("ComfyUI single-file checkpoint archives and restores to exact original subfolder")
     func comfyUISingleFileRoundtrip() async throws {
         let sandbox = try SyntheticSandbox()

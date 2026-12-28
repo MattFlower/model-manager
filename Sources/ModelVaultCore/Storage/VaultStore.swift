@@ -74,19 +74,33 @@ public enum VaultStoreError: Error, LocalizedError {
     case vaultNotMounted(String)
     case vaultNotWritable(String)
     case invalidManifest(String)
+    case stagingFolderHoldsArchive(folder: String, archiveFolder: String?)
 
     public var errorDescription: String? {
         switch self {
         case .vaultNotMounted(let path): return "Network share vault is not mounted or accessible: \(path)"
         case .vaultNotWritable(let path): return "Network share vault is not writable: \(path)"
         case .invalidManifest(let msg): return "Invalid archive manifest: \(msg)"
+        case .stagingFolderHoldsArchive(let folder, let archiveFolder):
+            let destination = archiveFolder.map(MessageText.singleLine) ?? "its folder in archives"
+            return "\(MessageText.singleLine(folder)) was NOT deleted, because it may hold an archive that is still needed. It was moved there while an archive was being deleted. To use it again, move it to \(destination) on the share."
         }
     }
+}
+
+/// Which archive a folder holds, compared to the one that is expected there.
+enum ArchiveFolderContents {
+    case expectedArchive
+    case anotherArchive
+    /// The folder's manifest is missing or too damaged to tell its archive ID.
+    case unknown
 }
 
 /// Manages the self-describing archive repository layout on the mounted network share.
 public struct VaultStore: Sendable {
     private static let archiveManifestFileName = "archive-manifest.json"
+    /// Comes before the archive ID in the name of a `.staging/` folder that `moveToStaging` created.
+    private static let deletionMarker = "-deleting-"
 
     public let rootURL: URL
 
@@ -199,50 +213,109 @@ public struct VaultStore: Sendable {
     /// a folder is replaced, such as from a backup: `index` can then list the archive that was there before.
     /// Only a folder's own manifest tells which archive it holds, and it may list files that the one in `index` leaves out,
     /// so this reads the manifest of every archive folder. Throws if any manifest, in `index` or in a folder, can't be read.
-    func everyArchive(index: VaultIndexLoadResult) throws -> [VaultArchive] {
+    ///
+    /// A deletion can move an archive that must be kept into `.staging/` for a moment, or leave it there if it's
+    /// interrupted: see `moveToStaging`. `afterFirstPass` lets tests move one in the middle of this.
+    func everyArchive(index: VaultIndexLoadResult, afterFirstPass: () throws -> Void = {}) throws -> [VaultArchive] {
         let listed = try index.everyManifest()
-        let inFolders = try subfolders(of: archivesRootURL.lastPathComponent).flatMap(subfolders).map { folder in
-            (folder: folder, manifest: try readArchiveManifest(inFolder: folder))
-        }
-        let foldersByPath = Dictionary(grouping: inFolders) { $0.folder }
+        // Reading `archives/` both before and after `.staging/` finds an archive that is moved there or back meanwhile.
+        let firstPass = try readArchiveFolders()
+        try afterFirstPass()
+        let staged = try stagingFoldersToKeep().map { (folder: $0, manifest: try readArchiveManifest(inFolder: $0)) }
+        let secondPass = try readArchiveFolders().filter { again in !firstPass.contains { $0 == again } }
+
+        // `place` is the folder that `index` would list for the archive.
+        let inFolders = (firstPass + secondPass).map { (place: $0.folder, folder: $0.folder, manifest: $0.manifest) }
+            + staged.map { (place: $0.manifest.archiveFolderRelativePath, folder: $0.folder, manifest: $0.manifest) }
+        let foldersByPlace = Dictionary(grouping: inFolders) { $0.place }
         let listedIds = Dictionary(grouping: listed, by: \.archiveFolderRelativePath).mapValues { Set($0.map(\.archiveId)) }
 
         return listed.map { manifest in
-            let own = (foldersByPath[manifest.archiveFolderRelativePath] ?? []).map { $0.manifest }
+            let own = (foldersByPlace[manifest.archiveFolderRelativePath] ?? []).map { $0.manifest }
             return VaultArchive(
                 manifest: manifest,
                 differentManifests: own.filter { $0.archiveId == manifest.archiveId && $0 != manifest },
                 unlistedFolder: nil
             )
-        } + inFolders.filter { listedIds[$0.folder]?.contains($0.manifest.archiveId) != true }.map {
+        } + inFolders.filter { listedIds[$0.place]?.contains($0.manifest.archiveId) != true }.map {
             VaultArchive(manifest: $0.manifest, differentManifests: [], unlistedFolder: $0.folder)
+        }
+    }
+
+    /// Every folder in `archives/`, relative to the vault, with its manifest.
+    private func readArchiveFolders() throws -> [(folder: String, manifest: ArchiveManifest)] {
+        try subfolders(of: archivesRootURL.lastPathComponent).flatMap(subfolders).map {
+            (folder: $0, manifest: try readArchiveManifest(inFolder: $0))
         }
     }
 
     /// Whether the folder that `manifest` names is there. Throws if that can't be established, such as because a folder
     /// above it can't be accessed. `fileExists` would say no then, as for a folder that is gone.
     func hasFolder(of manifest: ArchiveManifest) throws -> Bool {
+        try exists(archiveDirectoryURL(for: manifest))
+    }
+
+    private func exists(_ url: URL) throws -> Bool {
         do {
-            _ = try fileStatus(archiveDirectoryURL(for: manifest).path, followLinks: true)
+            _ = try fileStatus(url.path, followLinks: true)
             return true
         } catch POSIXError.ENOENT {
             return false
         }
     }
 
-    /// Whether the folder that `manifest` names now holds a different archive. False if the folder's own manifest is
-    /// missing or too damaged to tell its archive ID, so that such an archive can still be deleted. Throws if the manifest
+    /// Reads the manifest in `folder` to tell whether it holds the archive with the ID `archiveId`. Throws if the manifest
     /// can't be opened, such as because of its permissions, because it may be intact and belong to a different archive.
-    func folderHoldsAnotherArchive(than manifest: ArchiveManifest) throws -> Bool {
+    func contents(of folder: URL, expecting archiveId: String) throws -> ArchiveFolderContents {
         // Only the ID, because a newer version of the app may have written other fields in a way this one can't read.
         struct Identity: Decodable { let archiveId: String }
-        let url = archiveDirectoryURL(for: manifest).appendingPathComponent(Self.archiveManifestFileName)
+        let url = folder.appendingPathComponent(Self.archiveManifestFileName)
         do {
-            return try JSONDecoder().decode(Identity.self, from: Data(contentsOf: url)).archiveId != manifest.archiveId
-        } catch CocoaError.fileReadNoSuchFile {
-            return false
-        } catch is DecodingError {
-            return false
+            let found = try JSONDecoder().decode(Identity.self, from: Data(contentsOf: url)).archiveId
+            return found == archiveId ? .expectedArchive : .anotherArchive
+        } catch CocoaError.fileReadNoSuchFile, is DecodingError {
+            return .unknown
+        }
+    }
+
+    /// Moves the folder of an archive that is being deleted to a unique name in `.staging/`, where no other computer
+    /// replaces it, and returns its new location. It may turn out to hold a different archive, so until `markAsDeleted`,
+    /// its name says that it must be checked before it's deleted, and which archive the deletion was for.
+    func moveToStaging(_ folder: URL, deleting archiveId: String) throws -> URL {
+        try FileManager.default.createDirectory(at: stagingRootURL, withIntermediateDirectories: true)
+        return try rename(folder, toStagingFolder: "\(UUID().uuidString)\(Self.deletionMarker)\(archiveId)")
+    }
+
+    /// Gives a folder from `moveToStaging` a name that says it isn't needed any more, and returns its new location. If
+    /// deleting it is interrupted, `removeStagingEntry` can delete the rest, even once its manifest is gone.
+    func markAsDeleted(_ staged: URL) throws -> URL {
+        try rename(staged, toStagingFolder: "\(UUID().uuidString)-deleted")
+    }
+
+    /// Not `moveItem`: between volumes it copies the folder and then deletes it by its path, whatever it holds by then.
+    private func rename(_ folder: URL, toStagingFolder name: String) throws -> URL {
+        let destination = stagingDirectoryURL(for: name)
+        guard Darwin.rename(folder.path, destination.path) == 0 else {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        return destination
+    }
+
+    /// Whether a `.staging/` folder may hold an archive that is still needed. That is so for one from `moveToStaging`,
+    /// unless it holds the archive that was being deleted and `index/` no longer lists that.
+    private func mustKeepStagingFolder(jobId: String) throws -> Bool {
+        // The share may ignore case, so a name in another case can lead to the same folder.
+        guard let marker = jobId.range(of: Self.deletionMarker, options: .caseInsensitive),
+              UUID(uuidString: String(jobId[..<marker.lowerBound])) != nil else { return false }
+        let deletedId = String(jobId[marker.upperBound...])
+        return try contents(of: stagingDirectoryURL(for: jobId), expecting: deletedId) != .expectedArchive
+            || exists(indexFileURL(for: deletedId))
+    }
+
+    private func stagingFoldersToKeep() throws -> [String] {
+        guard try exists(stagingRootURL) else { return [] }
+        return try subfolders(of: stagingRootURL.lastPathComponent).filter {
+            try mustKeepStagingFolder(jobId: ($0 as NSString).lastPathComponent)
         }
     }
 
@@ -334,7 +407,7 @@ public struct VaultStore: Sendable {
         return counts
     }
 
-    /// Lists unfinished `.staging/<jobId>` directories left over from interrupted transfers.
+    /// Lists unfinished `.staging/<jobId>` directories left over from interrupted transfers and deletions.
     public func listStaleStagingEntries() -> [StaleStagingEntry] {
         let fm = FileManager.default
         guard let entries = try? fm.contentsOfDirectory(
@@ -359,9 +432,16 @@ public struct VaultStore: Sendable {
         return results
     }
 
+    /// Throws, and deletes nothing, if the folder may hold an archive that is still needed: see `moveToStaging`.
     public func removeStagingEntry(jobId: String) throws {
         let url = stagingDirectoryURL(for: jobId)
         if FileManager.default.fileExists(atPath: url.path) {
+            if try mustKeepStagingFolder(jobId: jobId) {
+                let manifest = try? readManifest(at: url.appendingPathComponent(Self.archiveManifestFileName))
+                throw VaultStoreError.stagingFolderHoldsArchive(
+                    folder: "\(stagingRootURL.lastPathComponent)/\(jobId)", archiveFolder: manifest?.archiveFolderRelativePath
+                )
+            }
             try FileManager.default.removeItem(at: url)
         }
     }

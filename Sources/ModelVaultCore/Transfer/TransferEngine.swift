@@ -1631,24 +1631,21 @@ public actor TransferEngine {
     public func deleteArchive(manifest: ArchiveManifest) async throws {
         let fm = FileManager.default
         let indexFile = vault.indexFileURL(for: manifest.archiveId)
-        let archiveDir = vault.archiveDirectoryURL(for: manifest)
-        let removesFolder: Bool
-        do {
-            removesFolder = try vault.hasFolder(of: manifest) && !vault.folderHoldsAnotherArchive(than: manifest)
-        } catch {
-            throw TransferError.archiveNotDeleted(
-                model: manifest.displayName,
-                detail: "\(manifest.archiveFolderRelativePath): \(error.localizedDescription)"
-            )
-        }
+        let stagedFolder = try await moveFolderToStaging(of: manifest)
 
         // Remove index entry first so refcount calculations reflect remaining archives
         let hasIndexEntry = fm.fileExists(atPath: indexFile.path)
         if hasIndexEntry {
-            try fm.removeItem(at: indexFile)
+            do {
+                try fm.removeItem(at: indexFile)
+            } catch {
+                // The archive is still listed, so it has to stay usable.
+                if let stagedFolder { try await moveBack(stagedFolder, of: manifest) }
+                throw error
+            }
         }
-        if removesFolder {
-            try fm.removeItem(at: archiveDir)
+        if let stagedFolder {
+            try fm.removeItem(at: vault.markAsDeleted(stagedFolder))
         }
 
         // For Ollama, garbage-collect NAS blobs no longer referenced by any remaining archive
@@ -1665,7 +1662,7 @@ public actor TransferEngine {
                     }
                 }
             } catch VaultStoreError.vaultNotMounted(let path)
-                where !hasIndexEntry && !removesFolder && !fm.fileExists(atPath: vault.archivesRootURL.path) {
+                where !hasIndexEntry && stagedFolder == nil && !fm.fileExists(atPath: vault.archivesRootURL.path) {
                 // The share wasn't there from the start, so nothing was deleted. Keep the archive in the catalog.
                 throw VaultStoreError.vaultNotMounted(path)
             } catch {
@@ -1684,6 +1681,66 @@ public actor TransferEngine {
             status: "completed",
             detail: auditDetail
         ))
+    }
+
+    /// Moves the folder of an archive that is being deleted into `.staging/`, and returns its new location. Returns nil if
+    /// there is nothing to delete: the folder is gone, or it holds a different archive, which stays.
+    ///
+    /// Another computer can replace the folder at any time, so what it holds is only certain once it has been moved.
+    /// Checking it before that too means that a different archive that is already there is never moved.
+    private func moveFolderToStaging(of manifest: ArchiveManifest) async throws -> URL? {
+        func notDeleted(_ reason: String) -> TransferError {
+            .archiveNotDeleted(
+                model: manifest.displayName, detail: "\(manifest.archiveFolderRelativePath): \(reason)"
+            )
+        }
+        func check<T>(_ body: () throws -> T) throws -> T {
+            do {
+                return try body()
+            } catch {
+                throw notDeleted(error.localizedDescription)
+            }
+        }
+
+        let folder = vault.archiveDirectoryURL(for: manifest)
+        guard try check({ try vault.hasFolder(of: manifest) }) else { return nil }
+        let before = try check { try vault.contents(of: folder, expecting: manifest.archiveId) }
+        guard before != .anotherArchive else { return nil }
+
+        let staged: URL
+        do {
+            try await faultHook.beforeMoveArchiveFolder(from: folder, to: vault.stagingRootURL)
+            staged = try vault.moveToStaging(folder, deleting: manifest.archiveId)
+        } catch {
+            throw TransferError.ioFailure(
+                path: folder.path,
+                underlying: "The archive was NOT deleted, because its folder couldn't be moved. (\(MessageText.singleLine(error.localizedDescription)))"
+            )
+        }
+
+        let after = Result { try check { try vault.contents(of: staged, expecting: manifest.archiveId) } }
+        if case .success(let found) = after, found == .expectedArchive || found == before { return staged }
+        try await moveBack(staged, of: manifest)
+        guard try after.get() == .anotherArchive else {
+            // A different archive may be on its way into the folder, with its manifest still to come.
+            throw notDeleted("The manifest disappeared or was damaged during the deletion.")
+        }
+        return nil
+    }
+
+    /// Moves a folder in `.staging/` that must not be deleted back to where `moveFolderToStaging` took it from.
+    private func moveBack(_ staged: URL, of manifest: ArchiveManifest) async throws {
+        let folder = vault.archiveDirectoryURL(for: manifest)
+        do {
+            try await faultHook.beforeMoveArchiveFolder(from: staged, to: folder)
+            try FileManager.default.moveItem(at: staged, to: folder)
+        } catch {
+            throw TransferError.archiveNotMovedBack(
+                folder: manifest.archiveFolderRelativePath,
+                stagingFolder: "\(vault.stagingRootURL.lastPathComponent)/\(staged.lastPathComponent)",
+                detail: error.localizedDescription
+            )
+        }
     }
 
     // MARK: - Provider-Aware Local Verification & Cleanup
