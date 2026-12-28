@@ -1288,8 +1288,16 @@ struct SharedBlobStoreTests {
         #expect(fm.fileExists(atPath: folderManifest.path))
         #expect(try fixture.vault.loadAllManifests().map(\.archiveId) == [listed.archiveId])
 
-        // Archiving the repo again would replace the listed archive, but has to leave it too.
-        let new = try await fixture.engine.archive(model: models[1], options: fixture.options)
+        // Archiving the repo again would replace the listed archive, but has to leave it too. It succeeds and says so.
+        let warnings = Warnings()
+        let new = try await fixture.engine.archive(model: models[1], options: fixture.options, onWarning: { await warnings.append($0) })
+        let warning = try #require(await warnings.messages.first)
+        #expect(await warnings.messages.count == 1)
+        #expect(warning.contains("in \(listed.archiveFolderRelativePath). Reason: \(try #require(error).localizedDescription)"))
+        let audits = try await fixture.database.fetchAuditLog()
+        #expect(audits.filter { $0.action == "delete_archive" }.map(\.status) == ["failed"])
+        #expect(audits.first { $0.action == "delete_archive" }?.detail == warning)
+        #expect(audits.first { $0.action == "archive" }?.status == "completed")
         #expect(!fm.fileExists(atPath: models[1].fullPath))
         #expect(fixture.storeBlobExists)
         #expect(Set(try fixture.vault.loadAllManifests().map(\.archiveId)) == [listed.archiveId, new.archiveId])
@@ -1338,6 +1346,42 @@ struct SharedBlobStoreTests {
         try await fixture.engine.deleteArchive(manifest: archive)
         #expect(try fixture.vault.loadAllManifests().isEmpty)
         #expect(try await fixture.database.fetchAllManifests().isEmpty)
+    }
+
+    @Test("Archiving again warns about an older archive whose files can't be deleted, even if it then can't free the local copy")
+    func olderArchiveFilesThatCannotBeDeletedAreReported() async throws {
+        let fixture = try Fixture(repos: ["Solo"])
+        let fm = FileManager.default
+        defer { fixture.sandbox.cleanup() }
+        let model = try #require(await fixture.scan().models.first)
+        // The folder's name is from the share. Its line breaks must not look like the start of another message.
+        let older = try fixture.archiveLinksOnly(model, folder: "archives/huggingface/old\n\nOther: failed")
+        let folder = fixture.vault.archiveDirectoryURL(for: older)
+        try fm.setAttributes([.posixPermissions: 0o555], ofItemAtPath: folder.path)
+        defer { try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: folder.path) }
+
+        let warnings = Warnings()
+        let addedFile = URL(fileURLWithPath: model.fullPath).appendingPathComponent("snapshots/rev1/added.json")
+        var refused = false
+        do {
+            _ = try await fixture.engine.archive(model: model, options: fixture.options, onWarning: {
+                await warnings.append($0)
+                try? Data("{}".utf8).write(to: addedFile)
+            })
+        } catch TransferError.localContentChanged {
+            refused = true
+        }
+        #expect(refused)
+        #expect(try fixture.snapshotContents("Solo") == Self.weights)
+
+        #expect(fm.fileExists(atPath: folder.appendingPathComponent("archive-manifest.json").path))
+        let warning = try #require(await warnings.messages.first)
+        #expect(await warnings.messages.count == 1)
+        #expect(warning.contains(#"in archives/huggingface/old\n\nOther: failed. Reason: "#))
+        #expect(warning.rangeOfCharacter(from: .newlines) == nil)
+        let audits = try await fixture.database.fetchAuditLog()
+        #expect(audits.first { $0.action == "delete_archive" }?.detail == warning)
+        #expect(Set(audits.map { "\($0.action) \($0.status)" }) == ["delete_archive failed", "archive failed"])
     }
 
     @Test("Deleting or replacing an outdated archive keeps another archive in its folder that this version can't fully read", arguments: [false, true])

@@ -643,11 +643,14 @@ public actor TransferEngine {
     // MARK: - Archive Transaction
 
     /// Archives a single local model to the NAS with full SHA-256 verification and atomic commit before local cleanup.
+    /// `onWarning` gets a message for the user about each older archive of the model that couldn't be deleted. The new
+    /// archive is saved by then, even if this throws later.
     public func archive(
         model: LocalModel,
         options: TransferOptions = TransferOptions(),
         jobId explicitJobId: String? = nil,
-        onProgress: (@Sendable (TransferProgress) -> Void)? = nil
+        onProgress: (@Sendable (TransferProgress) -> Void)? = nil,
+        onWarning: (@Sendable (String) async -> Void)? = nil
     ) async throws -> ArchiveManifest {
         let jobId = explicitJobId ?? Self.resumeJobId(for: model)
         sleepAssertion.acquire(reason: "ModelVault archiving \(model.displayName)")
@@ -1106,7 +1109,23 @@ public actor TransferEngine {
             // Safely supersede any older archive for the same modelKey now that the new archive is committed (F4)
             if let existingManifests = try? vault.loadAllManifests() {
                 for older in existingManifests where older.modelKey == manifest.modelKey && older.archiveId != manifest.archiveId {
-                    try? await deleteArchive(manifest: older)
+                    do {
+                        try await deleteArchive(manifest: older)
+                    } catch {
+                        // The new archive is safe, so this isn't a failure. But the app shows only the newest archive of a
+                        // model, so nobody would find out about the older one.
+                        let warning = Self.olderArchiveWarning(model: model, older: older, error: error)
+                        try? await database.appendAudit(AuditRecord(
+                            action: "delete_archive",
+                            modelName: older.displayName,
+                            providerId: older.providerId.rawValue,
+                            bytesTransferred: 0,
+                            bytesReclaimed: 0,
+                            status: "failed",
+                            detail: warning
+                        ))
+                        await onWarning?(warning)
+                    }
                 }
             }
 
@@ -1170,6 +1189,13 @@ public actor TransferEngine {
             emit(phase: .failed, message: error.localizedDescription)
             throw error
         }
+    }
+
+    private static func olderArchiveWarning(model: LocalModel, older: ArchiveManifest, error: any Error) -> String {
+        // A `TransferError` escapes the names in its message already.
+        let reason = error is TransferError ? error.localizedDescription : MessageText.singleLine(error.localizedDescription)
+        return "The new archive of \(MessageText.singleLine(model.displayName)) was saved, but its older archive couldn't be deleted completely. "
+            + "It may still use space on the share, in \(MessageText.singleLine(older.archiveFolderRelativePath)). Reason: \(reason)"
     }
 
     // MARK: - Restore Transaction

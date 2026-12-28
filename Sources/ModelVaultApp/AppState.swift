@@ -497,6 +497,7 @@ public final class AppState {
         activeTransferTask = Task {
             var succeeded = 0
             var failedMessages: [String] = []
+            var warnings: [String] = []
 
             for (index, entry) in entries.enumerated() {
                 if Task.isCancelled { break }
@@ -507,11 +508,13 @@ public final class AppState {
                     case .archive:
                         guard let local = entry.local else { continue }
                         let resumeId = TransferEngine.resumeJobId(for: local)
-                        _ = try await engine.archive(model: local, options: options, jobId: resumeId) { progress in
+                        _ = try await engine.archive(model: local, options: options, jobId: resumeId, onProgress: { progress in
                             Task { @MainActor in
                                 self.activeProgress = progress
                             }
-                        }
+                        }, onWarning: { @MainActor warning in
+                            warnings.append(warning)
+                        })
                         succeeded += 1
                     case .restore:
                         guard let manifest = entry.archive else { continue }
@@ -541,9 +544,11 @@ public final class AppState {
             transferringEntryIDs.removeAll()
             await refreshAll()
 
-            if !failedMessages.isEmpty {
-                errorAlertMessage = failedMessages.joined(separator: "\n\n")
-            } else if succeeded > 0 {
+            let alertMessages = failedMessages + warnings
+            if !alertMessages.isEmpty {
+                errorAlertMessage = alertMessages.joined(separator: "\n\n")
+            }
+            if failedMessages.isEmpty, succeeded > 0 {
                 let verb = request.direction == .archive ? "Archived" : "Restored"
                 bannerMessage = "\(verb) \(succeeded) model(s) safely."
             }

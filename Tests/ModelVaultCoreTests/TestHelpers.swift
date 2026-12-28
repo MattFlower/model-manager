@@ -158,6 +158,13 @@ struct SyntheticSandbox {
     }
 }
 
+/// Collects what `TransferEngine.archive` warns about.
+actor Warnings {
+    private(set) var messages: [String] = []
+
+    func append(_ message: String) { messages.append(message) }
+}
+
 /// Stands in for the macOS Trash: a folder in the sandbox that remembers where each item came from.
 final class FakeTrash: @unchecked Sendable {
     private let lock = NSLock()
