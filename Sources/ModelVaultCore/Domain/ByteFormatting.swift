@@ -153,6 +153,20 @@ public enum PathHelpers {
         return nil
     }
 
+    /// The parts of `path` between its slashes, leaving out empty ones. A name can start with a combining accent, which is one
+    /// `Character` with the slash before it, so splitting the string itself would miss that slash.
+    static func components(_ path: String) -> [Substring] {
+        path.unicodeScalars.split(separator: "/").map(Substring.init)
+    }
+
+    /// The components of the absolute path `path` without `.`, `..` and repeated slashes. Doesn't look at the disk, so if a
+    /// link comes before a `..`, this isn't where the path leads. `standardizedFileURL` follows such a link if it can.
+    static func componentsResolvedByName(_ path: String) -> [Substring] {
+        components(path).reduce(into: []) { parts, part in
+            if part == ".." { _ = parts.popLast() } else if part != "." { parts.append(part) }
+        }
+    }
+
     /// The folder at `url` with every link in its path followed, spelled as `FileManager` spells the folders of the files it
     /// lists. Files that are found by listing a folder and files that aren't then have comparable paths. Returns `url` if
     /// there is nothing there.

@@ -218,7 +218,7 @@ public struct VaultStore: Sendable {
     /// A deletion can move an archive that must be kept into `.staging/` for a moment, or leave it there if it's
     /// interrupted: see `moveToStaging`. `afterFirstPass` lets tests move one in the middle of this.
     func everyArchive(index: VaultIndexLoadResult, afterFirstPass: () throws -> Void = {}) throws -> [VaultArchive] {
-        let listed = try index.everyManifest()
+        let listed = try index.everyManifest().map { (place: place(of: $0.archiveFolderRelativePath), manifest: $0) }
         // Reading `archives/` both before and after `.staging/` finds an archive that is moved there or back meanwhile.
         let firstPass = try readArchiveFolders()
         try afterFirstPass()
@@ -227,20 +227,18 @@ public struct VaultStore: Sendable {
 
         // `place` is the folder that `index` would list for the archive.
         let inFolders = (firstPass + secondPass).map { (place: resolvedPath($0.folder), folder: $0.folder, manifest: $0.manifest) }
-            + staged.map { (place: resolvedPath($0.manifest.archiveFolderRelativePath), folder: $0.folder, manifest: $0.manifest) }
+            + staged.map { (place: place(of: $0.manifest.archiveFolderRelativePath), folder: $0.folder, manifest: $0.manifest) }
         let foldersByPlace = Dictionary(grouping: inFolders) { $0.place }
-        let listedIds = Dictionary(grouping: listed) { resolvedPath($0.archiveFolderRelativePath) }
-            .mapValues { Set($0.map(\.archiveId)) }
+        let listedIds = Dictionary(grouping: listed) { $0.place }.mapValues { Set($0.map(\.manifest.archiveId)) }
 
-        return listed.map { manifest in
-            let place = resolvedPath(manifest.archiveFolderRelativePath)
+        return listed.map { place, manifest in
             let own = (foldersByPlace[place] ?? []).map { $0.manifest }
             let resolved = manifest.withArchiveFolder(place)
             return VaultArchive(
                 manifest: manifest,
                 differentManifests: own.filter {
                     $0.archiveId == manifest.archiveId
-                        && $0.withArchiveFolder(resolvedPath($0.archiveFolderRelativePath)) != resolved
+                        && $0.withArchiveFolder(self.place(of: $0.archiveFolderRelativePath)) != resolved
                 },
                 unlistedFolder: nil
             )
@@ -249,11 +247,26 @@ public struct VaultStore: Sendable {
         }
     }
 
+    /// The path to compare for `folder`, which a manifest gives as its archive's folder: `resolvedPath`, if `folder` leads
+    /// there. With `..` it may not, because the file system can't go through a folder that doesn't exist, and goes to the
+    /// parent of the folder that a link leads to. Replacing or deleting the archive then leaves the folder at `resolvedPath`
+    /// where it is, so that isn't the one `folder` names, and this returns `folder` itself, which no other path matches.
+    private func place(of folder: String) -> String {
+        let parts = PathHelpers.components(folder)
+        guard let last = parts.lastIndex(of: "..") else { return resolvedPath(folder) }
+        // The rest leads to the same place from there. The archive's own folder may be in `.staging/` now.
+        let start = parts[...last].joined(separator: "/")
+        func identity(_ path: String) -> FileIdentity? { (try? fileStatus(path, followLinks: true)).map(FileIdentity.init) }
+        guard let reached = identity(rootURL.appendingPathComponent(start, isDirectory: true).path),
+              reached == identity(resolvedPath(start)) else { return folder }
+        return resolvedPath(folder)
+    }
+
     /// The full path of `folder`, which is relative to the vault, without `.`, `..` and repeated slashes. A manifest that
     /// was edited by hand or by another tool can spell the path of its folder with those. Only for comparing paths: `..`
-    /// is resolved by name, because the folder may not exist.
+    /// is resolved by name, so this may be a different folder. See `place`.
     private func resolvedPath(_ folder: String) -> String {
-        rootURL.appendingPathComponent(folder, isDirectory: true).standardizedFileURL.path
+        "/" + PathHelpers.componentsResolvedByName("\(rootURL.path)/\(folder)").joined(separator: "/")
     }
 
     /// Every folder in `archives/`, relative to the vault, with its manifest.
