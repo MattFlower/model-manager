@@ -19,8 +19,12 @@ public enum MessageText {
     /// look like the start of another model's failure.
     public static func failure(of modelName: String, error: any Error) -> String {
         // Names in the error may be escaped already, so its backslashes stay as they are.
-        let reason = escape(error.localizedDescription) { CharacterSet.newlines.contains($0) }
-        return "\(singleLine(modelName)): \(reason)"
+        "\(singleLine(modelName)): \(escapingLineBreaks(in: error.localizedDescription))"
+    }
+
+    /// Puts text on one line that may already hold escaped names. Unlike `singleLine`, it leaves backslashes as they are.
+    static func escapingLineBreaks(in text: String) -> String {
+        escape(text) { CharacterSet.newlines.contains($0) }
     }
 
     private static func escape(_ text: String, where needsEscape: (Unicode.Scalar) -> Bool) -> String {
