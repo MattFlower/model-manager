@@ -1591,7 +1591,8 @@ public actor TransferEngine {
         return reclaimed
     }
 
-    /// Deletes an archived model from the NAS (safely refcounting Ollama shared blobs on the NAS!).
+    /// Deletes an archived model from the NAS (safely refcounting Ollama shared blobs on the NAS!). Its Ollama blobs all
+    /// stay if any other archive can't be read, because that one might need them.
     /// If its folder now holds a different archive, that folder stays. If the folder has a manifest that can't be opened,
     /// it might hold a different archive, so nothing is deleted.
     public func deleteArchive(manifest: ArchiveManifest) async throws {
@@ -1609,7 +1610,8 @@ public actor TransferEngine {
         }
 
         // Remove index entry first so refcount calculations reflect remaining archives
-        if fm.fileExists(atPath: indexFile.path) {
+        let hasIndexEntry = fm.fileExists(atPath: indexFile.path)
+        if hasIndexEntry {
             try fm.removeItem(at: indexFile)
         }
         if removesFolder {
@@ -1617,15 +1619,25 @@ public actor TransferEngine {
         }
 
         // For Ollama, garbage-collect NAS blobs no longer referenced by any remaining archive
+        var auditDetail = "Removed archive \(manifest.archiveId.prefix(8)) from share"
         if manifest.providerId == .ollama {
-            let remainingRefs = try vault.ollamaArchiveBlobRefCounts()
-            for digest in Set(manifest.ollamaBlobDigests) {
-                if (remainingRefs[digest] ?? 0) == 0 {
-                    let blobURL = vault.ollamaBlobURL(for: digest)
-                    if fm.fileExists(atPath: blobURL.path) {
-                        try? fm.removeItem(at: blobURL)
+            do {
+                let remainingRefs = try vault.ollamaArchiveBlobRefCounts()
+                for digest in Set(manifest.ollamaBlobDigests) {
+                    if (remainingRefs[digest] ?? 0) == 0 {
+                        let blobURL = vault.ollamaBlobURL(for: digest)
+                        if fm.fileExists(atPath: blobURL.path) {
+                            try? fm.removeItem(at: blobURL)
+                        }
                     }
                 }
+            } catch VaultStoreError.vaultNotMounted(let path)
+                where !hasIndexEntry && !removesFolder && !fm.fileExists(atPath: vault.archivesRootURL.path) {
+                // The share wasn't there from the start, so nothing was deleted. Keep the archive in the catalog.
+                throw VaultStoreError.vaultNotMounted(path)
+            } catch {
+                // The archive itself is already gone, so finish deleting it.
+                auditDetail += ". Its files in ollama-blobs/ were kept, because not every archive on the share can be read and one of them might need them. (\(Self.singleLine(error.localizedDescription)))"
             }
         }
 
@@ -1637,7 +1649,7 @@ public actor TransferEngine {
             bytesTransferred: 0,
             bytesReclaimed: 0,
             status: "completed",
-            detail: "Removed archive \(manifest.archiveId.prefix(8)) from share"
+            detail: auditDetail
         ))
     }
 

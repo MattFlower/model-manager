@@ -288,9 +288,10 @@ public struct VaultStore: Sendable {
         }
     }
 
-    /// Computes Ollama blob refcounts across all manifests in the vault (so deleting one archived tag won't remove shared blobs).
+    /// Computes Ollama blob refcounts across all archives in the vault, whether or not `index/` lists them (so deleting one
+    /// archived tag won't remove shared blobs). Throws if any archive can't be read, because it might need any blob.
     public func ollamaArchiveBlobRefCounts() throws -> [String: Int] {
-        let manifests = try loadAllManifests()
+        let manifests = try loadEveryManifest()
         var counts: [String: Int] = [:]
         for m in manifests where m.providerId == .ollama {
             for digest in Set(m.ollamaBlobDigests) {
