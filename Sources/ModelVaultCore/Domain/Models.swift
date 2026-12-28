@@ -511,7 +511,8 @@ public struct ScanResult: Sendable {
     public let roots: [DiscoveredRoot]
     public let installStatuses: [ProviderID: AppInstallStatus]
     /// How many models and other hard links use each shared file, keyed by absolute path (or by
-    /// `ModelFileRecord.hardLinkID`, if the file has several names).
+    /// `ModelFileRecord.hardLinkID`, if the file has several names). Also has how many models use each name of a file in a
+    /// store that models share, under other keys that only `ProviderRegistry.computeBatchReclaimableBytes` needs.
     public let sharedBlobRefCounts: [String: Int]
     public let scannedAt: Date
     public let warnings: [SafetyWarning]
