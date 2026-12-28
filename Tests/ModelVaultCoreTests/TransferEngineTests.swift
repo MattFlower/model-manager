@@ -809,6 +809,35 @@ struct TransferEngineTests {
         #expect(vault.listStaleStagingEntries().isEmpty)
     }
 
+    @Test("An interrupted deletion isn't finished while a file in the index, whatever its name, may list the archive")
+    func archiveListedUnderAnotherFileNameIsKept() async throws {
+        let archives = try await OllamaArchives(options: testOptions)
+        defer { archives.sandbox.cleanup() }
+        let fm = FileManager.default
+        let vault = archives.vault
+        let archiveId = archives.deleted.archiveId
+        let staged = try vault.moveToStaging(vault.archiveDirectoryURL(for: archives.deleted), deleting: archiveId)
+        let renamed = vault.indexRootURL.appendingPathComponent("recovered.json")
+        try fm.moveItem(at: vault.indexFileURL(for: archiveId), to: renamed)
+        #expect(try vault.loadAllManifests().contains { $0.archiveId == archiveId })
+
+        func expectKept() {
+            vault.retryUnfinishedDeletions()
+            #expect(vault.listStaleStagingEntries().map(\.isDeletedArchive) == [false])
+            #expect(throws: VaultStoreError.self) { try vault.removeStagingEntry(jobId: staged.lastPathComponent) }
+            #expect(archives.exists(staged.appendingPathComponent("payload")))
+        }
+        expectKept()
+
+        // A file that can't be read might list it.
+        try Data("{".utf8).write(to: renamed)
+        expectKept()
+
+        try fm.removeItem(at: renamed)
+        vault.retryUnfinishedDeletions()
+        #expect(vault.listStaleStagingEntries().isEmpty)
+    }
+
     @Test("A folder in .staging counts as deleted by another computer only while the share is connected")
     func disconnectedShareIsNotADeletion() async throws {
         let archives = try await OllamaArchives(options: testOptions)
