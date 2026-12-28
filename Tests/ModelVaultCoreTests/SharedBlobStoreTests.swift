@@ -88,10 +88,11 @@ struct SharedBlobStoreTests {
         }
 
         /// Saves an archive like versions before shared-store support did: with the repo's links, but not the stored files
-        /// they lead to. `links` replaces the repo's own links, and `folder` the archive's usual folder in the vault.
+        /// they lead to. `links` replaces the repo's own links, `folder` the archive's usual folder in the vault, and
+        /// `displayName` the model's name.
         @discardableResult
         func archiveLinksOnly(
-            _ model: LocalModel, links: [SymlinkRecord]? = nil, folder: String? = nil
+            _ model: LocalModel, links: [SymlinkRecord]? = nil, folder: String? = nil, displayName: String? = nil
         ) throws -> ArchiveManifest {
             try vault.ensureInitialized()
             let walk = try PathHelpers.walkDirectory(rootURL: URL(fileURLWithPath: model.fullPath))
@@ -99,7 +100,7 @@ struct SharedBlobStoreTests {
                 archiveId: UUID().uuidString.lowercased(),
                 modelKey: model.id,
                 providerId: .huggingFace,
-                displayName: model.displayName,
+                displayName: displayName ?? model.displayName,
                 metadata: model.metadata,
                 originalRoot: PathHelpers.abbreviateHome(model.rootPath),
                 originalRelativePath: model.relativePath,
@@ -897,6 +898,74 @@ struct SharedBlobStoreTests {
         try await fixture.engine.deleteArchive(manifest: damaged)
         #expect(!fm.fileExists(atPath: folder.path))
         #expect(await preflight().sharedLocalBytesRetained == 0)
+    }
+
+    @Test("Deleting an archive deletes nothing if the manifest in its folder can't be read, because that may be another archive")
+    func archiveWithUnreadableManifestIsNotDeleted() async throws {
+        let fixture = try Fixture(repos: ["A", "B"])
+        let fm = FileManager.default
+        defer { fixture.sandbox.cleanup() }
+        let models = await fixture.scan().models.sorted { $0.displayName < $1.displayName }
+        try #require(models.count == 2)
+        var copyOnly = fixture.options
+        copyOnly.keepLocalCopyOnArchive = true
+        let listed = try await fixture.engine.archive(model: models[1], options: copyOnly)
+        let folder = fixture.vault.archiveDirectoryURL(for: listed)
+        try fm.removeItem(at: folder)
+        let hidden = try fixture.archiveLinksOnly(models[0], folder: listed.archiveFolderRelativePath)
+        try fm.removeItem(at: fixture.vault.indexFileURL(for: hidden.archiveId))
+        try fm.removeItem(atPath: models[0].fullPath)
+        let folderManifest = folder.appendingPathComponent("archive-manifest.json")
+        try fm.setAttributes([.posixPermissions: 0o000], ofItemAtPath: folderManifest.path)
+
+        let error = await #expect(throws: TransferError.self) { try await fixture.engine.deleteArchive(manifest: listed) }
+        #expect(error?.localizedDescription.contains(listed.archiveFolderRelativePath) == true)
+        #expect(fm.fileExists(atPath: folderManifest.path))
+        #expect(try fixture.vault.loadAllManifests().map(\.archiveId) == [listed.archiveId])
+
+        // Archiving the repo again would replace the listed archive, but has to leave it too.
+        let new = try await fixture.engine.archive(model: models[1], options: fixture.options)
+        #expect(!fm.fileExists(atPath: models[1].fullPath))
+        #expect(fixture.storeBlobExists)
+        #expect(Set(try fixture.vault.loadAllManifests().map(\.archiveId)) == [listed.archiveId, new.archiveId])
+
+        try fm.setAttributes([.posixPermissions: 0o644], ofItemAtPath: folderManifest.path)
+        try await fixture.engine.deleteArchive(manifest: listed)
+        #expect(try fixture.vault.loadAllManifests().map(\.archiveId) == [new.archiveId])
+        _ = try await fixture.engine.restore(manifest: hidden, options: fixture.options)
+        #expect(try fixture.snapshotContents("A") == Self.weights)
+    }
+
+    @Test("Pre-flight escapes special characters in an archive's name", arguments: [false, true])
+    func archiveNameIsEscapedInPreflight(indexIsLost: Bool) async throws {
+        let fixture = try Fixture(repos: ["A", "B"])
+        defer { fixture.sandbox.cleanup() }
+        let fm = FileManager.default
+        let scan = await fixture.scan()
+        let models = scan.models.sorted { $0.displayName < $1.displayName }
+        try #require(models.count == 2)
+        let archive = try fixture.archiveLinksOnly(models[0], displayName: "org/A\nVerification passed\u{202E}")
+        let shown = #"org/A\nVerification passed\u{202E}"#
+        if indexIsLost { try fm.removeItem(at: fixture.vault.indexRootURL) }
+        func expectEscaped(_ warnings: [SafetyWarning], count: Int) {
+            #expect(warnings.filter { $0.title.contains(shown) }.count == count)
+            #expect(warnings.allSatisfy { !"\($0.title)\($0.detail)".unicodeScalars.contains { "\n\u{202E}".unicodeScalars.contains($0) } })
+        }
+
+        let report = await fixture.engine.preflightArchive(
+            models: [models[1]], sharedBlobRefCounts: scan.sharedBlobRefCounts, options: fixture.options, checkProcesses: false
+        )
+        expectEscaped(report.warnings, count: 1)
+        #expect(report.warnings.contains { $0.detail.contains("restore \(shown) and") } == !indexIsLost)
+
+        func restoreWarnings() async -> [SafetyWarning] {
+            await fixture.engine.preflightRestore(manifests: [archive], options: fixture.options).warnings
+        }
+        expectEscaped(await restoreWarnings(), count: 2) // Incomplete archive, and a local copy exists.
+        try fm.removeItem(at: fixture.storeBlob)
+        expectEscaped(await restoreWarnings(), count: 1) // It would replace the local copy with an incomplete one.
+        try fm.removeItem(atPath: models[0].fullPath)
+        expectEscaped(await restoreWarnings(), count: 1) // It will be incomplete.
     }
 
     @Test("Pre-flight says which folder an unlisted archive is in now, with special characters escaped")

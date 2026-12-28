@@ -224,6 +224,7 @@ public enum TransferError: Error, LocalizedError {
     case localContentChanged(model: String, detail: String)
     case archiveIncomplete(model: String)
     case linkedFileMissing(model: String, path: String)
+    case archiveNotDeleted(model: String, detail: String)
     case ioFailure(path: String, underlying: String)
     case cancelled
 
@@ -254,6 +255,8 @@ public enum TransferError: Error, LocalizedError {
                 scalar == "\\" || CharacterSet.newlines.contains(scalar) ? scalar.escaped(asASCII: true) : String(scalar)
             }.joined()
             return "The archive of \(model) holds only a link to \(path), which is not on this Mac, so the restored model wouldn't work. Local copy was NOT touched."
+        case .archiveNotDeleted(let model, let detail):
+            return "The archive of \(model) was NOT deleted from the share. The manifest in its folder can't be read, so the folder might now hold a different archive. (\(detail))"
         case .ioFailure(let path, let underlying):
             return "I/O error on \(path): \(underlying)"
         case .cancelled:

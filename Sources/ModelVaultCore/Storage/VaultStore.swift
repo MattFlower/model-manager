@@ -198,10 +198,17 @@ public struct VaultStore: Sendable {
     }
 
     /// Whether the folder that `manifest` names now holds a different archive. False if the folder's own manifest is
-    /// missing or damaged.
-    func folderHoldsAnotherArchive(than manifest: ArchiveManifest) -> Bool {
-        guard let current = try? readArchiveManifest(inFolder: manifest.archiveFolderRelativePath) else { return false }
-        return current.archiveId != manifest.archiveId
+    /// missing or damaged, so that such an archive can still be deleted. Throws if the manifest can't be read for another
+    /// reason, such as its permissions, because it may be intact and belong to a different archive.
+    func folderHoldsAnotherArchive(than manifest: ArchiveManifest) throws -> Bool {
+        let url = archiveDirectoryURL(for: manifest).appendingPathComponent(Self.archiveManifestFileName)
+        do {
+            return try readManifest(at: url).archiveId != manifest.archiveId
+        } catch CocoaError.fileReadNoSuchFile {
+            return false
+        } catch is DecodingError {
+            return false
+        }
     }
 
     /// Reads the manifest that an archive folder holds. `folder` is relative to the vault.
