@@ -606,6 +606,30 @@ struct SharedBlobStoreTests {
         #expect(fixture.storeBlobExists)
     }
 
+    @Test("A listed link that can't lead to any file doesn't keep the stored one", arguments: [
+        (link: "etag", target: "etag", listed: "etag"), // Points to itself.
+        (link: "etag", target: "../../version.txt/etag", listed: "etag"), // Goes through a regular file.
+        (link: "folder", target: "folder", listed: "folder/etag"), // Is in a folder that points to itself.
+    ])
+    func unusableListedLinkIsStale(link: String, target: String, listed: String) async throws {
+        let fixture = try Fixture(repos: ["A"])
+        defer { fixture.sandbox.cleanup() }
+        let fm = FileManager.default
+        let blobs = "models--org--Broken/blobs"
+        let blobsURL = fixture.hub.appendingPathComponent(blobs)
+        try fm.createDirectory(at: blobsURL, withIntermediateDirectories: true)
+        try Data("1".utf8).write(to: fixture.hub.appendingPathComponent("version.txt"))
+        try fm.createSymbolicLink(atPath: blobsURL.appendingPathComponent(link).path, withDestinationPath: target)
+        let entries = try String(contentsOf: fixture.refs, encoding: .utf8)
+        try Data((entries + "\(blobs)/\(listed)\n").utf8).write(to: fixture.refs)
+
+        let model = try #require(await fixture.scan().models.first { $0.displayName == "org/A" })
+        #expect(model.sharedBytes == 0)
+        #expect(model.reclaimableBytes == model.allocatedBytes)
+        #expect(try await fixture.freeLocalCopy(of: model) == model.allocatedBytes)
+        #expect(!fixture.storeBlobExists)
+    }
+
     @Test("A repo missing from .refs still keeps the stored file", arguments: ["models--org--B", "datasets--org--B"])
     func unlistedRepoKeepsBlob(folder: String) async throws {
         let fixture = try Fixture(repos: ["A", "B"])

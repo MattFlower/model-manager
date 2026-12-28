@@ -266,19 +266,20 @@ enum HuggingFaceSharedBlobStore {
         var live: Set<String> = []
         for entry in entries {
             // A listed path counts if it is a symlink that leads to this very file, however the link is spelled.
-            // A path that is gone, or leads to another file, is a stale entry. A link that is there but can't be
-            // followed (it may have gone through a repo that was just removed) means we can't tell.
+            // A path that is gone, or leads to another file, is a stale entry. So is a link that can't lead to any
+            // file, because it loops or goes through a regular file. A link whose target is missing means we can't
+            // tell: it may have gone through a repo that was just removed.
             let path = hubURL.appendingPathComponent(entry).path
-            let link: stat
+            let target: stat
             do {
-                link = try fileStatus(path, followLinks: false)
-            } catch let error as POSIXError where error.code == .ENOENT || error.code == .ENOTDIR {
+                guard let link = try reachableFileStatus(path, followLinks: false),
+                      link.st_mode & S_IFMT == S_IFLNK else { continue }
+                target = try fileStatus(path, followLinks: true)
+            } catch let error as POSIXError where error.code == .ELOOP || error.code == .ENOTDIR {
                 continue
             } catch {
                 return nil
             }
-            guard link.st_mode & S_IFMT == S_IFLNK else { continue }
-            guard let target = try? fileStatus(path, followLinks: true) else { return nil }
             if target.st_dev == blob.st_dev, target.st_ino == blob.st_ino {
                 live.insert(entry)
             }
