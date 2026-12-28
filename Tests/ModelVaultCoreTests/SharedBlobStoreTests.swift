@@ -138,8 +138,7 @@ struct SharedBlobStoreTests {
         }
 
         /// Adds another file to the store and makes the blob link of `repo` lead to it. Returns the file and the link's target.
-        func addStoredFile(usedOnlyBy repo: String) throws -> (file: URL, target: String) {
-            let hash = String(xetHash.reversed())
+        func addStoredFile(usedOnlyBy repo: String, hash: String = String(xetHash.reversed())) throws -> (file: URL, target: String) {
             let file = hub.appendingPathComponent("blobs/\(hash.prefix(2))/\(hash)")
             let target = "../../blobs/\(hash.prefix(2))/\(hash)"
             let link = "models--org--\(repo)/blobs/\(SyntheticSandbox.sha256Hex(weights))"
@@ -1680,6 +1679,12 @@ struct SharedBlobStoreTests {
         let inFolder = try known.archives.get().map(\.manifest)
         #expect(try listedTwice.archives.get().map(\.differentManifests) == [inFolder, inFolder])
 
+        // The manifest in one folder says nothing about another folder with the same archive ID.
+        let copy = withoutLinks.withArchiveFolder("archives/huggingface/copy")
+        let withCopy = known.updated(withIndex: [withoutLinks, copy], of: fixture.vault)
+        #expect(try withCopy.archives.get().map(\.differentManifests.count) == [1, 0])
+        #expect(try withCopy.updated(withIndex: [copy], of: fixture.vault).archives.get().map(\.differentManifests.count) == [0])
+
         // Swift sees these two targets as equal, but they can be different files.
         let spellings = try ["/caf\u{E9}", "/cafe\u{301}"].map { try withLinks(to: [$0]) }
         let bothSpellings = KnownArchives(archives: .success([
@@ -1711,6 +1716,89 @@ struct SharedBlobStoreTests {
         #expect(!fixture.storeBlobExists)
     }
 
+    @Test("Stored files are freed if one old archive needs a file of a model whose old archive needs another's", arguments: [
+        ["A", "B", "C"], ["C", "B", "A"], ["B", "C", "A"],
+    ])
+    func chainOfReplacedArchives(order: [String]) async throws {
+        let fixture = try Fixture(repos: ["A", "B", "C"])
+        defer { fixture.sandbox.cleanup() }
+        let (thirdBlob, thirdTarget) = try fixture.addStoredFile(usedOnlyBy: "C")
+        let (secondBlob, _) = try fixture.addStoredFile(usedOnlyBy: "B", hash: String(repeating: "d4", count: 32))
+        try fixture.list("A")
+        let scan = await fixture.scan()
+        let models = try select(["A", "B"], from: scan)
+        let link = "blobs/\(Self.etag)"
+        // Only B, A, C works.
+        try fixture.archiveLinksOnly(models[0], links: [SymlinkRecord(linkPath: link, target: thirdTarget)])
+        try fixture.archiveLinksOnly(models[1], links: [SymlinkRecord(linkPath: link, target: "../../blobs/c3/\(Self.xetHash)")])
+
+        let selected = try select(order, from: scan)
+        #expect(reclaimable(selected, in: scan, by: fixture.knownArchives()) == scan.totalLocalAllocatedBytes)
+        let (promised, freed) = try await archiveAll(selected, in: fixture)
+        #expect(promised == scan.totalLocalAllocatedBytes)
+        #expect(freed == promised)
+        for blob in [fixture.storeBlob, secondBlob, thirdBlob] { #expect(!FileManager.default.fileExists(atPath: blob.path)) }
+    }
+
+    @Test("An index entry whose path changed only in case is for the same archive only if the share ignores case", arguments: [false, true], [false, true])
+    func indexEntryInAnotherCase(isCaseSensitive: Bool, isStaged: Bool) async throws {
+        let fixture = try Fixture(repos: ["A"])
+        defer { fixture.sandbox.cleanup() }
+        let volume = isCaseSensitive ? try CaseSensitiveVolume() : nil
+        defer { volume?.cleanup() }
+        let manifest = try fixture.archiveLinksOnly(try #require(await fixture.scan().models.first))
+        // The manifest in the folder has links that the index leaves out.
+        try setJSONField("symlinks", to: [Any](), in: fixture.vault.indexFileURL(for: manifest.archiveId))
+        let folder = manifest.archiveFolderRelativePath, inCapitals = folder.uppercased()
+        var vault = fixture.vault
+        if let volume {
+            vault = VaultStore(rootURL: volume.url.appendingPathComponent("ModelVault"))
+            let fm = FileManager.default
+            try fm.copyItem(at: fixture.vault.rootURL, to: vault.rootURL)
+            let other = vault.rootURL.appendingPathComponent(inCapitals)
+            try fm.createDirectory(at: other.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try fm.copyItem(at: vault.rootURL.appendingPathComponent(folder), to: other)
+            // Links don't make the share ignore case.
+            try fm.createSymbolicLink(atPath: vault.rootURL.path + "/INDEX", withDestinationPath: "index")
+        }
+        if isStaged { _ = try vault.moveToStaging(vault.archiveDirectoryURL(for: manifest), deleting: "another") }
+        let known = KnownArchives(in: vault, index: vault.loadManifestIndex)
+        #expect(try known.archives.get().filter { $0.unlistedFolder == nil }.map(\.differentManifests.count) == [1])
+
+        let entries = try vault.loadAllManifests().map { $0.withArchiveFolder(inCapitals) }
+        let updated = known.updated(withIndex: entries, of: vault)
+        #expect(try updated.archives.get().filter { $0.unlistedFolder == nil }.map(\.differentManifests.count) == [isCaseSensitive ? 0 : 1])
+
+        if isCaseSensitive, !isStaged {
+            let link = vault.rootURL.appendingPathComponent("ARCHIVES")
+            try FileManager.default.removeItem(at: link)
+            try FileManager.default.createSymbolicLink(atPath: link.path, withDestinationPath: "archives")
+            let throughLink = entries.map { $0.withArchiveFolder("ARCHIVES/" + folder.split(separator: "/").dropFirst().joined(separator: "/")) }
+            let sameFolder = known.updated(withIndex: throughLink, of: vault)
+            #expect(try sameFolder.archives.get().map(\.differentManifests.count) == [1])
+        }
+    }
+
+    @Test("An index entry whose path doesn't lead into the vault any more isn't matched in another case")
+    func unreachableIndexEntryInAnotherCase() async throws {
+        let fixture = try Fixture(repos: ["A"])
+        defer { fixture.sandbox.cleanup() }
+        let manifest = try fixture.archiveLinksOnly(try #require(await fixture.scan().models.first))
+        let indexFile = fixture.vault.indexFileURL(for: manifest.archiveId)
+        try setJSONField("symlinks", to: [Any](), in: indexFile)
+        try setJSONField("archiveFolderRelativePath", to: "gone/../\(manifest.archiveFolderRelativePath)", in: indexFile)
+        let folder = fixture.vault.rootURL.appendingPathComponent("gone")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let known = fixture.knownArchives()
+        #expect(try known.archives.get().map(\.differentManifests.count) == [1])
+        try FileManager.default.removeItem(at: folder)
+
+        let entries = try fixture.vault.loadAllManifests()
+        let inCapitals = entries.map { $0.withArchiveFolder($0.archiveFolderRelativePath.uppercased()) }
+        #expect(try known.updated(withIndex: entries, of: fixture.vault).archives.get().map(\.differentManifests.count) == [1])
+        #expect(try known.updated(withIndex: inCapitals, of: fixture.vault).archives.get().map(\.differentManifests.count) == [0])
+    }
+
     @Test("What an old archive needs of a repo outside the selection doesn't change the size or the order")
     func archiveNeedsFileOutsideSelection() async throws {
         let fixture = try Fixture(repos: ["A", "B", "C"])
@@ -1734,6 +1822,110 @@ struct SharedBlobStoreTests {
         #expect(freed == expected)
         #expect(!fixture.storeBlobExists)
         #expect(FileManager.default.fileExists(atPath: secondBlob.path))
+    }
+
+    @Test("A link to a repo's hard link doesn't keep a stored file if another model that uses it is archived later", arguments: [
+        ["A", "B"], ["B", "A"],
+    ])
+    func linkToHardLinkWithTwoUsers(order: [String]) async throws {
+        let fixture = try Fixture(repos: ["A", "B"])
+        defer { fixture.sandbox.cleanup() }
+        let fm = FileManager.default
+        try fm.linkItem(at: fixture.storeBlob, to: fixture.hub.appendingPathComponent("models--org--A/blobs/alias"))
+        let dataset = fixture.hub.appendingPathComponent("datasets--org--D/blobs")
+        try fm.createDirectory(at: dataset, withIntermediateDirectories: true)
+        try fm.createSymbolicLink(atPath: dataset.path + "/etag", withDestinationPath: "../../models--org--A/blobs/alias")
+
+        let scan = await fixture.scan()
+        let selected = try select(order, from: scan)
+        #expect(reclaimable(selected, in: scan, by: .none) == scan.totalLocalAllocatedBytes)
+        let (promised, freed) = try await archiveAll(selected, in: fixture)
+        #expect(promised == scan.totalLocalAllocatedBytes)
+        #expect(freed == promised)
+        #expect(!fixture.storeBlobExists)
+    }
+
+    @Test("A link to a repo's hard link doesn't keep a stored file if the link is in a model that is archived earlier", arguments: [
+        ["A", "B"], ["B", "A"],
+    ])
+    func linkToHardLinkFromSelectedModel(order: [String]) async throws {
+        let fixture = try Fixture(repos: ["A", "B"])
+        defer { fixture.sandbox.cleanup() }
+        try fixture.list("A")
+        let fm = FileManager.default
+        try fm.linkItem(at: fixture.storeBlob, to: fixture.hub.appendingPathComponent("models--org--A/blobs/alias"))
+        let repo = fixture.hub.appendingPathComponent("models--org--B")
+        let weights = repo.appendingPathComponent("blobs/\(Self.etag)")
+        try fm.removeItem(at: weights)
+        try Data(repeating: 7, count: 8192).write(to: weights)
+        // Archives leave this out, so it doesn't make B's archive incomplete.
+        try fm.createSymbolicLink(atPath: repo.path + "/.Trashes", withDestinationPath: "../models--org--A/blobs/alias")
+
+        let scan = await fixture.scan()
+        let linked = try select(["A"], from: scan)
+        let storedBytes = Int64(try fileStatus(fixture.storeBlob.path, followLinks: false).st_blocks) * 512
+        #expect(reclaimable(linked, in: scan, by: .none) == linked[0].allocatedBytes - storedBytes)
+        let selected = try select(order, from: scan)
+        #expect(reclaimable(selected, in: scan, by: .none) == scan.totalLocalAllocatedBytes)
+        let (promised, freed) = try await archiveAll(selected, in: fixture)
+        #expect(promised == scan.totalLocalAllocatedBytes)
+        #expect(freed == promised)
+        #expect(!fixture.storeBlobExists)
+    }
+
+    @Test("A link in a selected model doesn't affect the order if that model uses the file itself", arguments: [
+        ["A", "B"], ["B", "A"],
+    ])
+    func linksBetweenSelectedModels(order: [String]) async throws {
+        let fixture = try Fixture(repos: ["A", "B"])
+        defer { fixture.sandbox.cleanup() }
+        let (otherBlob, _) = try fixture.addStoredFile(usedOnlyBy: "A")
+        let fm = FileManager.default
+        let repos = ["A", "B"].map { fixture.hub.appendingPathComponent("models--org--\($0)") }
+        let target = "../../blobs/c3/\(Self.xetHash)"
+        try fm.createSymbolicLink(atPath: repos[0].path + "/blobs/second", withDestinationPath: target)
+        try Data("models--org--A/blobs/second\nmodels--org--B/blobs/\(Self.etag)\n".utf8).write(to: fixture.refs)
+        try fm.linkItem(at: otherBlob, to: repos[0].appendingPathComponent("blobs/alias"))
+        try fm.linkItem(at: fixture.storeBlob, to: repos[1].appendingPathComponent("blobs/alias"))
+        try fm.createSymbolicLink(atPath: repos[0].path + "/.Trashes", withDestinationPath: "../models--org--B/blobs/alias")
+        try fm.createSymbolicLink(atPath: repos[1].path + "/.Trashes", withDestinationPath: "../models--org--A/blobs/alias")
+
+        // Only B, A works: only A uses the other file, so B's link to it must be gone by then. A uses both.
+        let scan = await fixture.scan()
+        let selected = try select(order, from: scan)
+        #expect(reclaimable(selected, in: scan, by: .none) == scan.totalLocalAllocatedBytes)
+        let (promised, freed) = try await archiveAll(selected, in: fixture)
+        #expect(promised == scan.totalLocalAllocatedBytes)
+        #expect(freed == promised)
+        for blob in [fixture.storeBlob, otherBlob] { #expect(!fm.fileExists(atPath: blob.path)) }
+    }
+
+    @Test("Every stored file is freed if selected models link to each other's hard links and one replaces an old archive", arguments: [
+        ["A", "B", "C"], ["C", "B", "A"],
+    ])
+    func linksBetweenSelectedModelsAndOldArchive(order: [String]) async throws {
+        let fixture = try Fixture(repos: ["A", "B", "C"])
+        defer { fixture.sandbox.cleanup() }
+        let (otherBlob, target) = try fixture.addStoredFile(usedOnlyBy: "A")
+        try fixture.list("B", "C")
+        let fm = FileManager.default
+        let repos = ["A", "C"].map { fixture.hub.appendingPathComponent("models--org--\($0)") }
+        try fm.linkItem(at: otherBlob, to: repos[0].appendingPathComponent("blobs/alias"))
+        try fm.linkItem(at: fixture.storeBlob, to: repos[1].appendingPathComponent("blobs/alias"))
+        try fm.createSymbolicLink(atPath: repos[0].path + "/.Trashes", withDestinationPath: "../models--org--C/blobs/alias")
+        try fm.createSymbolicLink(atPath: repos[1].path + "/.Trashes", withDestinationPath: "../models--org--A/blobs/alias")
+
+        // Only C, B, A works: C's link and B's old archive need the file that only A uses.
+        let scan = await fixture.scan()
+        let selected = try select(order, from: scan)
+        try fixture.archiveLinksOnly(
+            try select(["B"], from: scan)[0], links: [SymlinkRecord(linkPath: "blobs/\(Self.etag)", target: target)]
+        )
+        #expect(reclaimable(selected, in: scan, by: fixture.knownArchives()) == scan.totalLocalAllocatedBytes)
+        let (promised, freed) = try await archiveAll(selected, in: fixture)
+        #expect(promised == scan.totalLocalAllocatedBytes)
+        #expect(freed == promised)
+        for blob in [fixture.storeBlob, otherBlob] { #expect(!fm.fileExists(atPath: blob.path)) }
     }
 
     @Test("A link to another repo's hard link doesn't keep a stored file that the other repo doesn't use", arguments: [

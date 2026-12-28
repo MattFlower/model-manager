@@ -30,17 +30,20 @@ public struct KnownArchives: Sendable {
     /// reading every archive's manifest could tell whether they are still there.
     public func updated(withIndex manifests: [ArchiveManifest], of vault: VaultStore) -> KnownArchives {
         guard case .success(let known) = archives else { return self }
-        var unlisted = known.filter { $0.unlistedFolder != nil }
-        var others = Dictionary(known.map { ($0.manifest.archiveId, $0.differentManifests) }) { $0 + $1 }
-        for manifest in manifests {
-            // The index lists these now, but maybe not with the manifest that is in their folder.
-            let end = unlisted.partition { vault.lists(manifest, archiveIn: $0.unlistedFolder ?? "", with: $0.manifest) }
-            others[manifest.archiveId, default: []] += unlisted[end...].map(\.manifest)
-            unlisted.removeSubrange(end...)
+        let knownById = Dictionary(grouping: known, by: \.manifest.archiveId)
+        let manifestsById = Dictionary(grouping: manifests, by: \.archiveId)
+        let listed = manifests.map { manifest in
+            // The manifest in the archive's folder may be another one.
+            let others = (knownById[manifest.archiveId] ?? []).filter { vault.isEntry(manifest, for: $0) }.flatMap {
+                $0.unlistedFolder == nil ? $0.differentManifests : [$0.manifest]
+            }
+            return VaultArchive(manifest: manifest, differentManifests: Self.differing(others, from: manifest), unlistedFolder: nil)
         }
-        return KnownArchives(archives: .success(manifests.map {
-            VaultArchive(manifest: $0, differentManifests: Self.differing(others[$0.archiveId] ?? [], from: $0), unlistedFolder: nil)
-        } + unlisted))
+        let unlisted = known.filter { archive in
+            archive.unlistedFolder != nil
+                && manifestsById[archive.manifest.archiveId]?.contains { vault.isEntry($0, for: archive) } != true
+        }
+        return KnownArchives(archives: .success(listed + unlisted))
     }
 
     /// `manifests` without repeats and copies of `manifest`. Compares what would be saved, because `==` ignores how a path
@@ -68,13 +71,17 @@ public struct KnownArchives: Sendable {
     }
 }
 
-/// The files in Hugging Face's shared store on this Mac that archives need because they hold only a link to them. Cleanup
-/// removes a stored file with the last repo that lists it, unless an archive still needs it then. So it isn't reclaimable
-/// even if every repo that uses it is removed.
+/// The files in Hugging Face's shared store on this Mac that cleanup keeps although no other repo uses them, mostly because
+/// an archive holds only a link to them. Cleanup removes a stored file with the last repo that lists it, unless it's still
+/// needed then. So it isn't reclaimable even if every repo that uses it is removed.
 public struct SharedFilesNeededByArchives: Sendable {
     struct Need: Sendable {
-        let archive: VaultArchive
-        /// The files aren't needed any more once this model is archived. Nil if that doesn't change it.
+        /// The archive that holds only links to the files.
+        var archive: VaultArchive?
+        /// If there's no archive, the model with hard links to the files that something else in the cache links to. Cleanup of
+        /// that model then keeps the stored files, but cleanup of other models doesn't.
+        var linkedModel: String?
+        /// The model whose archiving ends this need. Nil if none does.
         let endsWithModel: String?
         let paths: Set<String>
     }
@@ -83,17 +90,22 @@ public struct SharedFilesNeededByArchives: Sendable {
     /// True if an archive can't be read, so it may need any shared file.
     private let mayNeedAny: Bool
 
-    /// For when there is no vault.
-    public static let none = SharedFilesNeededByArchives(of: [], by: .none)
+    public static let none = SharedFilesNeededByArchives(needs: [], mayNeedAny: false)
     /// For while the vault is being read.
-    public static let unknown = SharedFilesNeededByArchives(of: [], by: KnownArchives(archives: .failure(CancellationError())))
+    public static let unknown = SharedFilesNeededByArchives(needs: [], mayNeedAny: true)
 
-    /// Looks for files of `models` that `archives` need.
+    private init(needs: [Need], mayNeedAny: Bool) {
+        self.needs = needs
+        self.mayNeedAny = mayNeedAny
+    }
+
+    /// Looks for files of `models` that `archives` or links in the cache need.
     public init(of models: [LocalModel], by archives: KnownArchives) {
         let sources = models.filter(\.usesHuggingFaceSharedStore)
+        var needs = Self.needs(ofLinksInto: sources, among: models)
         switch archives.archives {
         case .success(let archives):
-            needs = archives.compactMap { archive in
+            needs += archives.compactMap { archive in
                 var paths: Set<String> = []
                 for manifest in archive.allManifests where manifest.isIncomplete {
                     for model in sources {
@@ -108,18 +120,45 @@ public struct SharedFilesNeededByArchives: Sendable {
             }
             mayNeedAny = false
         case .failure(let error):
-            needs = []
             mayNeedAny = if case VaultStoreError.vaultNotMounted = error { false } else { true }
         }
+        self.needs = needs
+    }
+
+    private static func needs(ofLinksInto sources: [LocalModel], among models: [LocalModel]) -> [Need] {
+        var holders: [URL: HuggingFaceSharedBlobStore.StoreHolders] = [:] // By hub folder.
+        return sources.flatMap { model -> [Need] in
+            let repoURL = URL(fileURLWithPath: model.fullPath)
+            // Reading the whole hub takes a while, and most stored files have no hard links.
+            let blobs = HuggingFaceSharedBlobStore.storeBlobs(in: model.files.filter { $0.hardLinkID != nil }, ofRepoAt: repoURL)
+            guard !blobs.isEmpty else { return [] }
+            let hubURL = repoURL.deletingLastPathComponent()
+            let ofHub = holders[hubURL] ?? HuggingFaceSharedBlobStore.StoreHolders(hubURL: hubURL)
+            holders[hubURL] = ofHub
+            var pathsByItem: [FileIdentity: Set<String>] = [:]
+            for blob in blobs {
+                for item in ofHub.items(linkingTo: blob, throughRepoAt: repoURL) { pathsByItem[item, default: []].insert(blob.path) }
+            }
+            return pathsByItem.map { item, paths in
+                // Cleanup of a model takes its links with it.
+                let owner = models.first { (try? fileStatus($0.fullPath, followLinks: false)).map(FileIdentity.init) == item }
+                return Need(linkedModel: model.id, endsWithModel: owner?.id, paths: paths)
+            }
+        }
+    }
+
+    /// The same without what archives need, for when another vault is chosen.
+    public var withoutArchives: SharedFilesNeededByArchives {
+        SharedFilesNeededByArchives(needs: needs.filter { $0.archive == nil }, mayNeedAny: false)
     }
 
     private static func storePaths(of model: LocalModel) -> Set<String> {
         Set(HuggingFaceSharedBlobStore.storeBlobs(of: model).map(\.path))
     }
 
-    /// The order to archive `models` in, as positions in `models`: first those that need files that only others of them list.
-    /// Those files would stay on disk if the last model that lists them was archived earlier. `models` must be among those
-    /// this was created with.
+    /// The order to archive `models` in, as positions in `models`, so that cleanup keeps as few stored files as possible. A file
+    /// is freed if the last model that lists it comes after the models whose archiving ends the needs for it. `models` must be
+    /// among those this was created with.
     public func archiveOrder(of models: [LocalModel]) -> [Int] {
         guard !needs.isEmpty else { return Array(models.indices) }
         return archiveOrder(of: models, storePaths: models.map(Self.storePaths(of:)))
@@ -128,13 +167,57 @@ public struct SharedFilesNeededByArchives: Sendable {
     /// `storePaths` has the paths of the stored files that each model lists.
     private func archiveOrder(of models: [LocalModel], storePaths: [Set<String>]) -> [Int] {
         let pathsByModel = Dictionary(zip(models.map(\.id), storePaths)) { $0.union($1) }
-        let allPaths = storePaths.reduce(into: Set<String>()) { $0.formUnion($1) }
-        let first = Set(needs.compactMap { need -> String? in
-            guard let id = need.endsWithModel, let ownPaths = pathsByModel[id] else { return nil }
-            return need.paths.contains { allPaths.contains($0) && !ownPaths.contains($0) } ? id : nil
-        })
-        return models.indices.filter { first.contains(models[$0].id) }.sorted { models[$0].id < models[$1].id }
-            + models.indices.filter { !first.contains(models[$0].id) }
+        // By model, the files that a model archived after it must list, or they stay on disk. Leaves out files that no other
+        // model lists, because no order frees those.
+        var requiredLater: [String: Set<String>] = [:]
+        // The links between `models`. The files stay on disk only if `linked` is the last that lists them and comes before
+        // `linking`.
+        var links: [(linking: String, linked: String, paths: Set<String>)] = []
+        for need in needs {
+            guard let id = need.linkedModel ?? need.endsWithModel, let ownPaths = pathsByModel[id] else { continue }
+            if need.linkedModel != nil, let linking = need.endsWithModel, let linkingPaths = pathsByModel[linking] {
+                // If the linking model lists a file and comes later, the linked one isn't the last that does.
+                let paths = need.paths.subtracting(linkingPaths)
+                if !paths.isEmpty { links.append((linking, id, paths)) }
+                continue
+            }
+            let othersPaths = pathsByModel.reduce(into: Set<String>()) { if $1.key != id { $0.formUnion($1.value) } }
+            // An old archive is gone by the time its own model is cleaned up.
+            let paths = need.archive == nil ? need.paths : need.paths.subtracting(ownPaths)
+            requiredLater[id, default: []].formUnion(paths.intersection(othersPaths))
+        }
+        guard !links.isEmpty || requiredLater.contains(where: { !$0.value.isEmpty }) else { return Array(models.indices) }
+
+        // From last to first. A model that can come last of those that remain and has no such link is always a right choice,
+        // because it can only help the others. Without links, no order frees every file if there is none. With links there may
+        // be one that this misses. Sorted, so that the result doesn't depend on the order of `models`.
+        var remaining = models.indices.sorted { models[$0].id < models[$1].id }
+        var reversedOrder: [Int] = []
+        var laterPaths: Set<String> = []
+        while !remaining.isEmpty {
+            let remainingIds = Set(remaining.map { models[$0].id })
+            /// How bad it is if this model comes last of those that remain.
+            func harm(_ index: Int) -> Int {
+                let id = models[index].id
+                let isLate = links.contains {
+                    $0.linked == id && !remainingIds.contains($0.linking) && !$0.paths.isSubset(of: laterPaths)
+                }
+                if isLate || requiredLater[id]?.isSubset(of: laterPaths) == false { return 3 } // One of its files stays on disk.
+                let linkedPaths = links.filter { $0.linking == id && remainingIds.contains($0.linked) }.map { link in
+                    (paths: link.paths.subtracting(laterPaths), others: remainingIds.subtracting([link.linked]))
+                }
+                // A file that it links to stays on disk, unless another model that lists the file comes after the linked one.
+                if linkedPaths.contains(where: { link in
+                    link.paths.contains { path in !link.others.contains { pathsByModel[$0]?.contains(path) == true } }
+                }) { return 2 }
+                return linkedPaths.contains { !$0.paths.isEmpty } ? 1 : 0
+            }
+            let next = remaining.indices.reversed().min { harm(remaining[$0]) < harm(remaining[$1]) } ?? 0
+            let index = remaining.remove(at: next)
+            reversedOrder.append(index)
+            laterPaths.formUnion(storePaths[index])
+        }
+        return reversedOrder.reversed()
     }
 
     /// The files of `models` that cleanup will keep when `models` are archived in the order of `archiveOrder`, by path.
@@ -156,8 +239,12 @@ public struct SharedFilesNeededByArchives: Sendable {
         }
         return needs.compactMap { need in
             let end = need.endsWithModel.flatMap { position[$0] } ?? .max
-            let paths = need.paths.filter { path in lastUse[path].map { $0 < end } ?? false }
-            return paths.isEmpty ? nil : Need(archive: need.archive, endsWithModel: need.endsWithModel, paths: paths)
+            let paths = need.paths.filter { path in
+                guard let last = lastUse[path], last < end else { return false }
+                return need.linkedModel.map { position[$0] == last } ?? true
+            }
+            guard !paths.isEmpty else { return nil }
+            return Need(archive: need.archive, linkedModel: need.linkedModel, endsWithModel: need.endsWithModel, paths: paths)
         }
     }
 }
