@@ -153,6 +153,15 @@ public enum PathHelpers {
         return nil
     }
 
+    /// The folder at `url` with every link in its path followed, spelled as `FileManager` spells the folders of the files it
+    /// lists. Files that are found by listing a folder and files that aren't then have comparable paths. Returns `url` if
+    /// there is nothing there.
+    static func canonicalFolder(_ url: URL) -> URL {
+        guard let path = realpath(url.path, nil) else { return url }
+        defer { free(path) }
+        return URL(fileURLWithPath: String(cString: path), isDirectory: true)
+    }
+
     /// Safely computes the relative path of `itemURL` inside `rootURL` without resolving leaf symlinks
     /// and while normalizing macOS `/private/var` vs `/var` path prefixes.
     public static func relativePath(of itemURL: URL, under rootURL: URL) -> String {
