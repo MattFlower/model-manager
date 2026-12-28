@@ -283,11 +283,15 @@ enum HuggingFaceSharedBlobStore {
         private let hubURL: URL
         /// What in the hub links to each file. Has files outside the store too. Nil if part of the hub can't be read.
         private let entriesByFile: [FileIdentity: Set<HubEntry>]?
+        /// By file and folder in the hub, what else in the hub links to another name of the file in that folder.
+        private let linksToOtherNames: [FileIdentity: [FileIdentity: Set<FileIdentity>]]
 
         init(hubURL: URL) {
             self.hubURL = hubURL
             let hasStore = FileManager.default.fileExists(atPath: hubURL.appendingPathComponent("blobs").path)
-            entriesByFile = hasStore ? try? Self.entriesByFile(inHub: hubURL) : [:]
+            let links = hasStore ? try? Self.links(inHub: hubURL) : (entriesByFile: [:], toOtherNames: [:])
+            entriesByFile = links?.entriesByFile
+            linksToOtherNames = links?.toOtherNames ?? [:]
         }
 
         /// How many repos and extra hard links keep this file's data on disk. A repo counts once, however many links it has.
@@ -306,7 +310,16 @@ enum HuggingFaceSharedBlobStore {
             guard let users = users(of: blobURL), let file = try? fileStatus(blobURL.path, followLinks: false),
                   let repo = try? fileStatus(repoURL.path, followLinks: false),
                   Int(file.st_nlink) - 1 <= namesInRepo[FileIdentity(file)]?.count ?? 0 else { return true }
-            return users.contains { $0 != FileIdentity(repo) }
+            return users.contains { $0 != FileIdentity(repo) } || !items(linkingTo: blobURL, throughRepoAt: repoURL).isEmpty
+        }
+
+        /// The other items in the hub that link to a hard link to this file in this repo. While there are any, cleanup of the
+        /// repo keeps the stored file, unless the repo doesn't use that itself. Cleanup of other repos doesn't. `count` leaves
+        /// this out.
+        func items(linkingTo blobURL: URL, throughRepoAt repoURL: URL) -> Set<FileIdentity> {
+            guard let file = try? fileStatus(blobURL.path, followLinks: false),
+                  let repo = try? fileStatus(repoURL.path, followLinks: true) else { return [] }
+            return linksToOtherNames[FileIdentity(file)]?[FileIdentity(repo)] ?? []
         }
 
         /// Whether `count` includes this repo. False if that can't be established.
@@ -351,34 +364,31 @@ enum HuggingFaceSharedBlobStore {
             return link
         }
 
-        private static func entriesByFile(inHub hubURL: URL) throws -> [FileIdentity: Set<HubEntry>] {
+        private static func links(
+            inHub hubURL: URL
+        ) throws -> (entriesByFile: [FileIdentity: Set<HubEntry>], toOtherNames: [FileIdentity: [FileIdentity: Set<FileIdentity>]]) {
             let hub = FileIdentity(try fileStatus(hubURL.path, followLinks: true))
             var entriesByFile: [FileIdentity: Set<HubEntry>] = [:]
-            var linksToHardLinks: [(file: FileIdentity, from: HubEntry, to: FileIdentity)] = []
+            var toOtherNames: [FileIdentity: [FileIdentity: Set<FileIdentity>]] = [:]
             for name in try FileManager.default.contentsOfDirectory(atPath: hubURL.path) where name != "blobs" {
                 let path = hubURL.appendingPathComponent(name).path
                 guard let item = try reachableFileStatus(path, followLinks: false),
                       let folder = try reachableFileStatus(path) else { continue }
                 let entry = HubEntry(item: FileIdentity(item), folder: FileIdentity(folder))
                 try followLinks(from: [path], linkTargets: []) { path, file in
+                    // A link to another name of a stored file, such as a hard link in a repo, needs only that name. Those are
+                    // counted by themselves.
                     let url = URL(fileURLWithPath: path)
                     if file.st_nlink == 1 || storeBlob(linkedFrom: url, hubURL: hubURL) != nil {
                         entriesByFile[FileIdentity(file), default: []].insert(entry)
-                    } else if let target = user(
+                    } else if let folder = user(
                         ofLinkAt: url.resolvingSymlinksInPath().path, FileIdentity(file), hub: hub, knownFolders: [entry.folder]
                     ) {
-                        linksToHardLinks.append((FileIdentity(file), entry, target))
+                        toOtherNames[FileIdentity(file), default: [:]][folder, default: []].insert(entry.item)
                     }
                 }
             }
-            // A link to another name of a stored file, such as a hard link in a repo, needs only that name. Those are counted
-            // by themselves. But if that name is in another repo that uses the stored file, cleanup of that repo keeps the
-            // stored file because of the link.
-            let usersByFile = entriesByFile.mapValues { Set($0.map(\.folder)) }
-            for link in linksToHardLinks where usersByFile[link.file]?.contains(link.to) == true {
-                entriesByFile[link.file, default: []].insert(link.from)
-            }
-            return entriesByFile
+            return (entriesByFile, toOtherNames)
         }
     }
 

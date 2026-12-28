@@ -274,12 +274,34 @@ public struct VaultStore: Sendable {
         "/" + PathHelpers.componentsResolvedByName("\(rootURL.path)/\(folder)").joined(separator: "/")
     }
 
-    /// Whether `manifest`, from `index/`, lists the archive that was found in `folder` with the manifest `found`, as
-    /// `everyArchive` tells. Another folder can hold an archive with the same ID, such as a copy.
-    func lists(_ manifest: ArchiveManifest, archiveIn folder: String, with found: ArchiveManifest) -> Bool {
-        guard manifest.archiveId == found.archiveId else { return false }
+    /// Whether `manifest`, from `index/`, is for `archive`, as `everyArchive` tells. Another folder can hold an archive with
+    /// the same ID, such as a copy.
+    func isEntry(_ manifest: ArchiveManifest, for archive: VaultArchive) -> Bool {
+        guard manifest.archiveId == archive.manifest.archiveId else { return false }
+        let entryPlace = place(of: manifest.archiveFolderRelativePath)
+        let namedPlace = place(of: archive.manifest.archiveFolderRelativePath)
+        guard let folder = archive.unlistedFolder else {
+            if entryPlace == namedPlace { return true }
+            // If the share ignores case, an entry that only changes the case still names the folder it named before.
+            // Not if `place` couldn't tell where a path leads.
+            guard entryPlace.caseInsensitiveCompare(namedPlace) == .orderedSame,
+                  entryPlace == resolvedPath(manifest.archiveFolderRelativePath),
+                  namedPlace == resolvedPath(archive.manifest.archiveFolderRelativePath) else { return false }
+            // The folder may be in `.staging/` now.
+            guard let entryFolder = try? fileStatus(entryPlace, followLinks: true),
+                  let namedFolder = try? fileStatus(namedPlace, followLinks: true) else { return ignoresCase }
+            return FileIdentity(entryFolder) == FileIdentity(namedFolder)
+        }
         let isStaged = folder.hasPrefix(stagingRootURL.lastPathComponent + "/")
-        return place(of: manifest.archiveFolderRelativePath) == (isStaged ? place(of: found.archiveFolderRelativePath) : resolvedPath(folder))
+        return entryPlace == (isStaged ? namedPlace : resolvedPath(folder))
+    }
+
+    /// Whether names that differ only in case are the same on the vault's share. False if there is no `index/` to tell by.
+    private var ignoresCase: Bool {
+        let inCapitals = rootURL.appendingPathComponent(indexRootURL.lastPathComponent.uppercased())
+        guard let index = try? fileStatus(indexRootURL.path, followLinks: false),
+              let other = try? fileStatus(inCapitals.path, followLinks: false) else { return false }
+        return FileIdentity(index) == FileIdentity(other)
     }
 
     /// Every archive in a vault that has no index, and maybe no `archives/` either. Throws if any manifest can't be read.

@@ -288,16 +288,16 @@ public actor TransferEngine {
         }
 
         let archives = models.contains(where: \.usesHuggingFaceSharedStore) ? KnownArchives(in: vault, index: index.get) : .none
-        let neededByArchives = SharedFilesNeededByArchives(of: models, by: archives)
-        let ollama = Self.ollamaBlobUse(of: models)
-        warnings += Self.warnings(about: neededByArchives, by: archives, whenArchiving: models) + ollama.warnings
-        let archiveOrder = neededByArchives.archiveOrder(of: models)
-        dryRun = archiveOrder.flatMap { plans[$0] }
         let modelsNow = models.map(Self.asOnDisk)
+        let neededByArchives = SharedFilesNeededByArchives(of: modelsNow, by: archives)
+        let ollama = Self.ollamaBlobUse(of: models)
+        warnings += Self.warnings(about: neededByArchives, by: archives, whenArchiving: modelsNow) + ollama.warnings
+        let archiveOrder = neededByArchives.archiveOrder(of: modelsNow)
+        dryRun = archiveOrder.flatMap { plans[$0] }
         let batch = ProviderRegistry.computeBatchReclaimableBytes(
             selected: modelsNow,
             sharedBlobRefCounts: ProviderRegistry.holderCounts(for: modelsNow, ollamaRefCounts: ollama.refCounts),
-            keptBlobPaths: neededByArchives.paths(whenArchiving: models).union(ollama.keptPaths)
+            keptBlobPaths: neededByArchives.paths(whenArchiving: modelsNow).union(ollama.keptPaths)
         )
 
         if batch.remainingSharedBytes > 0 {
@@ -392,8 +392,8 @@ public actor TransferEngine {
             )]
         }
 
-        return needed.needs(whenArchiving: models).map { need in
-            let archive = need.archive
+        return needed.needs(whenArchiving: models).compactMap { need in
+            guard let archive = need.archive else { return nil }
             let name = MessageText.singleLine(archive.manifest.displayName)
             let advice = if let unlistedFolder = archive.unlistedFolder {
                 " The archive isn't in the share's index, so it isn't shown in the app. It's in \(MessageText.singleLine(unlistedFolder))."
