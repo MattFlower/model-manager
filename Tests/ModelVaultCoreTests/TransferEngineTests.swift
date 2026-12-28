@@ -116,6 +116,138 @@ struct TransferEngineTests {
         #expect(restoredOllama[0].hasIncompleteFiles == false)
     }
 
+    /// Two archived Ollama models that share their weights in the vault, and no longer have a local copy.
+    private struct OllamaArchives {
+        let sandbox: SyntheticSandbox
+        let vault: VaultStore
+        let database: CatalogDatabase
+        let engine: TransferEngine
+        let deleted: ArchiveManifest
+        let kept: ArchiveManifest
+        let sharedBlob: URL
+        /// A file in `ollama-blobs/` that only `deleted` uses.
+        let unsharedBlob: URL
+
+        init(options: (URL) -> TransferOptions) async throws {
+            sandbox = try SyntheticSandbox()
+            let blobs = try sandbox.createOllamaSharedBlobFixtures()
+            vault = VaultStore(rootURL: sandbox.vaultURL)
+            database = try CatalogDatabase(path: sandbox.dbURL.path)
+            engine = TransferEngine(vault: vault, database: database)
+            let models = await ProviderRegistry().scanAll(env: sandbox.environment()).models
+            var manifests: [ArchiveManifest] = []
+            for name in ["llama3:8b", "llama3-coder:8b"] {
+                let model = try #require(models.first { $0.providerId == .ollama && $0.displayName == name })
+                manifests.append(try await engine.archive(model: model, options: options(sandbox.homeURL)))
+            }
+            (deleted, kept) = (manifests[0], manifests[1])
+            sharedBlob = vault.ollamaBlobURL(for: blobs.sharedBlobName)
+            unsharedBlob = vault.ollamaBlobURL(for: blobs.uniqueBlob1)
+        }
+
+        func exists(_ url: URL) -> Bool { FileManager.default.fileExists(atPath: url.path) }
+    }
+
+    enum IndexDamage: CaseIterable {
+        case entryIsMissing, entryIsUnreadable, indexIsLost, indexAndMetadataAreLost
+    }
+
+    @Test("Deleting an Ollama archive keeps shared files that an archive missing from the index needs", arguments: IndexDamage.allCases)
+    func deletingOllamaArchiveKeepsBlobsOfUnlistedArchive(damage: IndexDamage) async throws {
+        let archives = try await OllamaArchives(options: testOptions)
+        defer { archives.sandbox.cleanup() }
+        let vault = archives.vault
+        let fm = FileManager.default
+        let keptEntry = vault.indexFileURL(for: archives.kept.archiveId)
+        switch damage {
+        case .entryIsMissing: try fm.removeItem(at: keptEntry)
+        case .entryIsUnreadable: try Data("{".utf8).write(to: keptEntry)
+        case .indexIsLost: try fm.removeItem(at: vault.indexRootURL)
+        case .indexAndMetadataAreLost:
+            try fm.removeItem(at: vault.indexRootURL)
+            try fm.removeItem(at: vault.metadataURL)
+        }
+
+        try await archives.engine.deleteArchive(manifest: archives.deleted)
+        #expect(archives.exists(archives.sharedBlob))
+        #expect(!archives.exists(vault.archiveDirectoryURL(for: archives.deleted)))
+        #expect(!archives.exists(vault.indexFileURL(for: archives.deleted.archiveId)))
+        #expect(try await archives.database.fetchAllManifests().map(\.archiveId) == [archives.kept.archiveId])
+
+        // Files that no archive needs are deleted too, unless the app can't tell. It then says so.
+        let canCount = damage == .entryIsMissing || damage == .indexIsLost
+        #expect(archives.exists(archives.unsharedBlob) == !canCount)
+        let audit = try #require(try await archives.database.fetchAuditLog().first { $0.action == "delete_archive" })
+        #expect(audit.status == "completed")
+        #expect(audit.detail.contains("ollama-blobs/") == !canCount)
+
+        let options = testOptions(home: archives.sandbox.homeURL)
+        let restored = try await archives.engine.restore(manifest: archives.kept, options: options)
+        #expect(fm.fileExists(atPath: restored))
+    }
+
+    @Test("Deleting an Ollama archive keeps shared files that a different archive in its folder needs")
+    func deletingOllamaArchiveKeepsBlobsOfArchiveInItsFolder() async throws {
+        let archives = try await OllamaArchives(options: testOptions)
+        defer { archives.sandbox.cleanup() }
+        let vault = archives.vault
+        let fm = FileManager.default
+        let folder = vault.archiveDirectoryURL(for: archives.deleted)
+        try fm.removeItem(at: folder)
+        try fm.moveItem(at: vault.archiveDirectoryURL(for: archives.kept), to: folder)
+        try fm.removeItem(at: vault.indexFileURL(for: archives.kept.archiveId))
+
+        try await archives.engine.deleteArchive(manifest: archives.deleted)
+        #expect(archives.exists(folder))
+        #expect(archives.exists(archives.sharedBlob))
+        #expect(!archives.exists(archives.unsharedBlob))
+
+        // Put the folder back where its manifest says it is, to restore it.
+        try fm.moveItem(at: folder, to: vault.archiveDirectoryURL(for: archives.kept))
+        let options = testOptions(home: archives.sandbox.homeURL)
+        let restored = try await archives.engine.restore(manifest: archives.kept, options: options)
+        #expect(fm.fileExists(atPath: restored))
+    }
+
+    @Test("Deleting an Ollama archive fails if the share is not mounted, and works once it is back")
+    func deletingOllamaArchiveNeedsMountedShare() async throws {
+        let archives = try await OllamaArchives(options: testOptions)
+        defer { archives.sandbox.cleanup() }
+        let fm = FileManager.default
+        let unmounted = archives.sandbox.baseURL.appendingPathComponent("unmounted")
+        try fm.moveItem(at: archives.vault.rootURL, to: unmounted)
+
+        await #expect(throws: VaultStoreError.self) { try await archives.engine.deleteArchive(manifest: archives.deleted) }
+        #expect(try await archives.database.fetchAllManifests().count == 2)
+
+        try fm.moveItem(at: unmounted, to: archives.vault.rootURL)
+        try await archives.engine.deleteArchive(manifest: archives.deleted)
+        #expect(!archives.exists(archives.unsharedBlob))
+        #expect(archives.exists(archives.sharedBlob))
+        try await archives.engine.deleteArchive(manifest: archives.kept)
+        #expect(!archives.exists(archives.sharedBlob))
+    }
+
+    @Test("Deleting an Ollama archive finishes if the share disconnects once its folder is gone")
+    func deletingOllamaArchiveFinishesIfShareDisconnects() async throws {
+        let archives = try await OllamaArchives(options: testOptions)
+        defer { archives.sandbox.cleanup() }
+        let fm = FileManager.default
+        try fm.removeItem(at: archives.vault.indexRootURL)
+        try fm.removeItem(at: archives.vault.metadataURL)
+        // Only `archives/` still shows that the vault is there. Deleting it as the archive's folder hides the vault, just
+        // like a share that disconnects at that point.
+        let encoded = try JSONSerialization.jsonObject(with: JSONEncoder().encode(archives.deleted))
+        var fields = try #require(encoded as? [String: Any])
+        fields["archiveFolderRelativePath"] = "archives"
+        let manifest = try JSONDecoder().decode(ArchiveManifest.self, from: JSONSerialization.data(withJSONObject: fields))
+
+        try await archives.engine.deleteArchive(manifest: manifest)
+        #expect(!archives.exists(archives.vault.archivesRootURL))
+        #expect(archives.exists(archives.sharedBlob))
+        #expect(try await archives.database.fetchAllManifests().map(\.archiveId) == [archives.kept.archiveId])
+    }
+
     @Test("ComfyUI single-file checkpoint archives and restores to exact original subfolder")
     func comfyUISingleFileRoundtrip() async throws {
         let sandbox = try SyntheticSandbox()
