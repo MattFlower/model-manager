@@ -850,6 +850,31 @@ struct SharedBlobStoreTests {
         #expect(try #require(await fixture.scan().models.first).sharedBytes == 0) // Its .refs file stayed, so it is still tracked.
     }
 
+    @Test("The audit log shows different names for separate weights whose names in the Trash differ", arguments: [
+        ("a\nb", #"a\nb"#), (#"a\nb"#, #"a\\nb"#),
+    ])
+    func separateNamesAreEscaped(nameInTrash: String, shown: String) async throws {
+        let fixture = try Fixture(repos: ["Solo"])
+        defer { fixture.sandbox.cleanup() }
+        let model = try #require(await fixture.scan().models.first)
+        var options = fixture.options
+        options.keepLocalCopyOnArchive = true
+        let manifest = try await fixture.engine.archive(model: model, options: options)
+        fixture.setHardLinks(allowed: false)
+        defer { fixture.setHardLinks(allowed: true) }
+
+        // Stored files are named by their hash, so only the Trash can give one a name that needs escaping.
+        let trash = fixture.trash
+        let engine = TransferEngine(vault: fixture.vault, database: fixture.database) { url in
+            let inTrash = try trash.moveIn(url)
+            return url.lastPathComponent == Self.xetHash
+                ? inTrash.deletingLastPathComponent().appendingPathComponent(nameInTrash) : inTrash
+        }
+        _ = try await engine.freeLocalSpaceIfArchived(model: model, manifest: manifest, cleanupMode: .moveToTrash)
+        let audit = try #require(try await fixture.database.fetchAuditLog(limit: 1).first)
+        #expect(audit.shownDetail.hasSuffix("put these back along with the model's folder: \(shown)"))
+    }
+
     @Test("Nothing goes to the Trash if the list of separate weights can't be saved first", arguments: [false, true])
     func trashNeedsSavedList(whileArchiving: Bool) async throws {
         let fixture = try Fixture(repos: ["Solo"])

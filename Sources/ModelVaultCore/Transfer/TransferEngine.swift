@@ -2064,21 +2064,24 @@ public actor TransferEngine {
                 return ". Its files in blobs/ stayed on the Mac, because another Ollama model might need them. (\(blobsKeptBecause.localizedDescription))"
             }
             guard !separatelyTrashed.isEmpty else { return "" }
-            let names = separatelyTrashed.map(\.lastPathComponent).sorted().joined(separator: ", ")
             return ". \(separatelyTrashed.count) weight file(s) went to the Trash as separate items. "
-                + "To use this copy again, put these back along with the model's folder: \(names)"
+                + "To use this copy again, put these back along with the model's folder: \(TransferEngine.auditNames(of: separatelyTrashed))"
         }
+    }
+
+    /// The names of `items` for an audit record. They are escaped here, because the audit log leaves backslashes as they are.
+    private static func auditNames(of items: some Sequence<URL>) -> String {
+        items.map { MessageText.singleLine($0.lastPathComponent) }.sorted().joined(separator: ", ")
     }
 
     /// Saves which weight files are about to go to the Trash as separate items, and returns the record's ID. Nothing may
     /// go there if this throws: the files are named only by their hash, so nobody could tell what they belong to.
     private func recordTrashStart(of model: LocalModel, separateItems: Set<URL>) async throws -> String {
-        let names = separateItems.map(\.lastPathComponent).sorted().joined(separator: ", ")
         let record = Self.trashRecord(
             of: model, status: "started",
             detail: "Moving local copy to macOS Trash, with \(separateItems.count) weight file(s) as separate items. "
                 + "To use this copy again, put back the model's folder and any of these that are in the Trash, where their "
-                + "names may have a suffix: \(names)"
+                + "names may have a suffix: \(Self.auditNames(of: separateItems))"
         )
         do {
             try await database.appendAudit(record)
