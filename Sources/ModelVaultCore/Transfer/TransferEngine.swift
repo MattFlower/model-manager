@@ -726,6 +726,9 @@ public actor TransferEngine {
                 let blocking = preflight.warnings.filter { $0.severity == .blocking }
                 throw TransferError.preFlightBlocked(blocking)
             }
+            if model.providerId == .ollama {
+                try Self.checkOllamaBlobs(of: model, manifestURL: URL(fileURLWithPath: model.fullPath), files: model.files)
+            }
 
             // Prepare staging directory and prune any obsolete files left over from a prior interrupted attempt (F6, F15)
             let stagingDir = vault.stagingDirectoryURL(for: jobId)
@@ -1056,6 +1059,14 @@ public actor TransferEngine {
                     isSharedBlob: file.isSharedBlob
                 ))
                 emit(phase: .staging, file: file.relativePath, completedFiles: idx + 1, bytesProcessed: copiedBytesSoFar)
+            }
+
+            // The local manifest may have been replaced after the check above and before it was copied. Check the copy before
+            // it replaces an older archive.
+            if model.providerId == .ollama {
+                try Self.checkOllamaBlobs(
+                    of: model, manifestURL: stagingPayloadDir.appendingPathComponent(model.relativePath), files: verifiedRecords
+                )
             }
 
             // PHASE 4: Atomic Commit on NAS
@@ -1784,6 +1795,8 @@ public actor TransferEngine {
                     }
                 }
             }
+            // Last, because reading the files can take long enough for the manifest to be replaced.
+            try Self.checkOllamaBlobs(of: model, manifestURL: manifestURL, files: expectedFiles)
             return
         }
 
@@ -1841,6 +1854,27 @@ public actor TransferEngine {
                     throw TransferError.localContentChanged(model: model.displayName, detail: "\(liveFile.relativePath) contents changed on disk")
                 }
             }
+        }
+    }
+
+    /// Throws if an Ollama model changed since the scan that `model` is from, for example because of `ollama pull`: its
+    /// manifest names other blobs, or one that is on this Mac but not in `files`, which are the files in the archive.
+    /// `manifestURL` is the model's manifest or a copy of it.
+    private static func checkOllamaBlobs(of model: LocalModel, manifestURL: URL, files: [ModelFileRecord]) throws {
+        guard let blobNames = OllamaProvider.blobNames(inManifestAt: manifestURL) else {
+            throw TransferError.localContentChanged(model: model.displayName, detail: "manifest can't be read")
+        }
+        guard blobNames == Set(model.ollamaBlobDigests) else {
+            throw TransferError.localContentChanged(model: model.displayName, detail: "manifest names different files")
+        }
+        // The scan leaves out blobs that are missing, but they may have been downloaded since.
+        let rootURL = URL(fileURLWithPath: model.rootPath, isDirectory: true)
+        let added = Set(blobNames.map { "blobs/\($0)" }).subtracting(files.map(\.relativePath))
+            .filter { FileManager.default.fileExists(atPath: rootURL.appendingPathComponent($0).path) }.sorted()
+        guard added.isEmpty else {
+            throw TransferError.localContentChanged(
+                model: model.displayName, detail: "new local file(s): \(added.prefix(3).joined(separator: ", "))"
+            )
         }
     }
 

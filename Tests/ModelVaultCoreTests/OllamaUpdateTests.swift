@@ -1,0 +1,190 @@
+import Foundation
+import Testing
+@testable import ModelVaultCore
+
+/// `ollama pull` can change which files a model uses after the scan (MM-39).
+@Suite("Ollama Models Updated After the Scan")
+struct OllamaUpdateTests {
+    /// Runs `action` right before the file at `relativePath` is copied to the share.
+    private struct BeforeCopyHook: TransferFaultHook {
+        let relativePath: String
+        let action: @Sendable () throws -> Void
+
+        func beforeCopyFile(relativePath: String, destinationURL: URL) async throws {
+            if relativePath == self.relativePath { try action() }
+        }
+        func afterCopyBeforeVerify(relativePath: String, destinationURL: URL) async throws {}
+    }
+
+    /// The `llama3:8b` model of `createOllamaSharedBlobFixtures`, and a vault to archive it to.
+    private struct Fixture {
+        let sandbox: SyntheticSandbox
+        let vault: VaultStore
+        let database: CatalogDatabase
+        let blobsFolder: URL
+        /// A file that only this model uses.
+        let oldBlob: URL
+        /// The file that `update` replaces it with.
+        let newBlob: URL
+        private let newData = Data("{\"model\": \"llama3\", \"system\": \"next\"}".utf8)
+
+        init() throws {
+            sandbox = try SyntheticSandbox()
+            let blobs = try sandbox.createOllamaSharedBlobFixtures()
+            vault = VaultStore(rootURL: sandbox.vaultURL)
+            database = try CatalogDatabase(path: sandbox.dbURL.path)
+            blobsFolder = sandbox.homeURL.appendingPathComponent(".ollama/models/blobs")
+            oldBlob = blobsFolder.appendingPathComponent(blobs.uniqueBlob1)
+            newBlob = blobsFolder.appendingPathComponent("sha256-" + SyntheticSandbox.sha256Hex(newData))
+        }
+
+        func engine(hook: any TransferFaultHook = NoOpFaultHook()) -> TransferEngine {
+            TransferEngine(vault: vault, database: database, faultHook: hook)
+        }
+
+        func options(keepLocalCopy: Bool = false) -> TransferOptions {
+            TransferOptions(
+                cleanupMode: .deleteImmediatelyAfterVerify,
+                nasSafetyBufferBytes: 1024 * 1024,
+                localRestoreSafetyBufferBytes: 1024 * 1024,
+                restoreHomeDirectory: sandbox.homeURL.path,
+                keepLocalCopyOnArchive: keepLocalCopy
+            )
+        }
+
+        func scan() async throws -> LocalModel {
+            let models = await ProviderRegistry().scanAll(env: sandbox.environment()).models
+            return try #require(models.first { $0.providerId == .ollama && $0.displayName == "llama3:8b" })
+        }
+
+        /// Does what `ollama pull` does: adds the new file, and then replaces the manifest. Its length stays the same.
+        func update(_ model: LocalModel) throws {
+            try newData.write(to: newBlob)
+            let manifest = URL(fileURLWithPath: model.fullPath)
+            let old = try String(contentsOf: manifest, encoding: .utf8)
+            func digest(_ blob: URL) -> String { blob.lastPathComponent.replacingOccurrences(of: "sha256-", with: "sha256:") }
+            let new = old.replacingOccurrences(of: digest(oldBlob), with: digest(newBlob))
+            try #require(new != old && new.utf8.count == old.utf8.count)
+            try Data(new.utf8).write(to: manifest)
+        }
+
+        func exists(_ url: URL) -> Bool { FileManager.default.fileExists(atPath: url.path) }
+        func hasLocalCopy(of model: LocalModel) -> Bool { FileManager.default.fileExists(atPath: model.fullPath) }
+    }
+
+    private func expectLocalContentChanged(_ body: () async throws -> Void) async {
+        await #expect {
+            try await body()
+        } throws: { error in
+            if case TransferError.localContentChanged = error { true } else { false }
+        }
+    }
+
+    @Test("An Ollama model that was updated after the scan isn't archived", arguments: [false, true])
+    func updatedBeforeArchiving(keepsLocalCopy: Bool) async throws {
+        let fixture = try Fixture()
+        defer { fixture.sandbox.cleanup() }
+        let model = try await fixture.scan()
+        try fixture.update(model)
+
+        await expectLocalContentChanged {
+            _ = try await fixture.engine().archive(model: model, options: fixture.options(keepLocalCopy: keepsLocalCopy))
+        }
+        #expect(fixture.hasLocalCopy(of: model))
+        #expect(fixture.exists(fixture.oldBlob) && fixture.exists(fixture.newBlob))
+        #expect(try fixture.vault.loadAllManifests().isEmpty)
+        #expect(fixture.vault.listStaleStagingEntries().isEmpty) // It stopped before copying anything.
+
+        // After another scan, it can be archived, and the archive has every file.
+        let updated = try await fixture.scan()
+        let archive = try await fixture.engine().archive(model: updated, options: fixture.options())
+        #expect(!fixture.hasLocalCopy(of: model) && !fixture.exists(fixture.newBlob))
+        _ = try await fixture.engine().restore(manifest: archive, options: fixture.options())
+        #expect(try await fixture.scan().hasIncompleteFiles == false)
+        #expect(fixture.exists(fixture.newBlob))
+    }
+
+    @Test("An Ollama model that is updated just before its manifest is copied doesn't replace its older archive")
+    func updatedWhileArchiving() async throws {
+        let fixture = try Fixture()
+        defer { fixture.sandbox.cleanup() }
+        let model = try await fixture.scan()
+        let older = try await fixture.engine().archive(model: model, options: fixture.options(keepLocalCopy: true))
+
+        let hook = BeforeCopyHook(relativePath: model.relativePath) { try fixture.update(model) }
+        await expectLocalContentChanged {
+            _ = try await fixture.engine(hook: hook).archive(model: model, options: fixture.options())
+        }
+        #expect(fixture.hasLocalCopy(of: model))
+        #expect(fixture.exists(fixture.oldBlob) && fixture.exists(fixture.newBlob))
+        #expect(try fixture.vault.loadAllManifests().map(\.archiveId) == [older.archiveId])
+        #expect(try await fixture.engine().verifyArchive(manifest: older).isHealthy)
+    }
+
+    @Test("An Ollama model whose manifest became unreadable after the scan isn't archived")
+    func manifestIsUnreadable() async throws {
+        let fixture = try Fixture()
+        defer { fixture.sandbox.cleanup() }
+        let model = try await fixture.scan()
+        let manifest = URL(fileURLWithPath: model.fullPath)
+        try Data(repeating: 0x20, count: Data(contentsOf: manifest).count).write(to: manifest)
+
+        await expectLocalContentChanged {
+            _ = try await fixture.engine().archive(model: model, options: fixture.options())
+        }
+        #expect(fixture.hasLocalCopy(of: model) && fixture.exists(fixture.oldBlob))
+        #expect(try fixture.vault.loadAllManifests().isEmpty)
+    }
+
+    @Test("Cleanup with an outdated scan keeps an Ollama model, because it would leave the new files behind")
+    func freeingSpaceWithOutdatedScan() async throws {
+        let fixture = try Fixture()
+        defer { fixture.sandbox.cleanup() }
+        let outdated = try await fixture.scan()
+        try fixture.update(outdated)
+        let updated = try await fixture.scan()
+        let archive = try await fixture.engine().archive(model: updated, options: fixture.options(keepLocalCopy: true))
+
+        await expectLocalContentChanged {
+            _ = try await fixture.engine().freeLocalSpaceIfArchived(model: outdated, manifest: archive)
+        }
+        #expect(fixture.hasLocalCopy(of: updated) && fixture.exists(fixture.newBlob))
+
+        _ = try await fixture.engine().freeLocalSpaceIfArchived(model: updated, manifest: archive)
+        #expect(!fixture.hasLocalCopy(of: updated) && !fixture.exists(fixture.newBlob))
+    }
+
+    @Test("A file that an Ollama model lacked in the scan is not deleted if the archive doesn't have it")
+    func missingFileWasDownloaded() async throws {
+        let fixture = try Fixture()
+        defer { fixture.sandbox.cleanup() }
+        let data = try Data(contentsOf: fixture.oldBlob)
+        try FileManager.default.removeItem(at: fixture.oldBlob)
+        let incomplete = try await fixture.scan()
+        try #require(incomplete.hasIncompleteFiles)
+        let archive = try await fixture.engine().archive(model: incomplete, options: fixture.options(keepLocalCopy: true))
+
+        try data.write(to: fixture.oldBlob)
+        await expectLocalContentChanged {
+            _ = try await fixture.engine().archive(model: incomplete, options: fixture.options())
+        }
+        let complete = try await fixture.scan()
+        try #require(!complete.hasIncompleteFiles)
+        await expectLocalContentChanged {
+            _ = try await fixture.engine().freeLocalSpaceIfArchived(model: complete, manifest: archive)
+        }
+        #expect(fixture.hasLocalCopy(of: complete) && fixture.exists(fixture.oldBlob))
+    }
+
+    @Test("An Ollama model that still lacks a file can be archived as it is")
+    func missingFileIsStillMissing() async throws {
+        let fixture = try Fixture()
+        defer { fixture.sandbox.cleanup() }
+        try FileManager.default.removeItem(at: fixture.oldBlob)
+        let model = try await fixture.scan()
+        try #require(model.hasIncompleteFiles)
+
+        _ = try await fixture.engine().archive(model: model, options: fixture.options())
+        #expect(!fixture.hasLocalCopy(of: model))
+    }
+}
