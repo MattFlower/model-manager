@@ -184,29 +184,24 @@ public enum PathHelpers {
 
     /// Safely computes the relative path of `itemURL` inside `rootURL` without resolving leaf symlinks
     /// and while normalizing macOS `/private/var` vs `/var` path prefixes.
+    /// Compares the paths by component, because a name in them can start with a combining accent.
     public static func relativePath(of itemURL: URL, under rootURL: URL) -> String {
-        func stripPrivate(_ p: String) -> String {
-            p.hasPrefix("/private/") ? String(p.dropFirst("/private".count)) : p
+        func parts(_ url: URL) -> ArraySlice<Substring> {
+            let parts = components(url.standardizedFileURL.path)
+            return parts.count > 1 && parts[0] == "private" ? parts.dropFirst() : parts[...]
         }
-        let itemPath = stripPrivate(itemURL.standardizedFileURL.path)
-        let rootPath = stripPrivate(rootURL.standardizedFileURL.path)
-        let prefix = rootPath.hasSuffix("/") ? rootPath : rootPath + "/"
-        if itemPath.hasPrefix(prefix) {
-            return String(itemPath.dropFirst(prefix.count))
+        func path(of item: ArraySlice<Substring>, under root: ArraySlice<Substring>) -> String? {
+            guard item.count > root.count, item.starts(with: root) else { return nil }
+            return item.dropFirst(root.count).joined(separator: "/")
         }
+        let item = parts(itemURL)
+        if let path = path(of: item, under: parts(rootURL)) { return path }
 
-        let resolvedRoot = stripPrivate(rootURL.resolvingSymlinksInPath().standardizedFileURL.path)
-        let resolvedPrefix = resolvedRoot.hasSuffix("/") ? resolvedRoot : resolvedRoot + "/"
-        if itemPath.hasPrefix(resolvedPrefix) {
-            return String(itemPath.dropFirst(resolvedPrefix.count))
-        }
+        let resolvedRoot = parts(rootURL.resolvingSymlinksInPath())
+        if let path = path(of: item, under: resolvedRoot) { return path }
 
-        let parentResolved = stripPrivate(itemURL.deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL.path)
-        let rebuiltItem = parentResolved + "/" + itemURL.lastPathComponent
-        if rebuiltItem.hasPrefix(resolvedPrefix) {
-            return String(rebuiltItem.dropFirst(resolvedPrefix.count))
-        }
-        return itemURL.lastPathComponent
+        let resolvedParent = parts(itemURL.deletingLastPathComponent().resolvingSymlinksInPath())
+        return path(of: resolvedParent + [Substring(itemURL.lastPathComponent)], under: resolvedRoot) ?? itemURL.lastPathComponent
     }
 
     /// Recursively collects regular files and symlinks inside a directory without following symlinks.
