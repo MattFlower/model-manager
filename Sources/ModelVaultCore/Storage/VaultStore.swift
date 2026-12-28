@@ -219,6 +219,17 @@ public struct VaultStore: Sendable {
         }
     }
 
+    /// Whether the folder that `manifest` names is there. Throws if that can't be established, such as because a folder
+    /// above it can't be accessed. `fileExists` would say no then, as for a folder that is gone.
+    func hasFolder(of manifest: ArchiveManifest) throws -> Bool {
+        do {
+            _ = try fileStatus(archiveDirectoryURL(for: manifest).path, followLinks: true)
+            return true
+        } catch POSIXError.ENOENT {
+            return false
+        }
+    }
+
     /// Whether the folder that `manifest` names now holds a different archive. False if the folder's own manifest is
     /// missing or too damaged to tell its archive ID, so that such an archive can still be deleted. Throws if the manifest
     /// can't be opened, such as because of its permissions, because it may be intact and belong to a different archive.

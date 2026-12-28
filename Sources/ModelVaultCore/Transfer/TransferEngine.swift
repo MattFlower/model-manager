@@ -1608,7 +1608,7 @@ public actor TransferEngine {
         let archiveDir = vault.archiveDirectoryURL(for: manifest)
         let removesFolder: Bool
         do {
-            removesFolder = try fm.fileExists(atPath: archiveDir.path) && !vault.folderHoldsAnotherArchive(than: manifest)
+            removesFolder = try vault.hasFolder(of: manifest) && !vault.folderHoldsAnotherArchive(than: manifest)
         } catch {
             throw TransferError.archiveNotDeleted(
                 model: manifest.displayName,

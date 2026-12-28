@@ -1301,6 +1301,45 @@ struct SharedBlobStoreTests {
         #expect(try fixture.snapshotContents("A") == Self.weights)
     }
 
+    @Test("Deleting an archive deletes nothing if a folder above its own can't be accessed", arguments: ["archives", "archives/huggingface"])
+    func archiveInInaccessibleFolderIsNotDeleted(lockedFolder: String) async throws {
+        let fixture = try Fixture(repos: ["A"])
+        let fm = FileManager.default
+        let locked = fixture.vault.rootURL.appendingPathComponent(lockedFolder)
+        defer {
+            try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: locked.path)
+            fixture.sandbox.cleanup()
+        }
+        let model = try #require(await fixture.scan().models.first)
+        let archive = try await fixture.engine.archive(model: model, options: fixture.options)
+        let folder = fixture.vault.archiveDirectoryURL(for: archive)
+        try fm.setAttributes([.posixPermissions: 0o000], ofItemAtPath: locked.path)
+
+        let error = await #expect(throws: TransferError.self) { try await fixture.engine.deleteArchive(manifest: archive) }
+        #expect(error?.localizedDescription.contains(archive.archiveFolderRelativePath) == true)
+        #expect(try fixture.vault.loadAllManifests().map(\.archiveId) == [archive.archiveId])
+        #expect(try await fixture.database.fetchAllManifests().map(\.archiveId) == [archive.archiveId])
+
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: locked.path)
+        try #require(fm.fileExists(atPath: folder.path))
+        try await fixture.engine.deleteArchive(manifest: archive)
+        #expect(!fm.fileExists(atPath: folder.path))
+        #expect(try fixture.vault.loadAllManifests().isEmpty)
+    }
+
+    @Test("Deleting an archive whose folder is gone removes it from the index")
+    func archiveWithoutFolderIsRemovedFromIndex() async throws {
+        let fixture = try Fixture(repos: ["A"])
+        defer { fixture.sandbox.cleanup() }
+        let model = try #require(await fixture.scan().models.first)
+        let archive = try await fixture.engine.archive(model: model, options: fixture.options)
+        try FileManager.default.removeItem(at: fixture.vault.archivesRootURL)
+
+        try await fixture.engine.deleteArchive(manifest: archive)
+        #expect(try fixture.vault.loadAllManifests().isEmpty)
+        #expect(try await fixture.database.fetchAllManifests().isEmpty)
+    }
+
     @Test("Deleting or replacing an outdated archive keeps another archive in its folder that this version can't fully read", arguments: [false, true])
     func archiveFromNewerVersionIsNotDeleted(archivesAgain: Bool) async throws {
         let fixture = try Fixture(repos: ["A", "B"])
