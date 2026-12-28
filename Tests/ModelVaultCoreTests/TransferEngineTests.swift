@@ -585,15 +585,18 @@ struct TransferEngineTests {
         #expect(try await archives.database.fetchAllManifests().map(\.archiveId) == [archives.kept.archiveId])
     }
 
-    /// Runs `action` before an archive folder is moved into `.staging/` or back.
+    /// Runs `action` before an archive folder is moved into `.staging/` or back, and `beforeDeleteLink` before the broken link
+    /// that was in its place is deleted.
     private struct ArchiveMoveHook: TransferFaultHook {
         let action: @Sendable (_ isMoveBack: Bool) throws -> Void
+        var beforeDeleteLink: @Sendable (_ hidden: URL) throws -> Void = { _ in }
 
         func beforeCopyFile(relativePath: String, destinationURL: URL) async throws {}
         func afterCopyBeforeVerify(relativePath: String, destinationURL: URL) async throws {}
         func beforeMoveArchiveFolder(from source: URL, to destination: URL) async throws {
             try action(source.deletingLastPathComponent().lastPathComponent == ".staging")
         }
+        func beforeDeleteBrokenLink(at url: URL) async throws { try beforeDeleteLink(url) }
     }
 
     /// Deletes `archives.deleted` while another computer puts `archives.kept`, which the index doesn't list, in its folder
@@ -1065,6 +1068,7 @@ struct TransferEngineTests {
         for text in [try #require(await warnings.messages.first), audit.detail] {
             #expect(text.contains(archives.deleted.archiveFolderRelativePath))
             #expect(text.contains("a link to \(shownTarget),"))
+            #expect(text.contains("Only the link was deleted"))
         }
 
         try await archives.engine.deleteArchive(manifest: archives.kept, onWarning: { await warnings.append($0) })
@@ -1211,6 +1215,53 @@ struct TransferEngineTests {
         let hidden = try #require(try FileManager.default.contentsOfDirectory(atPath: link.deletingLastPathComponent().path).first { $0.hasPrefix(".") })
         #expect(error?.localizedDescription.contains("it is now in \(archivesFolder)/ollama/\(hidden) on the share") == true)
         #expect(try archives.vault.loadManifestIndex().manifests.count == 2)
+    }
+
+    private enum LinkObstacle: CaseIterable {
+        case folderIsLocked, shareIsDisconnected, folderIsUnmounted
+    }
+
+    @Test("If an archive's broken link can't be deleted, the message says so and gives its hidden name", arguments: LinkObstacle.allCases)
+    private func brokenLinkThatCannotBeDeletedIsReported(obstacle: LinkObstacle) async throws {
+        let archives = try await OllamaArchives(options: testOptions)
+        defer { archives.sandbox.cleanup() }
+        let fm = FileManager.default
+        let unmounted = archives.sandbox.baseURL.appendingPathComponent("unmounted")
+        let (link, _) = try replaceFolderWithLink(archives, to: "/nonexistent/disk")
+        let folder = link.deletingLastPathComponent()
+        let disconnected = obstacle == .shareIsDisconnected ? archives.vault.rootURL : folder
+        let hook = ArchiveMoveHook(action: { _ in }, beforeDeleteLink: { _ in
+            let fm = FileManager.default
+            if obstacle == .folderIsLocked { return try fm.setAttributes([.posixPermissions: 0o555], ofItemAtPath: folder.path) }
+            try fm.moveItem(at: disconnected, to: unmounted)
+            // An empty folder can stay behind where a disk was mounted.
+            if obstacle == .folderIsUnmounted { try fm.createDirectory(at: folder, withIntermediateDirectories: false) }
+        })
+        let engine = TransferEngine(vault: archives.vault, database: archives.database, faultHook: hook)
+        let warnings = Warnings()
+
+        try await engine.deleteArchive(manifest: archives.deleted, onWarning: { await warnings.append($0) })
+        if obstacle == .folderIsUnmounted { try fm.removeItem(at: folder) }
+        if obstacle != .folderIsLocked { try fm.moveItem(at: unmounted, to: disconnected) }
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: folder.path)
+
+        let hiddenNames = try fm.contentsOfDirectory(atPath: folder.path).filter { $0.hasPrefix(".") }
+        #expect(hiddenNames.count == 1)
+        let hidden = try #require(hiddenNames.first)
+        let audit = try #require(try await archives.database.fetchAuditLog().first { $0.action == "delete_archive" })
+        #expect(audit.status == "completed")
+        #expect(await warnings.messages.count == 1)
+        for text in [try #require(await warnings.messages.first), audit.detail] {
+            #expect(text.contains("a link to /nonexistent/disk,"))
+            #expect(!text.contains("Only the link was deleted"))
+            #expect(text.contains("The link couldn't be deleted."))
+            #expect(text.contains("hidden as archives/ollama/\(hidden),"))
+        }
+        // The archive is still gone, and the hidden link doesn't keep the app from reading the other one.
+        #expect(try await archives.database.fetchAllManifests().map(\.archiveId) == [archives.kept.archiveId])
+        #expect(try archives.vault.loadAllManifests().map(\.archiveId) == [archives.kept.archiveId])
+        #expect(archives.exists(archives.unsharedBlob) == (obstacle == .shareIsDisconnected))
+        #expect(archives.exists(archives.sharedBlob))
     }
 
     @Test("Deleting an archive keeps a broken link that its manifest names but that isn't named after the archive", arguments: ["notes/last-export", "archives/ollama/last-export"])

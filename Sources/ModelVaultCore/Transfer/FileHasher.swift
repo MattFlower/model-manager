@@ -9,10 +9,13 @@ public protocol TransferFaultHook: Sendable {
     /// Called when deleting an archive, before its folder is moved into `.staging/`, or the broken link in
     /// its place is hidden, and before either is moved back.
     func beforeMoveArchiveFolder(from source: URL, to destination: URL) async throws
+    /// Called when deleting an archive, before the hidden broken link that was in place of its folder is deleted.
+    func beforeDeleteBrokenLink(at url: URL) async throws
 }
 
 extension TransferFaultHook {
     public func beforeMoveArchiveFolder(from source: URL, to destination: URL) async throws {}
+    public func beforeDeleteBrokenLink(at url: URL) async throws {}
 }
 
 public struct NoOpFaultHook: TransferFaultHook {
