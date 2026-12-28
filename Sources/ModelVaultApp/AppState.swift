@@ -67,6 +67,11 @@ public final class AppState {
     // Discovered Data
     public var scanResult: ScanResult?
     public var archivedManifests: [ArchiveManifest] = []
+    /// The archives as they were when the vault was last read. Unlike `archivedManifests`, may have some that its index lacks.
+    private var knownArchives = KnownArchives.none
+    /// Shared files of `scanResult` that cleanup will keep for one of `knownArchives`, so they don't count as reclaimable.
+    private var neededByArchives = SharedFilesNeededByArchives.none
+    @ObservationIgnored private var vaultSyncCount = 0
     public var auditRecords: [AuditRecord] = []
     public var staleStagingEntries: [StaleStagingEntry] = []
     public var scannedStrayFolders: [String] = []
@@ -269,7 +274,11 @@ public final class AppState {
     public func batchReclaimableBytes(for entries: [CatalogEntry]) -> (reclaimable: Int64, sharedRetained: Int64) {
         let locals = entries.compactMap(\.local)
         let refs = scanResult?.sharedBlobRefCounts ?? [:]
-        let result = ProviderRegistry.computeBatchReclaimableBytes(selected: locals, sharedBlobRefCounts: refs)
+        let result = ProviderRegistry.computeBatchReclaimableBytes(
+            selected: locals,
+            sharedBlobRefCounts: refs,
+            keptBlobPaths: neededByArchives.paths(whenArchiving: locals)
+        )
         return (result.reclaimableBytes, result.remainingSharedBytes)
     }
 
@@ -320,6 +329,7 @@ public final class AppState {
         guard let db = database else { return }
         if let manifests = try? await db.fetchAllManifests() {
             archivedManifests = manifests
+            knownArchives = KnownArchives(manifests: manifests)
         }
         if let audits = try? await db.fetchAuditLog(limit: 200) {
             auditRecords = audits
@@ -341,7 +351,11 @@ public final class AppState {
         let result = await Task.detached(priority: .userInitiated) {
             await registry.scanAll(customFolders: customFolders, includeStrayScanIn: strayFolders)
         }.value
+        // Set together, so that no total is shown for new models without what the known archives need of them.
+        let vaultPath = config.vaultPath
+        let needed = await sharedFilesNeeded(of: result.models, by: knownArchives)
         scanResult = result
+        neededByArchives = config.vaultPath == vaultPath ? needed : .none
 
         await syncVaultIndex()
         await refreshAuditLog()
@@ -356,6 +370,8 @@ public final class AppState {
             return
         }
         isVaultConnected = true
+        vaultSyncCount += 1
+        let thisSync = vaultSyncCount
 
         // Walk .staging and read index/*.json off the main actor so SMB latency never freezes UI (F8)
         let stagingResult = await Task.detached(priority: .utility) {
@@ -363,10 +379,11 @@ public final class AppState {
         }.value
         staleStagingEntries = stagingResult
 
+        let indexResult = await Task.detached(priority: .utility) {
+            Result { try store.loadManifestIndex() }
+        }.value
         do {
-            let index = try await Task.detached(priority: .utility) {
-                try store.loadManifestIndex()
-            }.value
+            let index = try indexResult.get()
             archivedManifests = index.manifests
             if !index.corruptFiles.isEmpty {
                 bannerMessage = "Warning: \(index.corruptFiles.count) unreadable archive index file(s) on share."
@@ -379,6 +396,25 @@ public final class AppState {
         } catch {
             bannerMessage = "Could not read share index: \(error.localizedDescription)"
         }
+
+        // Reading every archive's own manifest takes longer, so do that only if it can matter.
+        let usesSharedStore = scanResult?.models.contains(where: \.usesHuggingFaceSharedStore) ?? false
+        let manifests = archivedManifests
+        let archives = await Task.detached(priority: .utility) {
+            usesSharedStore ? KnownArchives(in: store, index: indexResult.get) : KnownArchives(manifests: manifests)
+        }.value
+        if case VaultStoreError.vaultNotMounted? = archives.error { return } // Keep what is known from before.
+        let needed = await sharedFilesNeeded(of: scanResult?.models ?? [], by: archives)
+        // Another vault may have been chosen, or a sync that started later may already be done.
+        guard config.vaultPath == vaultPath, thisSync == vaultSyncCount else { return }
+        knownArchives = archives
+        neededByArchives = needed
+    }
+
+    private func sharedFilesNeeded(of models: [LocalModel], by archives: KnownArchives) async -> SharedFilesNeededByArchives {
+        await Task.detached(priority: .utility) {
+            SharedFilesNeededByArchives(of: models, by: archives)
+        }.value
     }
 
     public func refreshAuditLog() async {
@@ -406,6 +442,10 @@ public final class AppState {
             targetPath = url.path
         } else {
             targetPath = url.appendingPathComponent("ModelVault").path
+        }
+        if config.vaultPath != targetPath { // What the other vault's archives need doesn't matter for this one.
+            knownArchives = .none
+            neededByArchives = .none
         }
         config.vaultPath = targetPath
         saveConfig()

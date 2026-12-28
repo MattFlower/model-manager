@@ -31,6 +31,15 @@ public struct HuggingFaceProvider: ModelProvider {
     }
 
     public func scan(root: DiscoveredRoot, env: ProviderEnvironment, installStatus: AppInstallStatus) async throws -> [LocalModel] {
+        let holders = HuggingFaceSharedBlobStore.StoreHolders(hubURL: URL(fileURLWithPath: root.path))
+        return try scan(root: root, env: env, installStatus: installStatus, holders: holders)
+    }
+
+    /// `holders` is for the root.
+    func scan(
+        root: DiscoveredRoot, env: ProviderEnvironment, installStatus: AppInstallStatus,
+        holders: HuggingFaceSharedBlobStore.StoreHolders
+    ) throws -> [LocalModel] {
         let fm = FileManager.default
         let rootURL = URL(fileURLWithPath: root.path)
         guard let entries = try? fm.contentsOfDirectory(
@@ -48,7 +57,7 @@ public struct HuggingFaceProvider: ModelProvider {
                 continue
             }
 
-            let walk = try HuggingFaceSharedBlobStore.walkRepo(at: entryURL)
+            let walk = try HuggingFaceSharedBlobStore.walkRepo(at: entryURL, holders: holders)
             if walk.files.isEmpty && walk.symlinks.isEmpty { continue }
 
             let displayName = Self.parseRepoDisplayName(folderName)

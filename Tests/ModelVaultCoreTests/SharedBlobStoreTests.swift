@@ -81,9 +81,10 @@ struct SharedBlobStoreTests {
             try Data((entries + path + "\n").utf8).write(to: refs)
         }
 
-        /// Rewrites the stored file's `.refs` so that it lists only `repo`, whatever else links to the file.
-        func listOnly(_ repo: String) throws {
-            try Data("models--org--\(repo)/blobs/\(SyntheticSandbox.sha256Hex(weights))\n".utf8).write(to: refs)
+        /// Rewrites the stored file's `.refs` so that it lists only `repos`, whatever else links to the file.
+        func list(_ repos: String...) throws {
+            let etag = SyntheticSandbox.sha256Hex(weights)
+            try Data(repos.map { "models--org--\($0)/blobs/\(etag)\n" }.joined().utf8).write(to: refs)
         }
 
         /// Archives `model`, then removes the local copy. Returns the bytes reported as freed.
@@ -161,6 +162,8 @@ struct SharedBlobStoreTests {
             try vault.writeManifestAtomically(manifest)
             return manifest
         }
+
+        func knownArchives() -> KnownArchives { KnownArchives(in: vault, index: vault.loadManifestIndex) }
 
         func snapshotContents(_ repo: String) throws -> Data {
             try Data(contentsOf: hub.appendingPathComponent("models--org--\(repo)/snapshots/rev1/model-Q8_0.gguf"))
@@ -680,7 +683,7 @@ struct SharedBlobStoreTests {
             let hardLink = fixture.hub.appendingPathComponent("models--org--A/blobs/second-etag")
             try FileManager.default.linkItem(at: fixture.storeBlob, to: hardLink)
         }
-        try fixture.listOnly("B")
+        try fixture.list("B")
 
         let model = try #require(await fixture.scan().models.first { $0.displayName == "org/A" })
         #expect(model.sharedBytes == PathHelpers.fileAttributes(at: fixture.storeBlob).allocated)
@@ -826,11 +829,13 @@ struct SharedBlobStoreTests {
         if folder != "models--org--B" {
             try FileManager.default.moveItem(at: fixture.hub.appendingPathComponent("models--org--B"), to: other)
         }
-        try fixture.listOnly("A")
+        try fixture.list("A")
 
         let model = try #require(await fixture.scan().models.first { $0.displayName == "org/A" })
         let blobBytes = PathHelpers.fileAttributes(at: fixture.storeBlob).allocated
-        #expect(try await fixture.freeLocalCopy(of: model) == model.allocatedBytes - blobBytes)
+        #expect(model.sharedBytes == blobBytes)
+        #expect(model.reclaimableBytes == model.allocatedBytes - blobBytes)
+        #expect(try await fixture.freeLocalCopy(of: model) == model.reclaimableBytes)
         #expect(!FileManager.default.fileExists(atPath: model.fullPath))
         #expect(try Data(contentsOf: other.appendingPathComponent("snapshots/rev1/model-Q8_0.gguf")) == Self.weights)
     }
@@ -854,10 +859,192 @@ struct SharedBlobStoreTests {
         try #require(fm.fileExists(atPath: linkURL.path)) // The link works before cleanup.
 
         let model = try #require(await fixture.scan().models.first { $0.displayName == "org/A" })
-        _ = try await fixture.freeLocalCopy(of: model)
+        #expect(try await fixture.freeLocalCopy(of: model) == model.reclaimableBytes)
         #expect(!fm.fileExists(atPath: model.fullPath))
         #expect(fixture.storeBlobExists)
         if let file { #expect(try Data(contentsOf: other.appendingPathComponent(file)) == Self.weights) }
+    }
+
+    @Test("Shared weights are reclaimable only with every repo that links to them, even one that .refs leaves out", arguments: [
+        "models--org--C", "datasets--org--C",
+    ])
+    func batchWithRepoMissingFromRefs(folder: String) async throws {
+        let fixture = try Fixture(repos: ["A", "B", "C"])
+        defer { fixture.sandbox.cleanup() }
+        if folder != "models--org--C" {
+            try FileManager.default.moveItem(
+                at: fixture.hub.appendingPathComponent("models--org--C"), to: fixture.hub.appendingPathComponent(folder)
+            )
+        }
+        try fixture.list("A", "B")
+        let blobBytes = PathHelpers.fileAttributes(at: fixture.storeBlob).allocated
+
+        let scan = await fixture.scan()
+        func batch(_ models: [LocalModel]) -> (reclaimableBytes: Int64, remainingSharedBytes: Int64) {
+            ProviderRegistry.computeBatchReclaimableBytes(selected: models, sharedBlobRefCounts: scan.sharedBlobRefCounts)
+        }
+        let listed = scan.models.filter { $0.displayName != "org/C" }
+        try #require(listed.count == 2)
+        #expect(batch(listed).remainingSharedBytes == blobBytes)
+        var freed: Int64 = 0
+        for model in listed { freed += try await fixture.freeLocalCopy(of: model) }
+        #expect(freed == batch(listed).reclaimableBytes)
+        #expect(fixture.storeBlobExists)
+
+        // A scan finds models but not datasets, so only a model can be selected too.
+        if let unlisted = scan.models.first(where: { $0.displayName == "org/C" }) {
+            #expect(batch(scan.models) == (scan.totalLocalAllocatedBytes, 0))
+            freed += try await fixture.freeLocalCopy(of: unlisted)
+            #expect(freed == scan.totalLocalAllocatedBytes)
+            #expect(!fixture.storeBlobExists)
+        }
+    }
+
+    @Test("A repo's second link that .refs leaves out doesn't stand in for another repo's link")
+    func batchWithLinkMissingFromRefs() async throws {
+        let fixture = try Fixture(repos: ["A", "B"])
+        defer { fixture.sandbox.cleanup() }
+        try fixture.addLink("models--org--A/blobs/second-etag", to: "../../blobs/c3/\(Self.xetHash)")
+        try fixture.list("A", "B")
+
+        let scan = await fixture.scan()
+        let model = try #require(scan.models.first { $0.displayName == "org/A" })
+        let batch = ProviderRegistry.computeBatchReclaimableBytes(selected: [model], sharedBlobRefCounts: scan.sharedBlobRefCounts)
+        #expect(batch.remainingSharedBytes == PathHelpers.fileAttributes(at: fixture.storeBlob).allocated)
+        #expect(batch.reclaimableBytes == model.reclaimableBytes)
+        #expect(try await fixture.freeLocalCopy(of: model) == model.reclaimableBytes)
+    }
+
+    @Test("A repo's own link counts once, however .refs spells it", arguments: [
+        "./models--org--Solo//blobs/etag", "models--org--Solo/../models--org--Solo/blobs/etag",
+        "MODELS--ORG--SOLO/blobs/etag", // The same link if the volume ignores case, otherwise a stale entry.
+        "models--org--Solo/snapshots/rev1/model-Q8_0.gguf", // Leads to the file through the link in `blobs/`.
+    ])
+    func ownLinkInRefs(listed: String) async throws {
+        let fixture = try Fixture(repos: ["Solo"])
+        defer { fixture.sandbox.cleanup() }
+        try Data((listed.replacingOccurrences(of: "etag", with: Self.etag) + "\n").utf8).write(to: fixture.refs)
+
+        let model = try #require(await fixture.scan().models.first)
+        #expect(model.sharedBytes == 0)
+        #expect(try await fixture.freeLocalCopy(of: model) == model.allocatedBytes)
+        #expect(!fixture.storeBlobExists)
+    }
+
+    @Test("A repo's own link counts once, whatever else in the repo leads to the stored file", arguments: [
+        (link: "blobs/shard", target: "../../blobs/c3"), ("aaa", "blobs"), ("snapshots/self", ".."),
+        ("snapshots/rev1/direct.gguf", "../../../blobs/c3/\(xetHash)"),
+        // Scans leave these out.
+        ("blobs/.DS_Store", "../../blobs/c3/\(xetHash)"), ("blobs/Some.app/etag", "../../../blobs/c3/\(xetHash)"),
+    ])
+    func otherLinksInRepoAreNotHolders(link: String, target: String) async throws {
+        let fixture = try Fixture(repos: ["Solo", "Other"])
+        defer { fixture.sandbox.cleanup() }
+        let linkURL = fixture.hub.appendingPathComponent("models--org--Solo").appendingPathComponent(link)
+        try FileManager.default.createDirectory(at: linkURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(atPath: linkURL.path, withDestinationPath: target)
+        try Data().write(to: fixture.hub.appendingPathComponent("blobs/zz")) // A stray file doesn't matter either.
+
+        let scan = await fixture.scan()
+        let both = ProviderRegistry.computeBatchReclaimableBytes(selected: scan.models, sharedBlobRefCounts: scan.sharedBlobRefCounts)
+        #expect(both == (scan.totalLocalAllocatedBytes, 0))
+
+        try FileManager.default.removeItem(at: fixture.hub.appendingPathComponent("models--org--Other"))
+        let model = try #require(await fixture.scan().models.first)
+        #expect(model.sharedBytes == 0)
+        #expect(model.reclaimableBytes == model.allocatedBytes)
+    }
+
+    @Test("A repo that lost some of its links since the scan still counts once", arguments: [false, true], [1, 2])
+    func linksGoneSinceScan(usedByAnotherRepo: Bool, goneLinks: Int) async throws {
+        let fixture = try Fixture(repos: usedByAnotherRepo ? ["A", "B"] : ["A"])
+        defer { fixture.sandbox.cleanup() }
+        try fixture.addLink("models--org--A/blobs/second-etag", to: "../../blobs/c3/\(Self.xetHash)")
+        let model = try #require(await fixture.scan().models.first { $0.displayName == "org/A" })
+        for name in ["second-etag", Self.etag].prefix(goneLinks) {
+            try FileManager.default.removeItem(at: fixture.hub.appendingPathComponent("models--org--A/blobs/\(name)"))
+        }
+
+        let blobBytes = PathHelpers.fileAttributes(at: fixture.storeBlob).allocated
+        let report = await fixture.engine.preflightArchive(models: [model], options: fixture.options, checkProcesses: false)
+        // The same steps as cleanup, which can't run here because the repo no longer matches an archive.
+        let repoURL = URL(fileURLWithPath: model.fullPath)
+        let unused = HuggingFaceSharedBlobStore.storeBlobsUsedOnly(byRepoAt: repoURL, files: model.files) { [] }
+        try FileManager.default.removeItem(at: repoURL)
+        let freed = unused.reduce(0) {
+            $0 + HuggingFaceSharedBlobStore.removeIfUnreferenced($1, remove: FileManager.default.removeItem(at:))
+        }
+        #expect(fixture.storeBlobExists == usedByAnotherRepo)
+        #expect(freed + report.sharedLocalBytesRetained == blobBytes)
+        #expect(freed == (usedByAnotherRepo ? 0 : blobBytes))
+    }
+
+    @Test("A stored file with two names in the store isn't reclaimable if each of two repos uses another name")
+    func twoStoreNames() async throws {
+        let fixture = try Fixture(repos: ["A", "B"])
+        defer { fixture.sandbox.cleanup() }
+        let fm = FileManager.default
+        let secondHash = String(Self.xetHash.reversed())
+        let secondName = fixture.hub.appendingPathComponent("blobs/\(secondHash.prefix(2))/\(secondHash)")
+        try fm.createDirectory(at: secondName.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try fm.linkItem(at: fixture.storeBlob, to: secondName)
+        let link = "models--org--B/blobs/\(Self.etag)"
+        try fm.removeItem(at: fixture.hub.appendingPathComponent(link))
+        try fm.createSymbolicLink(
+            atPath: fixture.hub.appendingPathComponent(link).path, withDestinationPath: "../../blobs/\(secondHash.prefix(2))/\(secondHash)"
+        )
+        try fixture.list("A")
+        try Data((link + "\n").utf8).write(to: HuggingFaceSharedBlobStore.manifestURL(for: secondName))
+
+        let scan = await fixture.scan()
+        try #require(scan.models.count == 2)
+        let both = ProviderRegistry.computeBatchReclaimableBytes(selected: scan.models, sharedBlobRefCounts: scan.sharedBlobRefCounts)
+        #expect(both.remainingSharedBytes == PathHelpers.fileAttributes(at: fixture.storeBlob).allocated)
+        // Cleanup of A keeps the first name, because B links to the same file. Nothing removes that name later.
+        var freed: Int64 = 0
+        for model in scan.models { freed += try await fixture.freeLocalCopy(of: model) }
+        #expect(freed == both.reclaimableBytes)
+        #expect(fixture.storeBlobExists != fm.fileExists(atPath: secondName.path))
+    }
+
+    @Test("A link in .refs that isn't in a repo keeps the stored file, even if it is a hard link to a repo's own link")
+    func linkInRefsOutsideRepos() async throws {
+        let fixture = try Fixture(repos: ["Solo"])
+        defer { fixture.sandbox.cleanup() }
+        let direct = fixture.hub.appendingPathComponent("models--org--Solo/snapshots/rev1/direct.gguf")
+        try FileManager.default.createSymbolicLink(at: direct, withDestinationURL: fixture.storeBlob)
+        let kept = fixture.hub.appendingPathComponent("blobs/keep")
+        try #require(linkat(AT_FDCWD, direct.path, AT_FDCWD, kept.path, 0) == 0)
+        try Data("models--org--Solo/blobs/\(Self.etag)\nblobs/keep\n".utf8).write(to: fixture.refs)
+
+        let scan = await fixture.scan()
+        let model = try #require(scan.models.first)
+        let blobBytes = PathHelpers.fileAttributes(at: fixture.storeBlob).allocated
+        #expect(model.sharedBytes == blobBytes)
+        let batch = ProviderRegistry.computeBatchReclaimableBytes(selected: [model], sharedBlobRefCounts: scan.sharedBlobRefCounts)
+        #expect(batch == (model.allocatedBytes - blobBytes, blobBytes))
+
+        // The app doesn't free this repo, because its archive would have a link that leads out. Cleanup keeps the file too.
+        try FileManager.default.removeItem(atPath: model.fullPath)
+        #expect(HuggingFaceSharedBlobStore.removeIfUnreferenced(fixture.storeBlob, remove: FileManager.default.removeItem(at:)) == 0)
+        #expect(fixture.storeBlobExists)
+    }
+
+    @Test("A repo that uses another repo's links holds the stored file too", arguments: [
+        (link: "models--org--Other/blobs", target: "../models--org--A/blobs"),
+        (link: "models--org--Other", target: "models--org--A"),
+    ])
+    func linkToAnotherReposBlobsKeepsBlob(link: String, target: String) async throws {
+        let fixture = try Fixture(repos: ["A"])
+        defer { fixture.sandbox.cleanup() }
+        let linkURL = fixture.hub.appendingPathComponent(link)
+        try FileManager.default.createDirectory(at: linkURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(atPath: linkURL.path, withDestinationPath: target)
+
+        let model = try #require(await fixture.scan().models.first { $0.displayName == "org/A" })
+        #expect(model.sharedBytes == PathHelpers.fileAttributes(at: fixture.storeBlob).allocated)
+        #expect(try await fixture.freeLocalCopy(of: model) == model.reclaimableBytes)
+        #expect(fixture.storeBlobExists)
     }
 
     @Test("A store moved within the cache keeps a stored file only if another repo links to it", arguments: [true, false])
@@ -886,7 +1073,7 @@ struct SharedBlobStoreTests {
     func restoreKeepsBlobOfUnlistedRepo() async throws {
         let fixture = try Fixture(repos: ["A", "B"])
         defer { fixture.sandbox.cleanup() }
-        try fixture.listOnly("A")
+        try fixture.list("A")
 
         var options = fixture.options
         options.keepLocalCopyOnArchive = true
@@ -906,11 +1093,11 @@ struct SharedBlobStoreTests {
             try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: blobs.path)
             fixture.sandbox.cleanup()
         }
-        try fixture.listOnly("A")
-        let model = try #require(await fixture.scan().models.first { $0.displayName == "org/A" })
+        try fixture.list("A")
         try fm.setAttributes([.posixPermissions: 0o000], ofItemAtPath: blobs.path)
+        let model = try #require(await fixture.scan().models.first { $0.displayName == "org/A" })
 
-        _ = try await fixture.freeLocalCopy(of: model)
+        #expect(try await fixture.freeLocalCopy(of: model) == model.reclaimableBytes)
         #expect(!fm.fileExists(atPath: model.fullPath))
         #expect(fixture.storeBlobExists)
     }
@@ -1019,6 +1206,83 @@ struct SharedBlobStoreTests {
 
         _ = try await fixture.engine.restore(manifest: oldArchive, options: fixture.options)
         #expect(try fixture.snapshotContents("A") == Self.weights)
+    }
+
+    /// What the app shows for a selection, and the CLI for a provider: the vault was read for every scanned model.
+    private func reclaimable(_ selected: [LocalModel], in scan: ScanResult, by archives: KnownArchives) -> Int64 {
+        ProviderRegistry.computeBatchReclaimableBytes(
+            selected: selected,
+            sharedBlobRefCounts: scan.sharedBlobRefCounts,
+            keptBlobPaths: SharedFilesNeededByArchives(of: scan.models, by: archives).paths(whenArchiving: selected)
+        ).reclaimableBytes
+    }
+
+    @Test("A selection doesn't count a stored file that a links-only archive needs, unless the archive will be replaced")
+    func selectionLeavesOutBlobNeededByArchive() async throws {
+        let fixture = try Fixture(repos: ["A", "B", "C"])
+        defer { fixture.sandbox.cleanup() }
+        let blobBytes = PathHelpers.fileAttributes(at: fixture.storeBlob).allocated
+        let old = try #require(await fixture.scan().models.first { $0.displayName == "org/A" })
+        try fixture.archiveLinksOnly(old)
+
+        // Archiving A again replaces its archive, so nothing needs the file once all three are gone.
+        let all = await fixture.scan()
+        #expect(reclaimable(all.models, in: all, by: fixture.knownArchives()) == all.totalLocalAllocatedBytes)
+
+        try FileManager.default.removeItem(atPath: old.fullPath)
+        let scan = await fixture.scan()
+        try #require(scan.models.count == 2)
+        let expected = scan.totalLocalAllocatedBytes - blobBytes
+        #expect(reclaimable(scan.models, in: scan, by: fixture.knownArchives()) == expected)
+        // The app starts with the manifests it saved from the index.
+        #expect(reclaimable(scan.models, in: scan, by: KnownArchives(manifests: try fixture.vault.loadAllManifests())) == expected)
+
+        // Archiving B again doesn't replace an archive that the index has lost.
+        let ofB = try #require(scan.models.first { $0.displayName == "org/B" })
+        try fixture.archiveLinksOnly(ofB)
+        try FileManager.default.removeItem(at: fixture.vault.indexRootURL)
+        #expect(reclaimable(scan.models, in: scan, by: fixture.knownArchives()) == expected)
+
+        var freed: Int64 = 0
+        for model in scan.models { freed += try await fixture.freeLocalCopy(of: model) }
+        #expect(freed == expected)
+        #expect(fixture.storeBlobExists)
+    }
+
+    @Test("A selection counts no stored file if an archive can't be read, and all of them if there is no archive")
+    func selectionWithUnreadableVault() async throws {
+        let fixture = try Fixture(repos: ["Solo"])
+        let fm = FileManager.default
+        let vaultPath = fixture.vault.rootURL.path
+        defer {
+            try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: vaultPath)
+            fixture.sandbox.cleanup()
+        }
+        let scan = await fixture.scan()
+        let withoutBlob = scan.totalLocalAllocatedBytes - PathHelpers.fileAttributes(at: fixture.storeBlob).allocated
+
+        let missing = fixture.knownArchives()
+        guard case VaultStoreError.vaultNotMounted? = missing.error else {
+            Issue.record("Expected vaultNotMounted, got \(String(describing: missing.error))")
+            return
+        }
+        #expect(reclaimable(scan.models, in: scan, by: missing) == scan.totalLocalAllocatedBytes)
+        #expect(reclaimable(scan.models, in: scan, by: .none) == scan.totalLocalAllocatedBytes)
+
+        // The folder for the vault is there, but nothing has been archived yet.
+        try fm.createDirectory(atPath: vaultPath, withIntermediateDirectories: true)
+        #expect(fixture.knownArchives().error == nil)
+        #expect(reclaimable(scan.models, in: scan, by: fixture.knownArchives()) == scan.totalLocalAllocatedBytes)
+        for permissions in [0o000, 0o444] { // With the second, the names in the folder can be read, but nothing else.
+            try fm.setAttributes([.posixPermissions: permissions], ofItemAtPath: vaultPath)
+            #expect(reclaimable(scan.models, in: scan, by: fixture.knownArchives()) == withoutBlob)
+        }
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: vaultPath)
+
+        try fixture.vault.ensureInitialized()
+        try Data("{".utf8).write(to: fixture.vault.indexFileURL(for: "damaged"))
+        #expect(fixture.knownArchives().error != nil)
+        #expect(reclaimable(scan.models, in: scan, by: fixture.knownArchives()) == withoutBlob)
     }
 
     @Test("An archive keeps a stored file wherever its link is and however it leads there", arguments: [

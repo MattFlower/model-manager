@@ -11,7 +11,9 @@ import Foundation
 enum HuggingFaceSharedBlobStore {
     /// Walks a `models--<org>--<repo>` folder like `PathHelpers.walkModelFolder`, but reports each blob that lives in
     /// the shared store as a file of the repo (read from the store) instead of as a symlink.
-    static func walkRepo(at repoURL: URL) throws -> ModelFolderWalk {
+    ///
+    /// `holders` is for the hub folder that holds the repo. Pass it to walk several repos without reading the hub each time.
+    static func walkRepo(at repoURL: URL, holders: StoreHolders? = nil) throws -> ModelFolderWalk {
         var walk = try PathHelpers.walkModelFolder(rootURL: repoURL)
         let hubURL = repoURL.deletingLastPathComponent()
         var remainingLinks: [SymlinkRecord] = []
@@ -29,6 +31,7 @@ enum HuggingFaceSharedBlobStore {
             remainingLinks.append(link)
         }
 
+        lazy var holdersInHub = holders ?? StoreHolders(hubURL: hubURL)
         let filesInFolder = walk.files.indices
         for (blobURL, links) in linksByBlob {
             let attrs = PathHelpers.fileAttributes(at: blobURL)
@@ -36,7 +39,7 @@ enum HuggingFaceSharedBlobStore {
             // The repo folder can also hold hard links to the stored file, such as when `replaceStoreLinks` could replace
             // only some of the links. They are names of the same file, so its disk space is counted for the links below.
             let hardLinks = hardLinkID == nil ? [] : filesInFolder.filter { walk.files[$0].hardLinkID == hardLinkID }
-            let isShared = isHeld(blobURL, outsideRepoAt: repoURL)
+            let isShared = holdersInHub.isHeld(blobURL, outsideRepoAt: repoURL)
             for index in hardLinks {
                 walk.allocatedBytes -= walk.files[index].allocatedBytes
                 walk.files[index] = walk.files[index].hardLink(hardLinkID, allocatedBytes: 0, isShared: isShared)
@@ -70,6 +73,12 @@ enum HuggingFaceSharedBlobStore {
         return Set(files.compactMap(\.absolutePath).map { URL(fileURLWithPath: $0) }.filter {
             storeEntry($0.pathComponents, in: store) != nil
         })
+    }
+
+    /// The files of a Hugging Face model that live in the shared store rather than in its repo folder.
+    static func storeBlobs(of model: LocalModel) -> Set<URL> {
+        guard model.providerId == .huggingFace else { return [] }
+        return storeBlobs(in: model.files, ofRepoAt: URL(fileURLWithPath: model.fullPath))
     }
 
     /// The shared files of a walked repo that no other repo in the cache and no archive links to, so they may be
@@ -128,8 +137,16 @@ enum HuggingFaceSharedBlobStore {
     /// Every file that a link anywhere in `folders` leads to, and every file at or under `linkTargets`. Links to folders
     /// are followed too. Throws if anything can't be read.
     private static func filesLinked(from folders: [String], linkTargets: [String]) throws -> Set<FileIdentity> {
-        let fm = FileManager.default
         var linked: Set<FileIdentity> = []
+        try followLinks(from: folders, linkTargets: linkTargets) { _, file in linked.insert(FileIdentity(file)) }
+        return linked
+    }
+
+    /// Calls `found` for each file that `filesLinked` returns, with the path that led to it. A file can come up several times.
+    private static func followLinks(
+        from folders: [String], linkTargets: [String], found: (_ path: String, _ file: stat) -> Void
+    ) throws {
+        let fm = FileManager.default
         var foldersToRead: [(path: String, viaLink: Bool)] = []
         // Whether each folder was reached through a link. Links can form loops, so a folder is read again only when
         // a link leads to it for the first time.
@@ -146,7 +163,7 @@ enum HuggingFaceSharedBlobStore {
                     foldersToRead.append((path, viaLink))
                 }
             } else if viaLink {
-                linked.insert(FileIdentity(target))
+                found(path, target)
             }
         }
 
@@ -157,49 +174,104 @@ enum HuggingFaceSharedBlobStore {
                 try visit(folder.path + "/" + name, viaLink: folder.viaLink)
             }
         }
-        return linked
     }
 
-    /// How many repo blobs and extra hard links keep this file's data on disk.
-    /// `Int.max` when that can't be established, because such a file is never deleted.
-    static func holderCount(of blobURL: URL) -> Int {
-        guard let references = liveReferences(to: blobURL), let file = try? fileStatus(blobURL.path, followLinks: false) else {
-            return .max
+    /// Finds what keeps the files in a hub folder's shared store on disk. `.refs` may leave out a repo, so this checks every
+    /// link of every repo in the hub, as cleanup does. That's done once, when this is created.
+    struct StoreHolders {
+        /// A repo folder in the hub, or anything else there except the store.
+        private struct HubEntry: Hashable {
+            let item: FileIdentity
+            /// Where `item` leads if it is a link, otherwise the same.
+            let folder: FileIdentity
         }
-        return references.count + Int(file.st_nlink) - 1
-    }
 
-    /// Whether another repo's blob, or a hard link that isn't in this repo's folder, keeps this file's data on disk. True
-    /// when that can't be established.
-    private static func isHeld(_ blobURL: URL, outsideRepoAt repoURL: URL) -> Bool {
-        // Read from the folder again, because the walk can list a file that is renamed meanwhile under both names. Read
-        // before the file's link count, so that a link made in between can only make the file look shared.
-        let namesInRepo = PathHelpers.hardLinkID(ofFileAt: blobURL) == nil ? [:] : PathHelpers.hardLinkNames(in: repoURL)
-        guard let references = liveReferences(to: blobURL), let file = try? fileStatus(blobURL.path, followLinks: false),
-              let repo = try? fileStatus(repoURL.path, followLinks: true),
-              Int(file.st_nlink) - 1 <= namesInRepo[FileIdentity(file)]?.count ?? 0 else { return true }
-        // Not compared by number, because `.refs` may leave out some of this repo's links.
-        let hubURL = blobURL.deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-        return references.contains { !isInside(FileIdentity(repo), path: hubURL.appendingPathComponent($0).path) }
-    }
+        private let hubURL: URL
+        /// What in the hub links to each file. Has files outside the store too. Nil if part of the hub can't be read.
+        private let entriesByFile: [FileIdentity: Set<HubEntry>]?
 
-    /// Whether `path` is in `folder` or a folder in it, however it is spelled. False if that can't be established.
-    private static func isInside(_ folder: FileIdentity, path: String) -> Bool {
-        var parent = (path as NSString).deletingLastPathComponent
-        var previous: FileIdentity?
-        while let info = try? fileStatus(parent, followLinks: true), FileIdentity(info) != previous { // "/.." is "/".
-            if FileIdentity(info) == folder { return true }
-            previous = FileIdentity(info)
-            parent += "/.."
+        init(hubURL: URL) {
+            self.hubURL = hubURL
+            let hasStore = FileManager.default.fileExists(atPath: hubURL.appendingPathComponent("blobs").path)
+            entriesByFile = hasStore ? try? Self.entriesByFile(inHub: hubURL) : [:]
         }
-        return false
-    }
 
-    /// Whether `linkPath` leads to this very file. False if that can't be established.
-    static func isLink(at linkPath: String, to blobPath: String) -> Bool {
-        guard let target = try? fileStatus(linkPath, followLinks: true),
-              let blob = try? fileStatus(blobPath, followLinks: false) else { return false }
-        return FileIdentity(target) == FileIdentity(blob)
+        /// How many repos and extra hard links keep this file's data on disk. A repo counts once, however many links it has.
+        /// `Int.max` when that can't be established, because such a file is never deleted.
+        func count(of blobURL: URL) -> Int {
+            guard let users = users(of: blobURL), let file = try? fileStatus(blobURL.path, followLinks: false) else { return .max }
+            return users.count + Int(file.st_nlink) - 1
+        }
+
+        /// Whether another repo, or a hard link that isn't in this repo's folder, keeps this file's data on disk. True when
+        /// that can't be established.
+        func isHeld(_ blobURL: URL, outsideRepoAt repoURL: URL) -> Bool {
+            // Read from the folder again, because the walk can list a file that is renamed meanwhile under both names. Read
+            // before the file's link count, so that a link made in between can only make the file look shared.
+            let namesInRepo = PathHelpers.hardLinkID(ofFileAt: blobURL) == nil ? [:] : PathHelpers.hardLinkNames(in: repoURL)
+            guard let users = users(of: blobURL), let file = try? fileStatus(blobURL.path, followLinks: false),
+                  let repo = try? fileStatus(repoURL.path, followLinks: false),
+                  Int(file.st_nlink) - 1 <= namesInRepo[FileIdentity(file)]?.count ?? 0 else { return true }
+            return users.contains { $0 != FileIdentity(repo) }
+        }
+
+        /// Whether `count` includes this repo. False if that can't be established.
+        func isUsed(_ blobURL: URL, byRepoAt repoURL: URL) -> Bool {
+            guard let users = users(of: blobURL), let repo = try? fileStatus(repoURL.path, followLinks: false) else { return false }
+            return users.contains(FileIdentity(repo))
+        }
+
+        /// The items in the hub that link to this file. A link in `.refs` that is outside the hub stands for itself. Nil when
+        /// that can't be established.
+        private func users(of blobURL: URL) -> Set<FileIdentity>? {
+            guard let entriesByFile, let references = liveReferences(to: blobURL),
+                  let file = try? fileStatus(blobURL.path, followLinks: false),
+                  let hub = try? fileStatus(hubURL.path, followLinks: true) else { return nil }
+            let entries = entriesByFile[FileIdentity(file)] ?? []
+            let folders = Set(entries.map(\.folder))
+            var users = Set(entries.map(\.item))
+            for reference in references {
+                // Not compared by path, because `.refs` may spell it differently.
+                let path = hubURL.appendingPathComponent(reference).path
+                guard let link = try? fileStatus(path, followLinks: false) else { return nil }
+                if let user = Self.user(ofLinkAt: path, FileIdentity(link), hub: FileIdentity(hub), knownFolders: folders) {
+                    users.insert(user)
+                }
+            }
+            return users
+        }
+
+        /// The item in the hub that a link is in, or the link itself if it is outside the hub. Nil if it is in `knownFolders`.
+        private static func user(
+            ofLinkAt path: String, _ link: FileIdentity, hub: FileIdentity, knownFolders: Set<FileIdentity>
+        ) -> FileIdentity? {
+            var item = link
+            var parent = (path as NSString).deletingLastPathComponent
+            while let info = try? fileStatus(parent, followLinks: true), FileIdentity(info) != item { // "/.." is "/".
+                if knownFolders.contains(FileIdentity(info)) { return nil }
+                if FileIdentity(info) == hub { return item }
+                item = FileIdentity(info)
+                parent += "/.."
+            }
+            return link
+        }
+
+        private static func entriesByFile(inHub hubURL: URL) throws -> [FileIdentity: Set<HubEntry>] {
+            var entriesByFile: [FileIdentity: Set<HubEntry>] = [:]
+            for name in try FileManager.default.contentsOfDirectory(atPath: hubURL.path) where name != "blobs" {
+                let path = hubURL.appendingPathComponent(name).path
+                guard let item = try reachableFileStatus(path, followLinks: false),
+                      let folder = try reachableFileStatus(path) else { continue }
+                let entry = HubEntry(item: FileIdentity(item), folder: FileIdentity(folder))
+                try followLinks(from: [path], linkTargets: []) { path, file in
+                    // A link to another name of a stored file, such as a hard link in the repo, needs only that name. Those
+                    // are counted by themselves.
+                    guard file.st_nlink == 1 || storeBlob(linkedFrom: URL(fileURLWithPath: path), hubURL: hubURL) != nil else { return }
+                    entriesByFile[FileIdentity(file), default: []].insert(entry)
+                }
+            }
+            return entriesByFile
+        }
     }
 
     /// The `<hub>/blobs/<xx>/<xet-hash>` file that `linkURL` resolves to, or nil if it leads anywhere else.

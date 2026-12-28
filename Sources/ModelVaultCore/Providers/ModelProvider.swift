@@ -291,6 +291,7 @@ public final class ProviderRegistry: Sendable {
         // Scan each winning root
         var allModels: [LocalModel] = []
         var claimedCanonicalPaths = Set<String>()
+        var storeHolders: [String: HuggingFaceSharedBlobStore.StoreHolders] = [:] // By hub folder.
 
         for entry in winningRoots.sorted(by: { $0.root.providerId.specificityRank < $1.root.providerId.specificityRank }) {
             let root = entry.root
@@ -307,7 +308,14 @@ public final class ProviderRegistry: Sendable {
 
             let status = installStatuses[root.providerId] ?? .unknown
             do {
-                var scanned = try await providerObj.scan(root: root, env: env, installStatus: status)
+                var scanned: [LocalModel]
+                if let huggingFace = providerObj as? HuggingFaceProvider {
+                    let holders = HuggingFaceSharedBlobStore.StoreHolders(hubURL: URL(fileURLWithPath: root.path))
+                    storeHolders[root.path] = holders
+                    scanned = try huggingFace.scan(root: root, env: env, installStatus: status, holders: holders)
+                } else {
+                    scanned = try await providerObj.scan(root: root, env: env, installStatus: status)
+                }
                 if !entry.secondaryProviders.isEmpty {
                     for idx in scanned.indices {
                         scanned[idx].secondaryProviders = entry.secondaryProviders
@@ -353,7 +361,7 @@ public final class ProviderRegistry: Sendable {
             models: allModels,
             roots: winningRoots.map(\.root),
             installStatuses: installStatuses,
-            sharedBlobRefCounts: Self.holderCounts(for: allModels, ollamaRefCounts: ollamaRefCounts),
+            sharedBlobRefCounts: Self.holderCounts(for: allModels, ollamaRefCounts: ollamaRefCounts, storeHolders: storeHolders),
             warnings: warnings
         )
     }
@@ -362,10 +370,16 @@ public final class ProviderRegistry: Sendable {
     /// `ScanResult.sharedBlobRefCounts`. `Int.max` when that can't be established.
     ///
     /// `ollamaRefCounts` says how many models use each Ollama blob, by models folder and then by blob name. A blob that is
-    /// missing from its folder's counts has no users.
-    static func holderCounts(for models: [LocalModel], ollamaRefCounts: [String: [String: Int]]) -> [String: Int] {
+    /// missing from its folder's counts has no users. `storeHolders` is what the scan found in each Hugging Face hub folder.
+    /// A hub folder that isn't in it is read now.
+    static func holderCounts(
+        for models: [LocalModel],
+        ollamaRefCounts: [String: [String: Int]],
+        storeHolders: [String: HuggingFaceSharedBlobStore.StoreHolders] = [:]
+    ) -> [String: Int] {
         var counts: [String: Int] = [:]
         var countedPaths: Set<Data> = [] // In UTF-8, as in `computeBatchReclaimableBytes`.
+        var storeHolders = storeHolders
         for model in models {
             for file in model.files where model.mayShare(file) {
                 guard let path = file.absolutePath, let key = file.sharedBlobKey,
@@ -380,9 +394,14 @@ public final class ProviderRegistry: Sendable {
                 var holders = names
                 if model.isInSharedStore(file) {
                     let url = URL(fileURLWithPath: path)
-                    holders = model.providerId == .huggingFace
-                        ? HuggingFaceSharedBlobStore.holderCount(of: url)
-                        : names - 1 + (ollamaRefCounts[model.rootPath].map { $0[url.lastPathComponent] ?? 0 } ?? 1)
+                    if model.providerId == .huggingFace {
+                        let ofHub = storeHolders[model.rootPath]
+                            ?? HuggingFaceSharedBlobStore.StoreHolders(hubURL: URL(fileURLWithPath: model.rootPath))
+                        storeHolders[model.rootPath] = ofHub
+                        holders = ofHub.count(of: url)
+                    } else {
+                        holders = names - 1 + (ollamaRefCounts[model.rootPath].map { $0[url.lastPathComponent] ?? 0 } ?? 1)
+                    }
                 }
                 counts[key] = holders == .max ? .max : (counts[key] ?? names) + holders - names
             }
@@ -401,11 +420,13 @@ public final class ProviderRegistry: Sendable {
         for model in models {
             let ollamaBlobs = model.providerId == .ollama
                 ? OllamaProvider.blobNames(inManifestAt: URL(fileURLWithPath: model.fullPath)) ?? [] : []
+            var checkedPaths: Set<String> = [] // A model counts once for each, however many links it has to it.
             for file in model.files where model.mayShare(file) && model.isInSharedStore(file) {
-                guard let path = file.absolutePath, let key = file.sharedBlobKey else { continue }
+                guard let path = file.absolutePath, let key = file.sharedBlobKey, checkedPaths.insert(path).inserted else { continue }
+                let url = URL(fileURLWithPath: path)
                 let isUsed = model.providerId == .ollama
-                    ? ollamaBlobs.contains(URL(fileURLWithPath: path).lastPathComponent)
-                    : HuggingFaceSharedBlobStore.isLink(at: model.fullPath + "/" + file.relativePath, to: path)
+                    ? ollamaBlobs.contains(url.lastPathComponent)
+                    : storeHolders[model.rootPath]?.isUsed(url, byRepoAt: URL(fileURLWithPath: model.fullPath)) ?? true
                 if !isUsed { addGoneHolder(of: key) }
             }
         }
@@ -450,8 +471,9 @@ public final class ProviderRegistry: Sendable {
                 if isKept { keptBlobs.insert(key) }
                 blobAllocatedSize[key] = max(blobAllocatedSize[key] ?? 0, file.allocatedBytes)
                 if model.isInSharedStore(file) {
-                    // The model's own link to the file. Its name in the store goes with the last model that uses it.
-                    selectedHolders[key, default: []].insert(Data((model.fullPath + "/" + file.relativePath).utf8))
+                    // The model, once for each name in the store, however many links it has to that name. The name goes with
+                    // the last model that uses it.
+                    selectedHolders[key, default: []].insert(Data((model.fullPath + "/" + path).utf8))
                 } else {
                     // By path, because folders that overlap can list one name in two models.
                     selectedHolders[key, default: []].insert(Data(path.utf8))

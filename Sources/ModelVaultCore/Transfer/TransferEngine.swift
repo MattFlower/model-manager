@@ -252,7 +252,7 @@ public actor TransferEngine {
                 if model.providerId == .ollama {
                     pathsToCheck = Array(Set([model.fullPath] + model.files.compactMap(\.absolutePath)))
                 } else {
-                    pathsToCheck = [model.fullPath] + Self.sharedStoreBlobs(of: model).map(\.path)
+                    pathsToCheck = [model.fullPath] + HuggingFaceSharedBlobStore.storeBlobs(of: model).map(\.path)
                 }
                 let check = await ProcessGuard.inspect(
                     providerId: model.providerId,
@@ -282,8 +282,9 @@ public actor TransferEngine {
             }
         }
 
-        let kept = sharedBlobsKeptForArchives(whenArchiving: models, index: index)
-        warnings += kept.warnings
+        let archives = models.contains(where: \.usesHuggingFaceSharedStore) ? KnownArchives(in: vault, index: index.get) : .none
+        let neededByArchives = SharedFilesNeededByArchives(of: models, by: archives)
+        warnings += Self.warnings(about: neededByArchives, by: archives, whenArchiving: models)
         let modelsNow = models.map(Self.asOnDisk)
         let ollamaRoots = Set(models.filter { $0.providerId == .ollama }.map(\.rootPath))
         let ollamaRefCounts = Dictionary(uniqueKeysWithValues: ollamaRoots.map {
@@ -292,7 +293,7 @@ public actor TransferEngine {
         let batch = ProviderRegistry.computeBatchReclaimableBytes(
             selected: modelsNow,
             sharedBlobRefCounts: ProviderRegistry.holderCounts(for: modelsNow, ollamaRefCounts: ollamaRefCounts),
-            keptBlobPaths: kept.paths
+            keptBlobPaths: neededByArchives.paths(whenArchiving: models)
         )
 
         if batch.remainingSharedBytes > 0 {
@@ -347,51 +348,23 @@ public actor TransferEngine {
         )
     }
 
-    /// The shared files of `models` that cleanup will keep because an archive in the vault needs them, by path.
-    private func sharedBlobsKeptForArchives(
-        whenArchiving models: [LocalModel],
-        index: Result<VaultIndexLoadResult, any Error>
-    ) -> (paths: Set<String>, warnings: [SafetyWarning]) {
-        let sources = models.filter { !Self.sharedStoreBlobs(of: $0).isEmpty }
-        guard !sources.isEmpty else { return ([], []) }
-
-        let archives: [VaultArchive]
-        do {
-            let index = try {
-                do {
-                    return try index.get()
-                } catch VaultStoreError.vaultNotMounted where FileManager.default.fileExists(atPath: vault.archivesRootURL.path) {
-                    // The vault lost its metadata and index. Archiving creates both again before cleanup looks for archives.
-                    return VaultIndexLoadResult(manifests: [], corruptFiles: [])
-                }
-            }()
-            let replacedKeys = Set(models.map(\.id)) // Archiving these again makes their old archives in the index go away.
-            archives = try vault.everyArchive(index: index).filter {
-                $0.unlistedFolder != nil || !replacedKeys.contains($0.manifest.modelKey)
-            }
-        } catch VaultStoreError.vaultNotMounted {
-            return ([], []) // There is no vault yet, so there are no archives.
-        } catch {
-            return (Set(sources.flatMap { Self.sharedStoreBlobs(of: $0) }.map(\.path)), [SafetyWarning(
+    /// Says which archives need shared files of `models`, so that cleanup will keep those.
+    private static func warnings(
+        about needed: SharedFilesNeededByArchives, by archives: KnownArchives, whenArchiving models: [LocalModel]
+    ) -> [SafetyWarning] {
+        switch archives.error {
+        case nil, VaultStoreError.vaultNotMounted?:
+            break // If there is no vault yet, there are no archives.
+        case let error?:
+            return [SafetyWarning(
                 severity: .warning,
                 title: "Shared Hugging Face files will stay on Mac",
                 detail: "Not every archive on the share can be read. One of them might need the shared files, so none will be deleted. (\(MessageText.singleLine(error.localizedDescription)))"
-            )])
+            )]
         }
 
-        var paths: Set<String> = []
-        var warnings: [SafetyWarning] = []
-        for archive in archives {
-            var needed: Set<String> = []
-            for manifest in archive.allManifests where manifest.isIncomplete {
-                for model in sources {
-                    let repoURL = URL(fileURLWithPath: model.fullPath)
-                    let blobs = HuggingFaceSharedBlobStore.storeBlobs(in: model.files, ofRepoAt: repoURL, neededBy: manifest)
-                    needed.formUnion(blobs.map(\.path))
-                }
-            }
-            guard !needed.isEmpty else { continue }
-            paths.formUnion(needed)
+        return needed.needs(whenArchiving: models).map { need in
+            let archive = need.archive
             let name = MessageText.singleLine(archive.manifest.displayName)
             let advice = if let unlistedFolder = archive.unlistedFolder {
                 " The archive isn't in the share's index, so it isn't shown in the app. It's in \(MessageText.singleLine(unlistedFolder))."
@@ -403,13 +376,12 @@ public actor TransferEngine {
             } else {
                 ""
             }
-            warnings.append(SafetyWarning(
+            return SafetyWarning(
                 severity: .warning,
                 title: "The archive of \(name) needs files on this Mac",
-                detail: "It holds only links to \(needed.count) shared file(s) of this selection, so those will stay on disk.\(advice)"
-            ))
+                detail: "It holds only links to \(need.paths.count) shared file(s) of this selection, so those will stay on disk.\(advice)"
+            )
         }
-        return (paths, warnings)
     }
 
     public func preflightRestore(
@@ -1940,7 +1912,7 @@ public actor TransferEngine {
         if fm.fileExists(atPath: targetURL.path) {
             // Hugging Face weights can live outside the repo folder, in the shared store: remove the repo's links
             // first, then only the shared files that nothing links to any more, in the cache or from an archive.
-            let storeBlobs = Self.sharedStoreBlobs(of: model)
+            let storeBlobs = HuggingFaceSharedBlobStore.storeBlobs(of: model)
             var removableBlobs = storeBlobs.isEmpty
                 ? [] : HuggingFaceSharedBlobStore.storeBlobsUsedOnly(
                     byRepoAt: targetURL, files: model.files, archives: vault.loadEveryManifest
@@ -2028,12 +2000,6 @@ public actor TransferEngine {
     /// 0 if the file has another hard link, because that keeps its data on disk.
     private static func bytesFreedByDeletingFile(at url: URL) -> Int64 {
         PathHelpers.hardLinkID(ofFileAt: url) == nil ? PathHelpers.fileAttributes(at: url).allocated : 0
-    }
-
-    /// The files of a Hugging Face model that live in the cache-wide shared store rather than in its repo folder.
-    private static func sharedStoreBlobs(of model: LocalModel) -> Set<URL> {
-        guard model.providerId == .huggingFace else { return [] }
-        return HuggingFaceSharedBlobStore.storeBlobs(in: model.files, ofRepoAt: URL(fileURLWithPath: model.fullPath))
     }
 
     /// Returns where the files are in the Trash, or the bytes freed immediately if they were deleted.

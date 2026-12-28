@@ -91,6 +91,20 @@ struct ModelVaultCLI {
             let stubBytes = stubModels.reduce(Int64(0)) { $0 + $1.allocatedBytes }
             print("Hidden \(stubModels.count) Hugging Face metadata stub(s) (\(ByteFormatting.format(stubBytes))); pass --include-stubs to show them.")
         }
+        var archives = KnownArchives.none
+        if let vaultPath = config.vaultPath, !vaultPath.isEmpty, visibleModels.contains(where: \.usesHuggingFaceSharedStore) {
+            let vault = VaultStore(rootPath: vaultPath)
+            archives = KnownArchives(in: vault, index: vault.loadManifestIndex)
+        }
+        let neededByArchives = SharedFilesNeededByArchives(of: visibleModels, by: archives)
+        switch archives.error {
+        case nil:
+            break
+        case VaultStoreError.vaultNotMounted?:
+            print("The vault can't be reached. Reclaimable sizes may include shared Hugging Face files that its archives need.")
+        case let error?:
+            print("Not every archive in the vault can be read, so no shared Hugging Face file counts as reclaimable. (\(MessageText.singleLine(error.localizedDescription)))")
+        }
         print("")
 
         if visibleModels.isEmpty {
@@ -106,7 +120,8 @@ struct ModelVaultCLI {
             // Counted for the whole group, because a file shared only by listed models is freed once all of them are removed.
             let subtotal = ProviderRegistry.computeBatchReclaimableBytes(
                 selected: items,
-                sharedBlobRefCounts: scan.sharedBlobRefCounts
+                sharedBlobRefCounts: scan.sharedBlobRefCounts,
+                keptBlobPaths: neededByArchives.paths(whenArchiving: items)
             ).reclaimableBytes
             print("== \(providerId.displayName)\(statusTag) (\(items.count) models, \(ByteFormatting.format(subtotal)) reclaimable) ==")
             for m in items {
