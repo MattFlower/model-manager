@@ -1468,7 +1468,7 @@ public actor TransferEngine {
                     }
                     try fm.moveItem(at: localStageDir, to: finalDestURL)
                     // The restored repo holds its own blobs, so shared ones the old copy linked to may now be unused.
-                    _ = removeUnreferencedSharedBlobs(displacedBlobs, mode: .deleteImmediatelyAfterVerify)
+                    _ = removeUnreferencedSharedBlobs(displacedBlobs, ofRepoAt: finalDestURL, mode: .deleteImmediatelyAfterVerify)
                 }
             }
 
@@ -2180,7 +2180,9 @@ public actor TransferEngine {
                 // The stored files are then only second names for data the folder holds. Remove those before the folder
                 // goes, so that nothing is left behind if it can't be moved to the Trash.
                 let heldByRepo = HuggingFaceSharedBlobStore.replaceStoreLinks(inRepoAt: targetURL, files: model.files)
-                _ = removeUnreferencedSharedBlobs(removableBlobs.intersection(heldByRepo), mode: .deleteImmediatelyAfterVerify)
+                _ = removeUnreferencedSharedBlobs(
+                    removableBlobs.intersection(heldByRepo), ofRepoAt: targetURL, mode: .deleteImmediatelyAfterVerify
+                )
                 removableBlobs.subtract(heldByRepo)
             }
             let listsSeparateItems = mode == .moveToTrash && !removableBlobs.isEmpty
@@ -2198,7 +2200,7 @@ public actor TransferEngine {
                 }
                 throw error
             }
-            let removed = removeUnreferencedSharedBlobs(removableBlobs, mode: mode)
+            let removed = removeUnreferencedSharedBlobs(removableBlobs, ofRepoAt: targetURL, mode: mode)
             result.reclaimedBytes = reclaimed + removed.freedBytes
             result.separatelyTrashed = removed.trashed
         }
@@ -2248,13 +2250,16 @@ public actor TransferEngine {
         PathHelpers.hardLinkID(ofFileAt: url) == nil ? PathHelpers.fileAttributes(at: url).allocated : 0
     }
 
-    /// Returns where the files are in the Trash, or the bytes freed immediately if they were deleted.
+    /// `blobs` are those from `storeBlobsUsedOnly`. Returns where the files are in the Trash, or the bytes freed immediately
+    /// if they were deleted.
     private func removeUnreferencedSharedBlobs(
-        _ blobs: Set<URL>, mode: LocalCleanupMode
+        _ blobs: Set<URL>, ofRepoAt repoURL: URL, mode: LocalCleanupMode
     ) -> (trashed: [URL], freedBytes: Int64) {
         var trashed: [URL] = []
         var freedBytes: Int64 = 0
-        for blob in blobs {
+        // Look again, because there may be a new link to one by now, such as in an archive that another computer saved.
+        let unused = HuggingFaceSharedBlobStore.storeBlobsStillUnused(blobs, withoutRepoAt: repoURL, archives: vault.loadEveryManifest)
+        for blob in unused {
             let freed = HuggingFaceSharedBlobStore.removeIfUnreferenced(blob) { url in
                 if let inTrash = try removeOrTrash(url: url, mode: mode) { trashed.append(inTrash) }
                 // Keep the manifest when trashing, so "Put Back" restores a blob that is still tracked.

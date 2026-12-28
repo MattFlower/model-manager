@@ -458,6 +458,19 @@ public struct ArchiveManifest: Codable, Sendable, Hashable, Identifiable {
             return target.starts(with: repo) ? nil : (link, "/" + target.joined(separator: "/"))
         }
     }
+
+    /// Whether the path from `unarchivedFiles` is certain to be where `link` leads once the repo is restored. After a link,
+    /// ".." leads to the parent of the folder that the link leads to, which can't be told by name. So this is true only if
+    /// each ".." is at the start of the target, where it leaves folders that restoring creates.
+    func leadsWhereItsNameSays(_ link: SymlinkRecord) -> Bool {
+        let target = PathHelpers.components(link.target)
+        if link.target.hasPrefix("/") { return !target.contains("..") }
+        let folders = PathHelpers.components("\(originalRelativePath)/\(link.linkPath)").dropLast()
+        guard PathHelpers.components(originalRelativePath).count == 1, !folders.contains(".."),
+              !symlinks.contains(where: { link.linkPath.hasPrefix($0.linkPath + "/") }) else { return false }
+        let start = target.prefix { $0 == "." || $0 == ".." }
+        return start.count { $0 == ".." } <= folders.count { $0 != "." } && !target.dropFirst(start.count).contains("..")
+    }
 }
 
 /// Unified UI/CLI item combining a local model, an archived manifest, or both.
