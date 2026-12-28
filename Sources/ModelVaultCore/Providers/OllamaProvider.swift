@@ -41,11 +41,51 @@ private struct OllamaManifestEntry {
     var isInManifestsFolder: Bool { relativePath.hasPrefix(OllamaModelName.manifestsFolder + "/") }
 }
 
-/// A manifest, or a folder of manifests, that can't be read. Its models might use any of the files in `blobs/`.
+/// A manifest, a folder of manifests, or a whole models folder that can't be read. Its models might use any of the files in
+/// `blobs/`.
 struct UnreadableOllamaManifest: LocalizedError {
     let path: String
 
     var errorDescription: String? { "\(MessageText.singleLine(path)) can't be read." }
+}
+
+/// An Ollama models folder that was found along with the one that a model is in. Someone who uses two can make `blobs` in one
+/// a link to `blobs` in the other, and then the models of both use the same files.
+public struct OtherOllamaFolder: Codable, Sendable, Hashable {
+    public let path: String
+    /// False only if it was certain in the scan that the folders had different `blobs`.
+    public let mayHaveSharedBlobsInScan: Bool
+
+    /// `rootPath` is the models folder that the model is in.
+    init(path: String, besides rootPath: String) {
+        self.path = path
+        do {
+            let blobs = try Self.blobsFolder(in: rootPath)
+            mayHaveSharedBlobsInScan = try blobs != nil && blobs == Self.blobsFolder(in: path)
+        } catch {
+            mayHaveSharedBlobsInScan = true
+        }
+    }
+
+    /// Whether both folders have the same `blobs` now. Throws if that can't be told.
+    func sharesBlobs(with rootPath: String) throws -> Bool {
+        guard let blobs = try Self.blobsFolder(in: rootPath) else { return false }
+        if let otherBlobs = try Self.blobsFolder(in: path) { return otherBlobs == blobs }
+        // Its models may still exist, such as on a disk that was disconnected after the scan.
+        if mayHaveSharedBlobsInScan { throw UnreadableOllamaManifest(path: path) }
+        return false
+    }
+
+    /// The `blobs` folder of a models folder, or nil if there is certainly none.
+    private static func blobsFolder(in path: String) throws -> FileIdentity? {
+        do {
+            return FileIdentity(try fileStatus(path + "/blobs", followLinks: true))
+        } catch let error as POSIXError where [.ENOENT, .ENOTDIR].contains(error.code) {
+            return nil
+        } catch {
+            throw UnreadableOllamaManifest(path: path)
+        }
+    }
 }
 
 public struct OllamaProvider: ModelProvider {
@@ -86,8 +126,9 @@ public struct OllamaProvider: ModelProvider {
 
         var parsed: [ParsedModel] = []
         var globalBlobRefCounts: [String: Int] = [:]
+        var seenFolders: Set<FileIdentity> = []
 
-        let entriesByName = Dictionary(grouping: Self.manifestEntries(in: rootURL)) {
+        let entriesByName = Dictionary(grouping: Self.manifestEntries(in: rootURL, seenFolders: &seenFolders)) {
             OllamaModelName(manifestPath: $0.relativePath)
         }
         for (name, allEntries) in entriesByName {
@@ -111,6 +152,13 @@ public struct OllamaProvider: ModelProvider {
             }
             entries.sort { (rank($0), $0.relativePath) < (rank($1), $1.relativePath) }
             parsed.append(ParsedModel(name: name, entries: entries, digests: digests.sorted()))
+        }
+
+        let otherFolders = await discoverRoots(env: env).filter { $0.canonicalPath != root.canonicalPath }
+            .map { OtherOllamaFolder(path: $0.path, besides: root.path) }
+        // Nil if a manifest there can't be read, because that model might use any blob.
+        let blobsUsedInOtherFolders = try? otherFolders.filter(\.mayHaveSharedBlobsInScan).reduce(into: Set<String>()) {
+            $0.formUnion(try Self.usedBlobs(in: $1.path, seenFolders: &seenFolders))
         }
 
         // Step 2: Build LocalModel entries with accurate exclusive vs shared blob accounting
@@ -144,6 +192,7 @@ public struct OllamaProvider: ModelProvider {
                 }
                 let bAttrs = PathHelpers.fileAttributes(at: blobURL)
                 let refCount = globalBlobRefCounts[blobName] ?? 1
+                let mayBeUsedInOtherFolders = blobsUsedInOtherFolders?.contains(blobName.lowercased()) ?? true
                 let hardLinkID = PathHelpers.hardLinkID(ofFileAt: blobURL)
                 let expectedSHA = blobName.hasPrefix("sha256-") ? String(blobName.dropFirst("sha256-".count)) : nil
 
@@ -155,7 +204,7 @@ public struct OllamaProvider: ModelProvider {
                     sha256: expectedSHA,
                     modifiedAt: bAttrs.modified,
                     accessedAt: bAttrs.accessed,
-                    isSharedBlob: refCount > 1 || hardLinkID != nil,
+                    isSharedBlob: refCount > 1 || mayBeUsedInOtherFolders || hardLinkID != nil,
                     hardLinkID: hardLinkID
                 ))
 
@@ -195,6 +244,7 @@ public struct OllamaProvider: ModelProvider {
                     entry.linkTarget.map { SymlinkRecord(linkPath: entry.relativePath, target: $0) }
                 },
                 ollamaBlobDigests: item.digests,
+                otherOllamaFolders: otherFolders,
                 modifiedAt: latestMod,
                 accessedAt: latestAcc,
                 metadata: meta,
@@ -207,34 +257,64 @@ public struct OllamaProvider: ModelProvider {
     }
 
     /// Re-computes how many models use each blob directly from disk (never relies on stale UI state before deleting blobs!).
-    /// Keyed by blob name and without hard links, so these can't be used as `ScanResult.sharedBlobRefCounts`.
+    /// Also counts the models in those of `otherFolders` that have the same `blobs` now.
+    /// Keyed by blob name in lower case, because two manifests may write a digest differently, and without hard links, so
+    /// these can't be used as `ScanResult.sharedBlobRefCounts`.
     /// Throws if any manifest can't be read, because that model might use any blob.
-    public static func liveLocalBlobRefCounts(in modelsRootPath: String) throws -> [String: Int] {
+    public static func liveLocalBlobRefCounts(
+        in modelsRootPath: String, otherFolders: [OtherOllamaFolder] = []
+    ) throws -> [String: Int] {
         let rootPath = URL(fileURLWithPath: modelsRootPath).path
-        var blobsByModel: [OllamaModelName: Set<String>] = [:]
-        for path in try manifestPaths(in: rootPath, onUnreadable: { throw $0 }) {
-            guard let names = blobNames(inManifestAt: URL(fileURLWithPath: path), modelsRootPath: rootPath) else {
+        // Another folder may have neither, if it has no models.
+        let manifestsFolders = manifestsFolders(in: rootPath)
+        guard !manifestsFolders.allSatisfy(isMissing) else { throw UnreadableOllamaManifest(path: manifestsFolders[0]) }
+
+        let otherPaths = try otherFolders.filter { try $0.sharesBlobs(with: rootPath) }.map { URL(fileURLWithPath: $0.path).path }
+        var counts: [String: Int] = [:]
+        var seenFolders: Set<FileIdentity> = []
+        for folder in [rootPath] + otherPaths {
+            var blobsByModel: [OllamaModelName: Set<String>] = [:]
+            for path in try manifestPaths(in: folder, seenFolders: &seenFolders, onUnreadable: { throw $0 }) {
+                guard let names = blobNames(inManifestAt: URL(fileURLWithPath: path), modelsRootPath: folder) else {
+                    throw UnreadableOllamaManifest(path: path)
+                }
+                let name = OllamaModelName(manifestPath: String(path.dropFirst(folder.count + 1)))
+                blobsByModel[name, default: []].formUnion(names.map { $0.lowercased() })
+            }
+            for name in blobsByModel.values.joined() { counts[name, default: 0] += 1 }
+        }
+        return counts
+    }
+
+    /// The blobs that the models in a models folder use, in lower case as in `liveLocalBlobRefCounts`. Throws if any manifest
+    /// can't be read. For `seenFolders`, see `manifestPaths`.
+    private static func usedBlobs(in modelsRootPath: String, seenFolders: inout Set<FileIdentity>) throws -> Set<String> {
+        var used: Set<String> = []
+        for path in try manifestPaths(in: modelsRootPath, seenFolders: &seenFolders, onUnreadable: { throw $0 }) {
+            guard let names = blobNames(inManifestAt: URL(fileURLWithPath: path), modelsRootPath: modelsRootPath) else {
                 throw UnreadableOllamaManifest(path: path)
             }
-            let name = OllamaModelName(manifestPath: String(path.dropFirst(rootPath.count + 1)))
-            blobsByModel[name, default: []].formUnion(names)
+            used.formUnion(names.map { $0.lowercased() })
         }
-        return blobsByModel.values.reduce(into: [:]) { counts, names in
-            for name in names { counts[name, default: 0] += 1 }
-        }
+        return used
+    }
+
+    private static func manifestsFolders(in modelsRootPath: String) -> [String] {
+        [OllamaModelName.manifestsFolder, OllamaModelName.manifestsV2Folder].map { modelsRootPath + "/" + $0 }
     }
 
     /// Everything in the folders for manifests that isn't a folder. Follows links to folders, as Ollama does. Leaves out
     /// names that start with a dot, because a model's name can't. Calls `onUnreadable` for what can't be read.
+    ///
+    /// Skips the folders in `seenFolders`, and adds those that it visits. Links can form loops, and two models folders can
+    /// have the same manifests.
     private static func manifestPaths(
-        in modelsRootPath: String, onUnreadable: (UnreadableOllamaManifest) throws -> Void
+        in modelsRootPath: String, seenFolders: inout Set<FileIdentity>,
+        onUnreadable: (UnreadableOllamaManifest) throws -> Void
     ) rethrows -> [String] {
-        let folders = [OllamaModelName.manifestsFolder, OllamaModelName.manifestsV2Folder].map { modelsRootPath + "/" + $0 }
         var manifests: [String] = []
         // Older Ollama versions have only the first folder, and current ones delete either when it's empty.
-        var itemsToVisit = folders.filter { !isMissing($0) }
-        if itemsToVisit.isEmpty { try onUnreadable(UnreadableOllamaManifest(path: folders[0])) }
-        var seenFolders: Set<FileIdentity> = [] // Links can form loops.
+        var itemsToVisit = manifestsFolders(in: modelsRootPath).filter { !isMissing($0) }
         while let path = itemsToVisit.popLast() {
             do {
                 let item = try fileStatus(path, followLinks: true)
@@ -402,8 +482,8 @@ public struct OllamaProvider: ModelProvider {
     }
 
     /// The manifests that a scan lists: files, and links to blobs.
-    private static func manifestEntries(in rootURL: URL) -> [OllamaManifestEntry] {
-        manifestPaths(in: rootURL.path, onUnreadable: { _ in }).compactMap { path in
+    private static func manifestEntries(in rootURL: URL, seenFolders: inout Set<FileIdentity>) -> [OllamaManifestEntry] {
+        manifestPaths(in: rootURL.path, seenFolders: &seenFolders, onUnreadable: { _ in }).compactMap { path in
             let relativePath = String(path.dropFirst(rootURL.path.count + 1))
             let linkedBlob = linkedBlobName(at: path, modelsRootPath: rootURL.path)
             let isFile = (try? fileStatus(path, followLinks: false)).map { $0.st_mode & S_IFMT == S_IFREG } ?? false
@@ -423,7 +503,9 @@ public struct OllamaProvider: ModelProvider {
     static func manifestPaths(ofModelAt relativePath: String, in modelsRootPath: String) -> [String] {
         let rootPath = URL(fileURLWithPath: modelsRootPath).path
         let name = OllamaModelName(manifestPath: relativePath)
-        let listed = manifestPaths(in: rootPath, onUnreadable: { _ in }).map { String($0.dropFirst(rootPath.count + 1)) }
+        var seenFolders: Set<FileIdentity> = []
+        let listed = manifestPaths(in: rootPath, seenFolders: &seenFolders, onUnreadable: { _ in })
+            .map { String($0.dropFirst(rootPath.count + 1)) }
             .filter { OllamaModelName(manifestPath: $0) == name }.sorted()
         // Listing misses those in a folder that can't be listed, and those with a name in other case on a volume that ignores
         // case. Ollama finds them by their path.

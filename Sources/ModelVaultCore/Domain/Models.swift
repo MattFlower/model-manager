@@ -255,6 +255,8 @@ public struct LocalModel: Codable, Sendable, Hashable, Identifiable {
     /// `files` of this or another model. By `ModelFileRecord.hardLinkID`.
     public let unlistedHardLinks: [String: [String]]
     public let ollamaBlobDigests: [String]
+    /// For an Ollama model, the other models folders that the scan found. Models there may use the same files.
+    public let otherOllamaFolders: [OtherOllamaFolder]
     public let modifiedAt: Date?
     public let accessedAt: Date?
     public var metadata: ModelMetadata
@@ -284,6 +286,7 @@ public struct LocalModel: Codable, Sendable, Hashable, Identifiable {
         symlinks: [SymlinkRecord] = [],
         unlistedHardLinks: [String: [String]] = [:],
         ollamaBlobDigests: [String] = [],
+        otherOllamaFolders: [OtherOllamaFolder] = [],
         modifiedAt: Date? = nil,
         accessedAt: Date? = nil,
         metadata: ModelMetadata = ModelMetadata(),
@@ -308,6 +311,7 @@ public struct LocalModel: Codable, Sendable, Hashable, Identifiable {
         self.symlinks = symlinks
         self.unlistedHardLinks = unlistedHardLinks
         self.ollamaBlobDigests = ollamaBlobDigests
+        self.otherOllamaFolders = otherOllamaFolders
         self.modifiedAt = modifiedAt
         self.accessedAt = accessedAt
         self.metadata = metadata
