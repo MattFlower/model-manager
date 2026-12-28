@@ -282,10 +282,11 @@ struct ProviderTests {
 
     @Test("The links in a relative path are looked for from the working directory")
     func linksInRelativePath() {
-        // `/tmp` is a link.
+        // `/tmp` is a link. Nothing is there by the other name.
+        let path = "tmp/\(UUID().uuidString)"
         let folder = FileManager.default.currentDirectoryPath
-        #expect(PathHelpers.foldersOfLinks(on: "/tmp/A") == ["/"])
-        #expect(PathHelpers.foldersOfLinks(on: "tmp/A") == PathHelpers.foldersOfLinks(on: folder + "/tmp/A"))
+        #expect(PathHelpers.foldersOfLinks(on: "/" + path) == ["/"])
+        #expect(PathHelpers.foldersOfLinks(on: path) == PathHelpers.foldersOfLinks(on: folder + "/" + path))
     }
 
     @Test("Following a loop of links ends")
