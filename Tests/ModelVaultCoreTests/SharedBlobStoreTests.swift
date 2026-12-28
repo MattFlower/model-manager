@@ -936,6 +936,47 @@ struct SharedBlobStoreTests {
         #expect(try fixture.snapshotContents("A") == Self.weights)
     }
 
+    @Test("Deleting or replacing an outdated archive keeps another archive in its folder that this version can't fully read", arguments: [false, true])
+    func archiveFromNewerVersionIsNotDeleted(archivesAgain: Bool) async throws {
+        let fixture = try Fixture(repos: ["A", "B"])
+        let fm = FileManager.default
+        defer { fixture.sandbox.cleanup() }
+        let models = await fixture.scan().models.sorted { $0.displayName < $1.displayName }
+        try #require(models.count == 2)
+        var copyOnly = fixture.options
+        copyOnly.keepLocalCopyOnArchive = true
+        let listed = try await fixture.engine.archive(model: models[1], options: copyOnly)
+        let folder = fixture.vault.archiveDirectoryURL(for: listed)
+        try fm.removeItem(at: folder)
+        let newer = try fixture.archiveLinksOnly(models[0], folder: listed.archiveFolderRelativePath)
+        try fm.removeItem(at: fixture.vault.indexFileURL(for: newer.archiveId))
+        let folderManifest = folder.appendingPathComponent("archive-manifest.json")
+        func setProvider(_ provider: String) throws {
+            var json = try #require(JSONSerialization.jsonObject(with: Data(contentsOf: folderManifest)) as? [String: Any])
+            json["providerId"] = provider
+            try JSONSerialization.data(withJSONObject: json).write(to: folderManifest)
+        }
+        try setProvider("from-a-newer-version")
+
+        if archivesAgain {
+            _ = try await fixture.engine.archive(model: models[1], options: copyOnly)
+        } else {
+            try await fixture.engine.deleteArchive(manifest: listed)
+        }
+        #expect(!fm.fileExists(atPath: fixture.vault.indexFileURL(for: listed.archiveId).path))
+        try #require(fm.fileExists(atPath: folderManifest.path))
+
+        try setProvider(newer.providerId.rawValue)
+        try fm.removeItem(atPath: models[0].fullPath)
+        _ = try await fixture.engine.restore(manifest: newer, options: fixture.options)
+        #expect(try fixture.snapshotContents("A") == Self.weights)
+
+        // A folder that holds the archive itself is deleted, even if the rest of its manifest can't be read.
+        try setProvider("from-a-newer-version")
+        try await fixture.engine.deleteArchive(manifest: newer)
+        #expect(!fm.fileExists(atPath: folder.path))
+    }
+
     @Test("Pre-flight escapes special characters in an archive's name", arguments: [false, true])
     func archiveNameIsEscapedInPreflight(indexIsLost: Bool) async throws {
         let fixture = try Fixture(repos: ["A", "B"])
