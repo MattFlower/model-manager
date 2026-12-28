@@ -350,8 +350,7 @@ public actor TransferEngine {
         let sources = models.filter { !Self.sharedStoreBlobs(of: $0).isEmpty }
         guard !sources.isEmpty else { return ([], []) }
 
-        let listed: [ArchiveManifest]
-        let unlisted: [(folder: String, manifest: ArchiveManifest)]
+        let archives: [VaultArchive]
         do {
             let index = try {
                 do {
@@ -362,8 +361,9 @@ public actor TransferEngine {
                 }
             }()
             let replacedKeys = Set(models.map(\.id)) // Archiving these again makes their old archives in the index go away.
-            listed = try index.everyManifest().filter { !replacedKeys.contains($0.modelKey) }
-            unlisted = try vault.unlistedArchives(index: index)
+            archives = try vault.everyArchive(index: index).filter {
+                $0.unlistedFolder != nil || !replacedKeys.contains($0.manifest.modelKey)
+            }
         } catch VaultStoreError.vaultNotMounted {
             return ([], []) // There is no vault yet, so there are no archives.
         } catch {
@@ -376,18 +376,24 @@ public actor TransferEngine {
 
         var paths: Set<String> = []
         var warnings: [SafetyWarning] = []
-        for (archive, unlistedFolder) in listed.map({ ($0, nil) }) + unlisted.map({ ($0.manifest, $0.folder) }) where archive.isIncomplete {
-            let needed = sources.reduce(into: Set<String>()) { needed, model in
-                let repoURL = URL(fileURLWithPath: model.fullPath)
-                let blobs = HuggingFaceSharedBlobStore.storeBlobs(in: model.files, ofRepoAt: repoURL, neededBy: archive)
-                needed.formUnion(blobs.map(\.path))
+        for archive in archives {
+            var needed: Set<String> = []
+            for manifest in archive.allManifests where manifest.isIncomplete {
+                for model in sources {
+                    let repoURL = URL(fileURLWithPath: model.fullPath)
+                    let blobs = HuggingFaceSharedBlobStore.storeBlobs(in: model.files, ofRepoAt: repoURL, neededBy: manifest)
+                    needed.formUnion(blobs.map(\.path))
+                }
             }
             guard !needed.isEmpty else { continue }
             paths.formUnion(needed)
-            let name = MessageText.singleLine(archive.displayName)
-            let advice = if let unlistedFolder {
+            let name = MessageText.singleLine(archive.manifest.displayName)
+            let advice = if let unlistedFolder = archive.unlistedFolder {
                 " The archive isn't in the share's index, so it isn't shown in the app. It's in \(MessageText.singleLine(unlistedFolder))."
-            } else if archive.isFixedByArchivingAgain {
+            } else if !archive.differentManifests.isEmpty {
+                // Restoring uses the index. If that leaves out links, archiving the restored model would lose them for good.
+                " The archive's details in the share's index and in \(MessageText.singleLine(archive.manifest.archiveFolderRelativePath)) don't match, so restoring it may give an incomplete model."
+            } else if archive.manifest.isFixedByArchivingAgain {
                 " To fix the archive, restore \(name) and archive it again."
             } else {
                 ""

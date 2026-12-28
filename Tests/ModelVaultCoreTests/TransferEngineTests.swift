@@ -149,11 +149,11 @@ struct TransferEngineTests {
     }
 
     enum IndexDamage: CaseIterable {
-        case entryIsMissing, entryIsUnreadable, indexIsLost, indexAndMetadataAreLost
+        case entryIsMissing, entryIsUnreadable, entryLeavesOutFiles, indexIsLost, indexAndMetadataAreLost
     }
 
-    @Test("Deleting an Ollama archive keeps shared files that an archive missing from the index needs", arguments: IndexDamage.allCases)
-    func deletingOllamaArchiveKeepsBlobsOfUnlistedArchive(damage: IndexDamage) async throws {
+    @Test("Deleting an Ollama archive keeps shared files that another archive needs if the index is damaged", arguments: IndexDamage.allCases)
+    func deletingOllamaArchiveKeepsBlobsIfIndexIsDamaged(damage: IndexDamage) async throws {
         let archives = try await OllamaArchives(options: testOptions)
         defer { archives.sandbox.cleanup() }
         let vault = archives.vault
@@ -162,6 +162,9 @@ struct TransferEngineTests {
         switch damage {
         case .entryIsMissing: try fm.removeItem(at: keptEntry)
         case .entryIsUnreadable: try Data("{".utf8).write(to: keptEntry)
+        case .entryLeavesOutFiles:
+            let listed = archives.kept.ollamaBlobDigests.filter { $0 != archives.sharedBlob.lastPathComponent }
+            try setJSONField("ollamaBlobDigests", to: listed, in: keptEntry)
         case .indexIsLost: try fm.removeItem(at: vault.indexRootURL)
         case .indexAndMetadataAreLost:
             try fm.removeItem(at: vault.indexRootURL)
@@ -175,8 +178,12 @@ struct TransferEngineTests {
         #expect(try await archives.database.fetchAllManifests().map(\.archiveId) == [archives.kept.archiveId])
 
         // Files that no archive needs are deleted too, unless the app can't tell. It then says so.
-        let canCount = damage == .entryIsMissing || damage == .indexIsLost
+        let canCount = damage != .entryIsUnreadable && damage != .indexAndMetadataAreLost
         #expect(archives.exists(archives.unsharedBlob) == !canCount)
+        if canCount {
+            let counts = try vault.ollamaArchiveBlobRefCounts()
+            #expect(counts == Dictionary(uniqueKeysWithValues: Set(archives.kept.ollamaBlobDigests).map { ($0, 1) }))
+        }
         let audit = try #require(try await archives.database.fetchAuditLog().first { $0.action == "delete_archive" })
         #expect(audit.status == "completed")
         #expect(audit.detail.contains("ollama-blobs/") == !canCount)
