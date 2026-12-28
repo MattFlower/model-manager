@@ -570,11 +570,13 @@ public final class AppState {
                         succeeded += 1
                     case .restore:
                         guard let manifest = entry.archive else { continue }
-                        let restoredPath = try await engine.restore(manifest: manifest, options: options) { progress in
+                        let restoredPath = try await engine.restore(manifest: manifest, options: options, onProgress: { progress in
                             Task { @MainActor in
                                 self.activeProgress = progress
                             }
-                        }
+                        }, onWarning: { @MainActor warning in
+                            warnings.append(warning)
+                        })
                         if manifest.providerId == .stray {
                             // Track the restored stray target path itself — never its parent directory like `~` (F2)
                             if !scannedStrayFolders.contains(restoredPath) {
@@ -666,12 +668,18 @@ public final class AppState {
         let engine = TransferEngine(vault: store, database: db)
 
         Task {
+            var warnings: [String] = []
             do {
-                try await engine.deleteArchive(manifest: manifest)
+                try await engine.deleteArchive(manifest: manifest, onWarning: { @MainActor warning in
+                    warnings.append(warning)
+                })
                 await refreshAll()
                 bannerMessage = "Removed archive for \(entry.displayName) from network share."
+                if !warnings.isEmpty {
+                    errorAlertMessage = warnings.joined(separator: "\n\n")
+                }
             } catch {
-                errorAlertMessage = MessageText.message(of: error)
+                errorAlertMessage = ([MessageText.message(of: error)] + warnings).joined(separator: "\n\n")
                 // Some of the archive may be gone, and what is left of it is then listed under Transfers.
                 await syncVaultIndex()
                 await refreshAuditLog()

@@ -1,4 +1,5 @@
 import Foundation
+import SQLite3
 import Testing
 @testable import ModelVaultCore
 
@@ -909,6 +910,236 @@ struct TransferEngineTests {
         try await archives.engine.deleteArchive(manifest: archives.deleted)
         #expect(!archives.exists(vault.archiveDirectoryURL(for: archives.deleted)))
         #expect(vault.listStaleStagingEntries().isEmpty)
+    }
+
+    /// Moves the folder of `archives.deleted` out of `archives/` and leaves a link in its place. Returns the link and where
+    /// the folder is now. Until something is at `target`, which the link leads to, the link is broken.
+    private func replaceFolderWithLink(_ archives: OllamaArchives, to target: String) throws -> (link: URL, moved: URL) {
+        let link = archives.vault.archiveDirectoryURL(for: archives.deleted)
+        let moved = archives.sandbox.baseURL.appendingPathComponent("moved-archive")
+        try FileManager.default.moveItem(at: link, to: moved)
+        try FileManager.default.createSymbolicLink(atPath: link.path, withDestinationPath: target)
+        return (link, moved)
+    }
+
+    private func linkTarget(_ link: URL) -> String? {
+        try? FileManager.default.destinationOfSymbolicLink(atPath: link.path)
+    }
+
+    @Test("Deleting an archive whose folder is a broken link deletes the link and says where its files may be", arguments: ["/nonexistent/disk\nB", "../../gone"])
+    func deletingArchiveDeletesBrokenLink(target: String) async throws {
+        let archives = try await OllamaArchives(options: testOptions)
+        defer { archives.sandbox.cleanup() }
+        let vault = archives.vault
+        let (link, moved) = try replaceFolderWithLink(archives, to: target)
+        let warnings = Warnings()
+
+        try await archives.engine.deleteArchive(manifest: archives.deleted, onWarning: { await warnings.append($0) })
+        #expect(try FileManager.default.contentsOfDirectory(atPath: link.deletingLastPathComponent().path).count == 1)
+        #expect(archives.exists(moved.appendingPathComponent("archive-manifest.json")))
+        #expect(try vault.loadAllManifests().map(\.archiveId) == [archives.kept.archiveId])
+        #expect(try await archives.database.fetchAllManifests().map(\.archiveId) == [archives.kept.archiveId])
+        #expect(vault.listStaleStagingEntries().isEmpty)
+        // The other archives can be read again, so files that only this one used are deleted.
+        #expect(!archives.exists(archives.unsharedBlob))
+        #expect(archives.exists(archives.sharedBlob))
+
+        let shownTarget = target.replacingOccurrences(of: "\n", with: "\\n")
+        let audit = try #require(try await archives.database.fetchAuditLog().first { $0.action == "delete_archive" })
+        #expect(audit.status == "completed")
+        for text in [try #require(await warnings.messages.first), audit.detail] {
+            #expect(text.contains(archives.deleted.archiveFolderRelativePath))
+            #expect(text.contains("a link to \(shownTarget),"))
+        }
+
+        try await archives.engine.deleteArchive(manifest: archives.kept, onWarning: { await warnings.append($0) })
+        #expect(try archives.blobNames().isEmpty)
+        #expect(await warnings.messages.count == 1)
+    }
+
+    @Test("Archiving a model again deletes its older archive's broken link and says where its files may be")
+    func replacingArchiveDeletesBrokenLink() async throws {
+        let archives = try await OllamaArchives(options: testOptions)
+        defer { archives.sandbox.cleanup() }
+        let options = testOptions(home: archives.sandbox.homeURL)
+        _ = try await archives.engine.restore(manifest: archives.deleted, options: options)
+        let (link, _) = try replaceFolderWithLink(archives, to: "/nonexistent/disk")
+        let model = try #require(await ProviderRegistry().scanAll(env: archives.sandbox.environment()).models.first {
+            $0.id == archives.deleted.modelKey
+        })
+        let warnings = Warnings()
+
+        let newer = try await archives.engine.archive(model: model, options: options, onWarning: { await warnings.append($0) })
+        #expect(linkTarget(link) == nil)
+        #expect(await warnings.messages.count == 1)
+        #expect(await warnings.messages.first?.contains("/nonexistent/disk") == true)
+        #expect(Set(try archives.vault.loadAllManifests().map(\.archiveId)) == [newer.archiveId, archives.kept.archiveId])
+    }
+
+    @Test("Deleting an archive deletes its broken link if the manifest writes the path in capitals")
+    func deletingArchiveDeletesBrokenLinkNamedInCapitals() async throws {
+        let archives = try await OllamaArchives(options: testOptions)
+        defer { archives.sandbox.cleanup() }
+        let (link, _) = try replaceFolderWithLink(archives, to: "/nonexistent/disk")
+        let manifest = archives.deleted.withArchiveFolder(archives.deleted.archiveFolderRelativePath.uppercased())
+        let ignoresCase = archives.exists(archives.vault.rootURL.appendingPathComponent("ARCHIVES"))
+
+        try await archives.engine.deleteArchive(manifest: manifest)
+        #expect((linkTarget(link) == nil) == ignoresCase)
+    }
+
+    @Test("Where a deleted archive's files may be is reported even if the catalog can't be written")
+    func brokenLinkIsReportedIfCatalogIsLocked() async throws {
+        let archives = try await OllamaArchives(options: testOptions)
+        defer { archives.sandbox.cleanup() }
+        _ = try replaceFolderWithLink(archives, to: "/nonexistent/disk")
+        var db: OpaquePointer?
+        defer { sqlite3_close(db) }
+        try #require(sqlite3_open(archives.sandbox.dbURL.path, &db) == SQLITE_OK)
+        try #require(sqlite3_exec(db, """
+            CREATE TRIGGER refuse_delete BEFORE DELETE ON archived_manifests BEGIN SELECT RAISE(ABORT, 'refused'); END
+            """, nil, nil, nil) == SQLITE_OK)
+        let warnings = Warnings()
+
+        await #expect(throws: (any Error).self) {
+            try await archives.engine.deleteArchive(manifest: archives.deleted, onWarning: { await warnings.append($0) })
+        }
+        #expect(await warnings.messages.count == 1)
+        #expect(await warnings.messages.first?.contains("a link to /nonexistent/disk,") == true)
+    }
+
+    @Test("Move Back says where an archive's files may be if their disk disconnects before the archive is deleted")
+    func moveBackWarnsAboutBrokenLink() async throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        try sandbox.createComfyUIFixtures()
+        let model = try #require(await ProviderRegistry().scanAll(env: sandbox.environment()).models.first {
+            $0.displayName == "flux1-dev-fp8.safetensors"
+        })
+        let vault = VaultStore(rootURL: sandbox.vaultURL)
+        let engine = TransferEngine(vault: vault, database: try CatalogDatabase(path: sandbox.dbURL.path))
+        var options = testOptions(home: sandbox.homeURL)
+        let manifest = try await engine.archive(model: model, options: options)
+        let link = vault.archiveDirectoryURL(for: manifest)
+        let disk = sandbox.baseURL.appendingPathComponent("disk")
+        let disconnected = sandbox.baseURL.appendingPathComponent("disconnected")
+        try FileManager.default.moveItem(at: link, to: disk)
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: disk)
+        let warnings = Warnings()
+
+        options.restoreBehavior = .moveRemoveArchive
+        let restored = try await engine.restore(manifest: manifest, options: options, onProgress: { progress in
+            if progress.phase == .committing { try? FileManager.default.moveItem(at: disk, to: disconnected) }
+        }, onWarning: { await warnings.append($0) })
+        #expect(FileManager.default.fileExists(atPath: restored))
+        #expect(linkTarget(link) == nil)
+        #expect(await warnings.messages.count == 1)
+        #expect(await warnings.messages.first?.contains("a link to \(disk.path),") == true)
+    }
+
+    private enum LinkChange: CaseIterable {
+        case replacedByFolder, replacedByFile, diskIsConnected
+    }
+
+    @Test("Deleting an archive deletes nothing if its broken link is replaced or works again during the deletion", arguments: LinkChange.allCases)
+    private func deletingArchiveDeletesNothingIfBrokenLinkChanges(change: LinkChange) async throws {
+        let archives = try await OllamaArchives(options: testOptions)
+        defer { archives.sandbox.cleanup() }
+        let disk = archives.sandbox.baseURL.appendingPathComponent("disk")
+        let (link, moved) = try replaceFolderWithLink(archives, to: disk.path)
+        let hook = ArchiveMoveHook { _ in
+            // Only before the first move.
+            let fm = FileManager.default
+            guard (try? fm.destinationOfSymbolicLink(atPath: link.path)) != nil else { return }
+            if change != .diskIsConnected { try fm.removeItem(at: link) }
+            switch change {
+            case .replacedByFolder: try fm.moveItem(at: moved, to: link)
+            case .replacedByFile: try Data("file".utf8).write(to: link)
+            case .diskIsConnected: try fm.moveItem(at: moved, to: disk)
+            }
+        }
+        let engine = TransferEngine(vault: archives.vault, database: archives.database, faultHook: hook)
+        let warnings = Warnings()
+
+        let error = await #expect(throws: TransferError.self) {
+            try await engine.deleteArchive(manifest: archives.deleted, onWarning: { await warnings.append($0) })
+        }
+        #expect(error?.localizedDescription.contains(archives.deleted.archiveFolderRelativePath) == true)
+        #expect(error?.localizedDescription.contains("was replaced or works again now") == true)
+        #expect(await warnings.messages.isEmpty)
+        #expect(archives.exists(link))
+        #expect(try archives.vault.loadAllManifests().count == 2)
+        if change != .replacedByFile {
+            #expect(try await engine.verifyArchive(manifest: archives.deleted).isHealthy)
+        }
+    }
+
+    @Test("If what replaced a broken link can't be moved back, the error says where it is", arguments: ["archives", "\u{301}shelf"])
+    func replacementOfBrokenLinkThatStaysHidden(archivesFolder: String) async throws {
+        let archives = try await OllamaArchives(options: testOptions)
+        defer { archives.sandbox.cleanup() }
+        let (link, _) = try replaceFolderWithLink(archives, to: "/nonexistent/disk")
+        var manifest = archives.deleted
+        if archivesFolder != "archives" {
+            // Another name for `archives/`. Its accent is one character with the slash before it.
+            try FileManager.default.createSymbolicLink(atPath: "\(archives.vault.rootURL.path)/\(archivesFolder)", withDestinationPath: "archives")
+            manifest = manifest.withArchiveFolder(archivesFolder + manifest.archiveFolderRelativePath.dropFirst("archives".count))
+        }
+        let hook = ArchiveMoveHook { _ in
+            // First replaces the link with a folder. Before that is moved back, puts another one there.
+            try? FileManager.default.removeItem(at: link)
+            try FileManager.default.createDirectory(at: link, withIntermediateDirectories: true)
+        }
+        let engine = TransferEngine(vault: archives.vault, database: archives.database, faultHook: hook)
+
+        let error = await #expect(throws: TransferError.self) { try await engine.deleteArchive(manifest: manifest) }
+        let hidden = try #require(try FileManager.default.contentsOfDirectory(atPath: link.deletingLastPathComponent().path).first { $0.hasPrefix(".") })
+        #expect(error?.localizedDescription.contains("it is now in \(archivesFolder)/ollama/\(hidden) on the share") == true)
+        #expect(try archives.vault.loadManifestIndex().manifests.count == 2)
+    }
+
+    @Test("Deleting an archive keeps a broken link that its manifest names but that isn't named after the archive", arguments: ["notes/last-export", "archives/ollama/last-export"])
+    func deletingArchiveKeepsUnrelatedBrokenLink(path: String) async throws {
+        let archives = try await OllamaArchives(options: testOptions)
+        defer { archives.sandbox.cleanup() }
+        let fm = FileManager.default
+        let original = archives.vault.archiveDirectoryURL(for: archives.deleted)
+        let manifest = try archives.edit(archives.deleted) { $0["archiveFolderRelativePath"] = path }
+        try fm.removeItem(at: original)
+        let link = archives.vault.archiveDirectoryURL(for: manifest)
+        try fm.createDirectory(at: link.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try fm.createSymbolicLink(atPath: link.path, withDestinationPath: "/nonexistent/disk")
+
+        try await archives.engine.deleteArchive(manifest: manifest)
+        #expect(linkTarget(link) == "/nonexistent/disk")
+        #expect(try archives.vault.loadAllManifests().map(\.archiveId) == [archives.kept.archiveId])
+    }
+
+    @Test("A broken link in place of an archive's folder stays if the archive can't be deleted", arguments: [false, true])
+    func brokenLinkStaysIfArchiveIsNotDeleted(isIndexLocked: Bool) async throws {
+        let archives = try await OllamaArchives(options: testOptions)
+        defer { archives.sandbox.cleanup() }
+        let fm = FileManager.default
+        let disk = archives.sandbox.baseURL.appendingPathComponent("disk")
+        let (link, moved) = try replaceFolderWithLink(archives, to: disk.path)
+        let locked = isIndexLocked ? archives.vault.indexRootURL : link.deletingLastPathComponent()
+        try fm.setAttributes([.posixPermissions: 0o555], ofItemAtPath: locked.path)
+        let warnings = Warnings()
+
+        await #expect(throws: (any Error).self) {
+            try await archives.engine.deleteArchive(manifest: archives.deleted, onWarning: { await warnings.append($0) })
+        }
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: locked.path)
+        #expect(linkTarget(link) == disk.path)
+        #expect(try fm.contentsOfDirectory(atPath: link.deletingLastPathComponent().path).count == 2)
+        #expect(await warnings.messages.isEmpty)
+        #expect(try archives.vault.loadAllManifests().count == 2)
+        #expect(try await archives.database.fetchAllManifests().count == 2)
+        #expect(archives.exists(archives.unsharedBlob))
+
+        // The archive works again once the disk is back.
+        try fm.moveItem(at: moved, to: disk)
+        #expect(try await archives.engine.verifyArchive(manifest: archives.deleted).isHealthy)
     }
 
     @Test("ComfyUI single-file checkpoint archives and restores to exact original subfolder")

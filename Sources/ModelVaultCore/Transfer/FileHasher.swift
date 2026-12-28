@@ -6,7 +6,8 @@ import Darwin
 public protocol TransferFaultHook: Sendable {
     func beforeCopyFile(relativePath: String, destinationURL: URL) async throws
     func afterCopyBeforeVerify(relativePath: String, destinationURL: URL) async throws
-    /// Called when deleting an archive, before its folder is moved into `.staging/` and before it is moved back.
+    /// Called when deleting an archive, before its folder is moved into `.staging/`, or the broken link in
+    /// its place is hidden, and before either is moved back.
     func beforeMoveArchiveFolder(from source: URL, to destination: URL) async throws
 }
 

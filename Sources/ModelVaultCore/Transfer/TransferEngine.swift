@@ -655,8 +655,8 @@ public actor TransferEngine {
     // MARK: - Archive Transaction
 
     /// Archives a single local model to the NAS with full SHA-256 verification and atomic commit before local cleanup.
-    /// `onWarning` gets a message for the user about each older archive of the model that couldn't be deleted. The new
-    /// archive is saved by then, even if this throws later.
+    /// `onWarning` gets a message for the user about each older archive of the model that couldn't be deleted, or whose files
+    /// may still be somewhere else: see `deleteArchive`. The new archive is saved by then, even if this throws later.
     public func archive(
         model: LocalModel,
         options: TransferOptions = TransferOptions(),
@@ -1136,7 +1136,7 @@ public actor TransferEngine {
             if let existingManifests = try? vault.loadAllManifests() {
                 for older in existingManifests where older.modelKey == manifest.modelKey && older.archiveId != manifest.archiveId {
                     do {
-                        try await deleteArchiveWithoutRetries(manifest: older)
+                        try await deleteArchiveWithoutRetries(manifest: older, onWarning: onWarning)
                     } catch {
                         // The new archive is safe, so this isn't a failure. But the app shows only the newest archive of a
                         // model, so nobody would find out about the older one.
@@ -1231,11 +1231,13 @@ public actor TransferEngine {
     // MARK: - Restore Transaction
 
     /// Restores an archived model from the NAS back to its original local location with SHA-256 verification.
+    /// If the archive is deleted after that, `onWarning` is for `deleteArchive`. The model is restored by then.
     public func restore(
         manifest: ArchiveManifest,
         options: TransferOptions = TransferOptions(),
         jobId: String = UUID().uuidString,
-        onProgress: (@Sendable (TransferProgress) -> Void)? = nil
+        onProgress: (@Sendable (TransferProgress) -> Void)? = nil,
+        onWarning: (@Sendable (String) async -> Void)? = nil
     ) async throws -> String {
         sleepAssertion.acquire(reason: "ModelVault restoring \(manifest.displayName)")
         defer { sleepAssertion.release() }
@@ -1472,7 +1474,7 @@ public actor TransferEngine {
 
             // Optionally remove archive from NAS if user explicitly requested Move Back
             if options.restoreBehavior == .moveRemoveArchive {
-                try await deleteArchive(manifest: manifest)
+                try await deleteArchive(manifest: manifest, onWarning: onWarning)
             }
 
             try? await database.appendAudit(AuditRecord(
@@ -1708,12 +1710,18 @@ public actor TransferEngine {
     /// stay if any other archive can't be read, because that one might need them.
     /// If its folder now holds a different archive, that folder stays. If the folder has a manifest that can't be opened,
     /// it might hold a different archive, so nothing is deleted.
+    /// If its folder is a link to something that doesn't exist, the link is deleted. The archive's files may still be there
+    /// once a disk is connected again, so `onWarning` then gets a message for the user that says where, even if this throws
+    /// later.
     /// Throws `archivePartlyDeleted` if the archive is gone but some files of its folder couldn't be deleted. The next
     /// deletion, or the next time a model is archived, tries to delete those again.
-    public func deleteArchive(manifest: ArchiveManifest) async throws {
+    public func deleteArchive(
+        manifest: ArchiveManifest,
+        onWarning: (@Sendable (String) async -> Void)? = nil
+    ) async throws {
         vault.retryUnfinishedDeletions()
         do {
-            try await deleteArchiveWithoutRetries(manifest: manifest)
+            try await deleteArchiveWithoutRetries(manifest: manifest, onWarning: onWarning)
         } catch let error as TransferError {
             if case .archivePartlyDeleted = error {
                 try? await database.appendAudit(AuditRecord(
@@ -1732,10 +1740,13 @@ public actor TransferEngine {
 
     /// `deleteArchive`, but doesn't try again to delete what is left of other archives, and leaves it to the caller to
     /// record a failure in the audit log.
-    private func deleteArchiveWithoutRetries(manifest: ArchiveManifest) async throws {
+    private func deleteArchiveWithoutRetries(
+        manifest: ArchiveManifest,
+        onWarning: (@Sendable (String) async -> Void)?
+    ) async throws {
         let fm = FileManager.default
         let indexFile = vault.indexFileURL(for: manifest.archiveId)
-        let stagedFolder = try await moveFolderToStaging(of: manifest)
+        let moved = try await moveFolderAway(of: manifest)
 
         // Remove index entry first so refcount calculations reflect remaining archives
         let hasIndexEntry = fm.fileExists(atPath: indexFile.path)
@@ -1744,13 +1755,16 @@ public actor TransferEngine {
                 try fm.removeItem(at: indexFile)
             } catch {
                 // The archive is still listed, so it has to stay usable.
-                if let stagedFolder { try await moveBack(stagedFolder, of: manifest) }
+                if let moved { try await moveBack(moved.url, of: manifest) }
                 throw error
             }
         }
         // The archive can't be found any more, so finish deleting it even if some files of its folder can't be deleted now.
         var leftover: (folder: URL, reason: String)?
-        if var folder = stagedFolder {
+        if let moved, moved.brokenLinkTarget != nil {
+            // If this fails, the link is still hidden, so it doesn't keep the app from reading the other archives.
+            unlink(moved.url.path)
+        } else if var folder = moved?.url {
             do {
                 folder = try vault.markAsDeleted(folder)
                 try fm.removeItem(at: folder)
@@ -1761,6 +1775,10 @@ public actor TransferEngine {
 
         // For Ollama, garbage-collect NAS blobs no longer referenced by any remaining archive
         var auditDetail = "Removed archive \(MessageText.singleLine(String(manifest.archiveId.prefix(8)))) from share"
+        let linkNote = moved?.brokenLinkTarget.map {
+            "Its folder \(MessageText.singleLine(manifest.archiveFolderRelativePath)) was a link to \(MessageText.singleLine($0)), which can't be found. Only the link was deleted, so if the archive's files are still there, such as on a disk that isn't connected, they still use space"
+        }
+        if let linkNote { auditDetail += ". \(linkNote)" }
         if manifest.providerId == .ollama {
             do {
                 for blob in try vault.unusedOllamaBlobs(of: manifest) {
@@ -1768,7 +1786,7 @@ public actor TransferEngine {
                     unlink(blob.path)
                 }
             } catch VaultStoreError.vaultNotMounted(let path)
-                where !hasIndexEntry && stagedFolder == nil && !fm.fileExists(atPath: vault.archivesRootURL.path) {
+                where !hasIndexEntry && moved == nil && !fm.fileExists(atPath: vault.archivesRootURL.path) {
                 // The share wasn't there from the start, so nothing was deleted. Keep the archive in the catalog.
                 throw VaultStoreError.vaultNotMounted(path)
             } catch {
@@ -1779,6 +1797,10 @@ public actor TransferEngine {
             }
         }
 
+        // Before anything else can fail, because the link is gone and nothing else says where it led.
+        if let linkNote {
+            await onWarning?("The archive of \(MessageText.singleLine(manifest.displayName)) was deleted. \(linkNote).")
+        }
         try await database.deleteManifest(archiveId: manifest.archiveId)
         if let leftover {
             throw TransferError.archivePartlyDeleted(
@@ -1798,12 +1820,20 @@ public actor TransferEngine {
         ))
     }
 
-    /// Moves the folder of an archive that is being deleted into `.staging/`, and returns its new location. Returns nil if
-    /// there is nothing to delete: the folder is gone, or it holds a different archive, which stays.
+    /// What was in place of an archive's folder, moved away until the archive's index entry is gone.
+    private struct MovedFolder {
+        let url: URL
+        /// The path that it leads to, if it's only a broken link.
+        var brokenLinkTarget: String?
+    }
+
+    /// Moves the folder of an archive that is being deleted into `.staging/`, and returns its new location. If there is only
+    /// a broken link in its place, hides that instead. Returns nil if there is nothing to delete: the folder is gone, or it
+    /// holds a different archive, which stays.
     ///
     /// Another computer can replace the folder at any time, so what it holds is only certain once it has been moved.
     /// Checking it before that too means that a different archive that is already there is never moved.
-    private func moveFolderToStaging(of manifest: ArchiveManifest) async throws -> URL? {
+    private func moveFolderAway(of manifest: ArchiveManifest) async throws -> MovedFolder? {
         func notDeleted(_ reason: String) -> TransferError {
             .archiveNotDeleted(
                 model: manifest.displayName, detail: "\(manifest.archiveFolderRelativePath): \(reason)"
@@ -1818,7 +1848,10 @@ public actor TransferEngine {
         }
 
         let folder = vault.archiveDirectoryURL(for: manifest)
-        guard try check({ try vault.hasFolder(of: manifest) }) else { return nil }
+        guard try check({ try vault.hasFolder(of: manifest) }) else {
+            guard let link = vault.link(inPlaceOfFolderOf: manifest) else { return nil }
+            return try await hideBrokenLink(link, of: manifest)
+        }
         let before = try check { try vault.contents(of: folder, expecting: manifest.archiveId) }
         guard before != .anotherArchive else { return nil }
 
@@ -1834,7 +1867,7 @@ public actor TransferEngine {
         }
 
         let after = Result { try check { try vault.contents(of: staged, expecting: manifest.archiveId) } }
-        if case .success(let found) = after, found == .expectedArchive || found == before { return staged }
+        if case .success(let found) = after, found == .expectedArchive || found == before { return MovedFolder(url: staged) }
         try await moveBack(staged, of: manifest)
         guard try after.get() == .anotherArchive else {
             // A different archive may be on its way into the folder, with its manifest still to come.
@@ -1843,16 +1876,41 @@ public actor TransferEngine {
         return nil
     }
 
-    /// Moves a folder in `.staging/` that must not be deleted back to where `moveFolderToStaging` took it from.
+    /// Renames the broken link in place of an archive's folder so that it's hidden. Throws, and leaves everything as it is, if
+    /// something else is there by then, or if the link works again because its disk was connected.
+    private func hideBrokenLink(_ link: URL, of manifest: ArchiveManifest) async throws -> MovedFolder {
+        func notDeleted(_ reason: String) -> TransferError {
+            .ioFailure(
+                path: link.path,
+                underlying: "The archive was NOT deleted, because the broken link in place of its folder \(reason)"
+            )
+        }
+
+        let hidden = vault.hiddenURL(forDeleting: link)
+        do {
+            try await faultHook.beforeMoveArchiveFolder(from: link, to: hidden)
+            try vault.rename(link, to: hidden)
+        } catch {
+            throw notDeleted("couldn't be deleted. (\(MessageText.message(of: error)))")
+        }
+        if let target = vault.linkTarget(hidden), (try? vault.exists(hidden)) == false {
+            return MovedFolder(url: hidden, brokenLinkTarget: target)
+        }
+        try await moveBack(hidden, of: manifest)
+        throw notDeleted("was replaced or works again now. Try again.")
+    }
+
+    /// Moves something that must not be deleted back to where `moveFolderAway` took it from.
     private func moveBack(_ staged: URL, of manifest: ArchiveManifest) async throws {
         let folder = vault.archiveDirectoryURL(for: manifest)
+        let stagedPath = PathHelpers.components(staged.path).dropFirst(PathHelpers.components(vault.rootURL.path).count)
         do {
             try await faultHook.beforeMoveArchiveFolder(from: staged, to: folder)
             try FileManager.default.moveItem(at: staged, to: folder)
         } catch {
             throw TransferError.archiveNotMovedBack(
                 folder: manifest.archiveFolderRelativePath,
-                stagingFolder: "\(vault.stagingRootURL.lastPathComponent)/\(staged.lastPathComponent)",
+                stagingFolder: stagedPath.joined(separator: "/"),
                 detail: error.localizedDescription
             )
         }
