@@ -8,7 +8,9 @@ public enum MessageText {
         escape(text) { scalar in
             switch scalar.properties.generalCategory {
             case .control, .format, .lineSeparator, .paragraphSeparator: true
-            default: scalar == "\\"
+            // Some invisible characters are accents or letters to Unicode. This includes the variation selectors in emoji,
+            // which can't be seen after most other characters.
+            default: scalar.properties.isDefaultIgnorableCodePoint || scalar == "\\"
             }
         }
     }
