@@ -220,6 +220,18 @@ struct TransferEngineTests {
         #expect(fm.fileExists(atPath: restored))
     }
 
+    @Test("Deleting an Ollama archive logs the name of an index file that can't be read, and escapes it only once")
+    func deletingOllamaArchiveLogsUnreadableIndexFile() async throws {
+        let archives = try await OllamaArchives(options: testOptions)
+        defer { archives.sandbox.cleanup() }
+        try Data("{".utf8).write(to: archives.vault.indexFileURL(for: "damaged\n[OK]\\\u{202E}"))
+
+        try await archives.engine.deleteArchive(manifest: archives.deleted)
+        let audit = try #require(try await archives.database.fetchAuditLog().first { $0.action == "delete_archive" })
+        #expect(audit.detail.contains(#": damaged\n[OK]\\\u{202E}.json: "#))
+        #expect(audit.shownDetail == audit.detail)
+    }
+
     @Test("Deleting an Ollama archive keeps a shared file that another archive's manifest names in only one of its two lists", arguments: ["ollamaBlobDigests", "files"])
     func deletingOllamaArchiveKeepsBlobMissingFromOneList(list: String) async throws {
         let archives = try await OllamaArchives(options: testOptions)

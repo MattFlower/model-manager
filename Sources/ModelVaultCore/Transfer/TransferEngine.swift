@@ -380,7 +380,7 @@ public actor TransferEngine {
             return [SafetyWarning(
                 severity: .warning,
                 title: "Shared Hugging Face files will stay on Mac",
-                detail: "Not every archive on the share can be read. One of them might need the shared files, so none will be deleted. (\(MessageText.singleLine(error.localizedDescription)))"
+                detail: "Not every archive on the share can be read. One of them might need the shared files, so none will be deleted. (\(MessageText.message(of: error)))"
             )]
         }
 
@@ -1201,10 +1201,8 @@ public actor TransferEngine {
     }
 
     private static func olderArchiveWarning(model: LocalModel, older: ArchiveManifest, error: any Error) -> String {
-        // A `TransferError` escapes the names in its message already.
-        let reason = error is TransferError ? error.localizedDescription : MessageText.singleLine(error.localizedDescription)
-        return "The new archive of \(MessageText.singleLine(model.displayName)) was saved, but its older archive couldn't be deleted completely. "
-            + "It may still use space on the share, in \(MessageText.singleLine(older.archiveFolderRelativePath)). Reason: \(reason)"
+        "The new archive of \(MessageText.singleLine(model.displayName)) was saved, but its older archive couldn't be deleted completely. "
+            + "It may still use space on the share, in \(MessageText.singleLine(older.archiveFolderRelativePath)). Reason: \(MessageText.message(of: error))"
     }
 
     // MARK: - Restore Transaction
@@ -1673,7 +1671,7 @@ public actor TransferEngine {
                 throw VaultStoreError.vaultNotMounted(path)
             } catch {
                 // The archive itself is already gone, so finish deleting it.
-                auditDetail += ". Its files in ollama-blobs/ were kept, because not every archive on the share can be read and one of them might need them. (\(MessageText.singleLine(error.localizedDescription)))"
+                auditDetail += ". Its files in ollama-blobs/ were kept, because not every archive on the share can be read and one of them might need them. (\(MessageText.message(of: error)))"
             }
         }
 

@@ -6,6 +6,8 @@ import Testing
 struct MessageTextTests {
     private static let name = "Solo\n\nOther: failed"
     private static let shownName = #"Solo\n\nOther: failed"#
+    private static let path = "/Volumes/a\\b\n\u{202E}123\u{202C}"
+    private static let shownPath = #"/Volumes/a\\b\n\u{202E}123\u{202C}"#
 
     @Test("A failed restore is one paragraph of the alert, even if the archive's name has line breaks")
     func failedRestoreIsOneParagraph() async throws {
@@ -65,6 +67,7 @@ struct MessageTextTests {
         ("The file “a\r\n\nOther: failed” couldn’t be opened.", #"The file “a\r\n\nOther: failed” couldn’t be opened."#),
         ("a\u{2028}b\u{2029}c\u{85}d", #"a\u{2028}b\u{2029}c\u{0085}d"#),
         (#"a\\b\n"#, #"a\\b\n"#),
+        ("“a\u{202E}123\u{202C}b” couldn’t be removed.", #"“a\u{202E}123\u{202C}b” couldn’t be removed."#),
     ])
     func failureWithAnyError(message: String, shown: String) {
         let error = NSError(domain: "Test", code: 1, userInfo: [NSLocalizedDescriptionKey: message])
@@ -92,6 +95,41 @@ struct MessageTextTests {
         #expect(message.rangeOfCharacter(from: .newlines) == nil)
         // The alert must not escape it a second time.
         #expect(MessageText.failure(of: "Solo", error: error) == "Solo: \(message)")
+    }
+
+    @Test("Vault errors show names and paths on one line, with text direction controls escaped", arguments: [
+        VaultStoreError.vaultNotMounted(path),
+        .vaultNotWritable(path),
+        .invalidManifest("\(path): The data isn’t in the correct format."),
+        .stagingFolderHoldsArchive(folder: path, archiveFolder: nil),
+        .stagingFolderHoldsArchive(folder: ".staging/a", archiveFolder: path),
+    ])
+    func vaultErrorIsOneLine(error: VaultStoreError) {
+        let message = error.localizedDescription
+        #expect(message.contains(Self.shownPath))
+        #expect(!message.unicodeScalars.contains { "\n\u{202E}\u{202C}".unicodeScalars.contains($0) })
+        // The alert must not escape it a second time.
+        #expect(MessageText.message(of: error) == message)
+        #expect(MessageText.failure(of: "Solo", error: error) == "Solo: \(message)")
+    }
+
+    @Test("A failed archive shows text direction controls in the path of a share that isn't there")
+    func failedArchiveShowsDirectionControls() async throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        let share = sandbox.baseURL.appendingPathComponent("share \u{202E}123\u{202C}")
+        let engine = TransferEngine(
+            vault: VaultStore(rootURL: share.appendingPathComponent("ModelVault")), database: try CatalogDatabase(path: sandbox.dbURL.path)
+        )
+        let model = LocalModel(
+            providerId: .omlx, displayName: "Solo", rootPath: sandbox.homeURL.path, relativePath: "Solo",
+            fullPath: sandbox.homeURL.appendingPathComponent("Solo").path, totalBytes: 0, allocatedBytes: 0, fileCount: 0, files: []
+        )
+
+        let error = try #require(await #expect(throws: VaultStoreError.self) { try await engine.archive(model: model) })
+        let failure = MessageText.failure(of: model.displayName, error: error)
+        #expect(failure.hasPrefix("Solo: Network share vault is not mounted or accessible: /"))
+        #expect(failure.hasSuffix(#"/share \u{202E}123\u{202C}/ModelVault"#))
     }
 
     @Test("Audit log entries about an archive show its name, ID and paths on one line")

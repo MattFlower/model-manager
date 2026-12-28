@@ -103,7 +103,7 @@ struct ModelVaultCLI {
         case VaultStoreError.vaultNotMounted?:
             print("The vault can't be reached. Reclaimable sizes may include shared Hugging Face files that its archives need.")
         case let error?:
-            print("Not every archive in the vault can be read, so no shared Hugging Face file counts as reclaimable. (\(MessageText.singleLine(error.localizedDescription)))")
+            print("Not every archive in the vault can be read, so no shared Hugging Face file counts as reclaimable. (\(MessageText.message(of: error)))")
         }
         print("")
 

@@ -13,12 +13,17 @@ public enum MessageText {
         escape(text, where: isInvisible)
     }
 
+    /// What an error says, on one line and with invisible characters escaped. The app's own errors escape the names and paths
+    /// in them already, but errors from macOS don't. Use this instead of `singleLine`, which would escape the backslashes
+    /// of the app's own errors a second time.
+    public static func message(of error: any Error) -> String {
+        singleLineKeepingBackslashes(error.localizedDescription)
+    }
+
     /// What an alert that lists several failures says about one of them. It's always one line, because a line break could
     /// look like the start of another model's failure.
     public static func failure(of modelName: String, error: any Error) -> String {
-        // Names in the error may be escaped already, so its backslashes stay as they are.
-        let reason = escape(error.localizedDescription) { CharacterSet.newlines.contains($0) }
-        return "\(singleLine(modelName)): \(reason)"
+        "\(singleLine(modelName)): \(message(of: error))"
     }
 
     private static func isInvisible(_ scalar: Unicode.Scalar) -> Bool {
