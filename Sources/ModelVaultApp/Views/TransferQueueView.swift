@@ -122,14 +122,14 @@ struct TransferQueueView: View {
                             .foregroundStyle(rec.status == "completed" ? .green : (rec.status == "failed" ? .red : .orange))
                         VStack(alignment: .leading, spacing: 2) {
                             HStack {
-                                Text("\(rec.action.uppercased()) • \(rec.modelName)")
+                                Text(rec.heading)
                                     .font(.callout.weight(.medium))
                                 Spacer()
                                 Text(rec.timestamp.formatted(date: .abbreviated, time: .shortened))
                                     .font(.caption2)
                                     .foregroundStyle(.secondary)
                             }
-                            Text(rec.detail)
+                            Text(rec.shownDetail)
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }

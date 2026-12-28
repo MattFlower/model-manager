@@ -94,6 +94,69 @@ struct MessageTextTests {
         #expect(MessageText.failure(of: "Solo", error: error) == "Solo: \(message)")
     }
 
+    @Test("Audit log entries about an archive show its name, ID and paths on one line")
+    func auditEntriesAreOneLine() async throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        let (engine, options) = try makeEngine(in: sandbox)
+        let database = try CatalogDatabase(path: sandbox.dbURL.path)
+        let archive = makeArchive(
+            archiveId: "a\nb\u{202E}c-1234", displayName: Self.name, originalRelativePath: Self.name, file: "\(Self.name).safetensors"
+        )
+        func newestEntry() async throws -> AuditRecord { try #require(try await database.fetchAuditLog(limit: 1).first) }
+
+        #expect(try await !engine.verifyArchive(manifest: archive).isHealthy)
+        let failedVerify = try await newestEntry()
+        #expect(failedVerify.heading == "VERIFY • \(Self.shownName)")
+        #expect(failedVerify.shownDetail == "Missing file: \(Self.shownName).safetensors")
+
+        let payload = VaultStore(rootURL: sandbox.vaultURL).payloadDirectoryURL(for: archive)
+        try FileManager.default.createDirectory(at: payload, withIntermediateDirectories: true)
+        try Data([1]).write(to: payload.appendingPathComponent("\(Self.name).safetensors"))
+        let restored = try await engine.restore(manifest: archive, options: options)
+        #expect(restored.hasSuffix("/.omlx/models/\(Self.name)"))
+        let restore = try await newestEntry()
+        #expect(restore.heading == "RESTORE • \(Self.shownName)")
+        #expect(restore.shownDetail.hasSuffix("/.omlx/models/\(Self.shownName)"))
+
+        let local = LocalModel(
+            providerId: .omlx, displayName: Self.name, rootPath: sandbox.homeURL.appendingPathComponent(".omlx/models").path,
+            relativePath: Self.name, fullPath: restored, totalBytes: 1, allocatedBytes: 1, fileCount: 1, files: archive.files
+        )
+        _ = try await engine.freeLocalSpaceIfArchived(model: local, manifest: archive)
+        let localDeletion = try await newestEntry()
+        #expect(localDeletion.heading == "DELETE_LOCAL • \(Self.shownName)")
+        #expect(localDeletion.shownDetail.hasSuffix(#" after verifying archive a\nb\u{202E}c-12"#))
+
+        try await engine.deleteArchive(manifest: archive)
+        let deletion = try await newestEntry()
+        #expect(deletion.heading == "DELETE_ARCHIVE • \(Self.shownName)")
+        #expect(deletion.shownDetail == #"Removed archive a\nb\u{202E}c-12 from share"#)
+        #expect(deletion.modelName == Self.name) // Only what is shown is escaped.
+    }
+
+    @Test("An audit log entry keeps all of a name that has a NUL character")
+    func auditEntryKeepsNameWithNUL() async throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        let database = try CatalogDatabase(path: sandbox.dbURL.path)
+        try await database.appendAudit(makeAuditRecord(modelName: "Solo\0-backup é🦙", detail: "a\0b"))
+        try await database.appendAudit(makeAuditRecord(modelName: "", detail: ""))
+
+        let entries = try await database.fetchAuditLog()
+        let entry = try #require(entries.first { !$0.modelName.isEmpty })
+        #expect(entry.modelName == "Solo\0-backup é🦙")
+        #expect(entry.heading == #"VERIFY • Solo\0-backup é🦙"#)
+        #expect(entry.detail == "a\0b")
+        #expect(entries.contains { $0.modelName.isEmpty && $0.detail.isEmpty })
+    }
+
+    @Test("An audit log entry's detail is shown on one line, and escaped text in it isn't escaped again")
+    func auditDetailIsOneLine() {
+        #expect(makeAuditRecord(modelName: "Solo", detail: "a\r\nb\u{2028}c").shownDetail == #"a\r\nb\u{2028}c"#)
+        #expect(makeAuditRecord(modelName: "Solo", detail: #"a\\b\n"#).shownDetail == #"a\\b\n"#)
+    }
+
     private func makeEngine(in sandbox: SyntheticSandbox) throws -> (engine: TransferEngine, options: TransferOptions) {
         let vault = VaultStore(rootURL: sandbox.vaultURL)
         try vault.ensureInitialized()
@@ -103,12 +166,21 @@ struct MessageTextTests {
         )
     }
 
-    private func makeArchive(displayName: String, originalRelativePath: String = "Solo") -> ArchiveManifest {
+    private func makeArchive(
+        archiveId: String = UUID().uuidString, displayName: String, originalRelativePath: String = "Solo", file: String = "a.safetensors"
+    ) -> ArchiveManifest {
         ArchiveManifest(
-            archiveId: UUID().uuidString, modelKey: "omlx:Solo", providerId: .omlx, displayName: displayName,
+            archiveId: archiveId, modelKey: "omlx:Solo", providerId: .omlx, displayName: displayName,
             metadata: ModelMetadata(), originalRoot: "~/.omlx/models", originalRelativePath: originalRelativePath,
             archiveFolderRelativePath: "archives/omlx/solo", archivedAt: Date(), totalBytes: 1,
-            files: [ModelFileRecord(relativePath: "a.safetensors", sizeBytes: 1, allocatedBytes: 1)]
+            files: [ModelFileRecord(relativePath: file, sizeBytes: 1, allocatedBytes: 1)]
+        )
+    }
+
+    private func makeAuditRecord(modelName: String, detail: String) -> AuditRecord {
+        AuditRecord(
+            action: "verify", modelName: modelName, providerId: "omlx", bytesTransferred: 0, bytesReclaimed: 0,
+            status: "completed", detail: detail
         )
     }
 }

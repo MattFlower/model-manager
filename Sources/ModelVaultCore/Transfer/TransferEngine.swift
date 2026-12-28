@@ -1449,7 +1449,7 @@ public actor TransferEngine {
                 bytesTransferred: totalTransferred,
                 bytesReclaimed: 0,
                 status: "completed",
-                detail: "Restored to \(finalDestURL.path)"
+                detail: "Restored to \(MessageText.singleLine(finalDestURL.path))"
             ))
 
             emit(phase: .completed, completedFiles: manifest.files.count, bytesProcessed: manifest.totalBytes, message: "Restored successfully")
@@ -1570,7 +1570,7 @@ public actor TransferEngine {
             status: mismatches.isEmpty ? "completed" : "failed",
             detail: mismatches.isEmpty
                 ? "Verified \(verifiedCount) files (\(ByteFormatting.format(totalBytes)))"
-                : mismatches.joined(separator: "; ")
+                : mismatches.map(MessageText.singleLine).joined(separator: "; ")
         ))
 
         return VerificationReport(
@@ -1609,9 +1609,10 @@ public actor TransferEngine {
         )
         let cleanup = try performLocalCleanup(model: model, mode: cleanupMode)
         let reclaimed = cleanup.reclaimedBytes
+        let shortId = MessageText.singleLine(String(manifest.archiveId.prefix(8)))
         let detail = cleanupMode == .moveToTrash
-            ? "Moved local copy to macOS Trash after verifying archive \(manifest.archiveId.prefix(8)) (empty Trash to reclaim space)\(cleanup.trashNote)"
-            : "Freed \(ByteFormatting.format(reclaimed)) after verifying archive \(manifest.archiveId.prefix(8))"
+            ? "Moved local copy to macOS Trash after verifying archive \(shortId) (empty Trash to reclaim space)\(cleanup.trashNote)"
+            : "Freed \(ByteFormatting.format(reclaimed)) after verifying archive \(shortId)"
         try? await database.appendAudit(AuditRecord(
             action: "delete_local",
             modelName: model.displayName,
@@ -1649,7 +1650,7 @@ public actor TransferEngine {
         }
 
         // For Ollama, garbage-collect NAS blobs no longer referenced by any remaining archive
-        var auditDetail = "Removed archive \(manifest.archiveId.prefix(8)) from share"
+        var auditDetail = "Removed archive \(MessageText.singleLine(String(manifest.archiveId.prefix(8)))) from share"
         if manifest.providerId == .ollama {
             do {
                 let remainingRefs = try vault.ollamaArchiveBlobRefCounts()

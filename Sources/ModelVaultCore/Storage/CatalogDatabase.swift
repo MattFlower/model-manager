@@ -35,6 +35,15 @@ public struct AuditRecord: Codable, Sendable, Hashable, Identifiable {
         self.status = status
         self.detail = detail
     }
+
+    /// What the audit log shows above `shownDetail`. The name is stored as it is, so it's escaped here.
+    public var heading: String { "\(action.uppercased()) • \(MessageText.singleLine(modelName))" }
+
+    /// `detail` on one line, because a line break could look like something the app wrote.
+    public var shownDetail: String {
+        // Names in the detail may be escaped already, so its backslashes stay as they are.
+        MessageText.escapingLineBreaks(in: detail)
+    }
 }
 
 public struct FileCheckpoint: Codable, Sendable, Hashable {
@@ -305,15 +314,19 @@ public actor CatalogDatabase {
         }
         defer { sqlite3_finalize(stmt) }
 
-        sqlite3_bind_text(stmt, 1, record.id, -1, SQLITE_TRANSIENT)
+        // With an explicit length, because SQLite would otherwise cut a name from the share short at a NUL character.
+        func bind(_ text: String, at i: Int32) {
+            sqlite3_bind_text(stmt, i, text, Int32(text.utf8.count), SQLITE_TRANSIENT)
+        }
+        bind(record.id, at: 1)
         sqlite3_bind_double(stmt, 2, record.timestamp.timeIntervalSince1970)
-        sqlite3_bind_text(stmt, 3, record.action, -1, SQLITE_TRANSIENT)
-        sqlite3_bind_text(stmt, 4, record.modelName, -1, SQLITE_TRANSIENT)
-        sqlite3_bind_text(stmt, 5, record.providerId, -1, SQLITE_TRANSIENT)
+        bind(record.action, at: 3)
+        bind(record.modelName, at: 4)
+        bind(record.providerId, at: 5)
         sqlite3_bind_int64(stmt, 6, record.bytesTransferred)
         sqlite3_bind_int64(stmt, 7, record.bytesReclaimed)
-        sqlite3_bind_text(stmt, 8, record.status, -1, SQLITE_TRANSIENT)
-        sqlite3_bind_text(stmt, 9, record.detail, -1, SQLITE_TRANSIENT)
+        bind(record.status, at: 8)
+        bind(record.detail, at: 9)
 
         guard sqlite3_step(stmt) == SQLITE_DONE else {
             throw CatalogDatabaseError.sqlError(lastError())
@@ -335,7 +348,8 @@ public actor CatalogDatabase {
         var rows: [AuditRecord] = []
         while sqlite3_step(stmt) == SQLITE_ROW {
             func col(_ i: Int32) -> String {
-                sqlite3_column_text(stmt, i).map { String(cString: $0) } ?? ""
+                guard let text = sqlite3_column_text(stmt, i) else { return "" }
+                return String(decoding: UnsafeBufferPointer(start: text, count: Int(sqlite3_column_bytes(stmt, i))), as: UTF8.self)
             }
             rows.append(AuditRecord(
                 id: col(0),
