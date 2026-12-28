@@ -115,6 +115,109 @@ struct TransferEngineTests {
         for archive in archives { #expect(!fm.fileExists(atPath: vault.rootURL.path + "/" + archive.archiveFolderRelativePath)) }
     }
 
+    /// Two stray models, each scanned in its own folder, whose paths are the same if a colon joins folder and file.
+    private func modelsDifferingInPlaceOfColon(in sandbox: SyntheticSandbox) async throws -> [(model: LocalModel, contents: Data)] {
+        var models: [(LocalModel, Data)] = []
+        for (index, (folder, name)) in [("A", "B:C.gguf"), ("A:B", "C.gguf")].enumerated() {
+            let contents = Data(repeating: UInt8(index + 1), count: 4096)
+            let file = try sandbox.writeFile("\(folder)/\(name)", data: contents)
+            let scanner = StrayModelScanner(claimedRoots: [], minimumSingleFileBytes: 1)
+            let found = try await scanner.scan(directory: file.deletingLastPathComponent().path, env: sandbox.environment())
+            try #require(found.map(\.relativePath) == [name])
+            models.append((found[0], contents))
+        }
+        return models
+    }
+
+    @Test("Archiving a model keeps the archive of another whose path differs only in where a colon is (MM-64)")
+    func modelsDifferingInPlaceOfColon() async throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        let vault = VaultStore(rootURL: sandbox.vaultURL)
+        let engine = TransferEngine(vault: vault, database: try CatalogDatabase(path: sandbox.dbURL.path))
+        let options = testOptions(home: sandbox.homeURL)
+        let models = try await modelsDifferingInPlaceOfColon(in: sandbox)
+
+        for (model, _) in models {
+            #expect(await engine.preflightArchive(models: [model], options: options, checkProcesses: false).warnings.isEmpty)
+            _ = try await engine.archive(model: model, options: options)
+            #expect(!FileManager.default.fileExists(atPath: model.fullPath))
+        }
+
+        let archives = try vault.loadAllManifests()
+        try #require(archives.count == 2)
+        #expect(Set(archives.map(\.modelKey)) == Set(models.map(\.model.id)))
+        for archive in archives { _ = try await engine.restore(manifest: archive, options: options) }
+        for (model, contents) in models {
+            #expect(try Data(contentsOf: URL(fileURLWithPath: model.fullPath)) == contents)
+        }
+    }
+
+    @Test("An archive whose key was saved before colons were escaped matches its own model only (MM-64)")
+    func archiveWithUnescapedColonInKey() async throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        let vault = VaultStore(rootURL: sandbox.vaultURL)
+        let database = try CatalogDatabase(path: sandbox.dbURL.path)
+        let engine = TransferEngine(vault: vault, database: database)
+        var options = testOptions(home: sandbox.homeURL)
+        options.keepLocalCopyOnArchive = true
+        let models = try await modelsDifferingInPlaceOfColon(in: sandbox).map(\.model)
+
+        // Only the second model's folder has a colon, so its key is what older versions saved differently.
+        let saved = try await engine.archive(model: models[1], options: options)
+        let older = try withStoredKey("stray:\(saved.originalRoot):\(saved.originalRelativePath)", saved)
+        try vault.writeManifestAtomically(older)
+        try await database.upsertManifest(older)
+        #expect(try vault.loadAllManifests().map(\.modelKey) == [models[1].id])
+        #expect(try await database.fetchAllManifests().map(\.modelKey) == [models[1].id])
+
+        // Its old key is the first model's ID.
+        #expect(await engine.preflightArchive(models: [models[0]], options: options, checkProcesses: false).warnings.isEmpty)
+        let first = try await engine.archive(model: models[0], options: options)
+        #expect(try Set(vault.loadAllManifests().map(\.archiveId)) == [older.archiveId, first.archiveId])
+
+        #expect(await engine.preflightArchive(models: [models[1]], options: options, checkProcesses: false).warnings.count == 1)
+        let newer = try await engine.archive(model: models[1], options: options)
+        #expect(try Set(vault.loadAllManifests().map(\.archiveId)) == [newer.archiveId, first.archiveId])
+    }
+
+    /// `archive` read from a manifest file that has `key` as its `modelKey`.
+    private func withStoredKey(_ key: String, _ archive: ArchiveManifest) throws -> ArchiveManifest {
+        var json = try #require(try JSONSerialization.jsonObject(with: JSONEncoder().encode(archive)) as? [String: Any])
+        try #require(json["modelKey"] is String)
+        json["modelKey"] = key
+        return try JSONDecoder().decode(ArchiveManifest.self, from: JSONSerialization.data(withJSONObject: json))
+    }
+
+    @Test("A model's ID tells its folder from its path, and matches keys that older versions saved (MM-64)", arguments: [
+        ("/A", "B:C.gguf", "/A:B:C.gguf"), ("/A:B", "C.gguf", "/A%3AB:C.gguf"), ("/A%3AB", "C.gguf", "/A%253AB:C.gguf"),
+        ("/A%", "%:C.gguf", "/A%25:%:C.gguf"), ("/A:", "C.gguf", "/A%3A:C.gguf"), ("/A", ":C.gguf", "/A::C.gguf"),
+        ("/A:\u{301}B", "\u{301}C.gguf", "/A%3A\u{301}B:\u{301}C.gguf"), ("/A:B:", "C:D.gguf", "/A%3AB%3A:C:D.gguf"),
+        ("/A", "C.gguf", "/A:C.gguf"), ("/Caf\u{E9}:B", "C.gguf", "/Caf\u{E9}%3AB:C.gguf")
+    ])
+    func idsOfPathsWithColons(root: String, path: String, expected: String) throws {
+        let id = LocalModel.defaultID(providerId: .stray, rootPath: root, relativePath: path)
+        #expect(Array(id.utf8) == Array("stray:\(expected)".utf8))
+
+        func matchedKey(_ key: String, originalRoot: String, originalRelativePath: String) -> String {
+            ArchiveManifest(
+                archiveId: "id", modelKey: key, providerId: .stray, displayName: "C", metadata: ModelMetadata(),
+                originalRoot: originalRoot, originalRelativePath: originalRelativePath, archiveFolderRelativePath: "archives/a",
+                archivedAt: Date(), totalBytes: 0, files: []
+            ).modelKey
+        }
+        for key in [id, "stray:\(root):\(path)"] {
+            // An Ollama model in `manifests-v2` has another path in its ID than its own.
+            for ownPath in [path, "manifests-v2/C"] {
+                #expect(Array(matchedKey(key, originalRoot: root, originalRelativePath: ownPath).utf8) == Array(id.utf8))
+            }
+            // IDs are compared as strings, so an accent may be encoded in another way.
+            let decomposed = root.decomposedStringWithCanonicalMapping
+            #expect(matchedKey(key, originalRoot: decomposed, originalRelativePath: path) == id)
+        }
+    }
+
     @Test("Relative paths compare whole names, and treat /private/var as /var", arguments: [
         ("/r/a/b", "/r", "a/b"), ("/r/a", "/r/", "a"), ("/a", "/", "a"), ("/r/\u{301}a/b", "/r", "\u{301}a/b"),
         ("/\u{301}a/b", "/", "\u{301}a/b"), ("/\u{301}r/\u{301}a", "/\u{301}r", "\u{301}a"), ("/r2/a", "/r", "a"),

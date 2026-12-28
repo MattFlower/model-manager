@@ -347,8 +347,8 @@ struct ProviderTests {
         #expect(scan.totalLocalAllocatedBytes == bytes)
     }
 
-    @Test("Disk usage counts two stray models whose paths give them the same ID")
-    func strayModelsWithSameID() async throws {
+    @Test("Two stray models whose paths differ only in where a colon is have different IDs, and disk usage counts both")
+    func strayModelsDifferingInPlaceOfColon() async throws {
         let sandbox = try SyntheticSandbox()
         defer { sandbox.cleanup() }
         let files = [try writeStrayFile("A/B:C.gguf", in: sandbox), try writeStrayFile("A:B/C.gguf", in: sandbox)]
@@ -356,8 +356,18 @@ struct ProviderTests {
 
         let folders = files.map { $0.deletingLastPathComponent().path }
         let scan = await ProviderRegistry().scanAll(env: sandbox.environment(), includeStrayScanIn: folders)
-        try #require(scan.models.count == 2 && Set(scan.models.map(\.id)).count == 1)
+        try #require(scan.models.count == 2 && Set(scan.models.map(\.id)).count == 2)
         #expect(scan.localAllocatedBytes(for: .stray) == bytes)
         #expect(scan.totalLocalAllocatedBytes == bytes)
+
+        // Also if they were created with the same ID.
+        let models = scan.models.map { model in
+            LocalModel(
+                id: "stray:A:B:C.gguf", providerId: .stray, displayName: model.displayName, rootPath: model.rootPath,
+                relativePath: model.relativePath, fullPath: model.fullPath, totalBytes: model.totalBytes,
+                allocatedBytes: model.allocatedBytes, fileCount: model.fileCount, files: model.files
+            )
+        }
+        #expect(ScanResult(models: models, roots: [], installStatuses: [:], sharedBlobRefCounts: [:]).totalLocalAllocatedBytes == bytes)
     }
 }
