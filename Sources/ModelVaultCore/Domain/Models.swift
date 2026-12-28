@@ -322,6 +322,9 @@ public struct LocalModel: Codable, Sendable, Hashable, Identifiable {
         file.isSharedBlob || file.hardLinkID != nil || providerId == .ollama
     }
 
+    /// Whether any of the model's files is in Hugging Face's shared store, where other repos and archives may need it.
+    public var usesHuggingFaceSharedStore: Bool { !HuggingFaceSharedBlobStore.storeBlobs(of: self).isEmpty }
+
     /// Whether `file` is in a store that several models can use: Ollama's blobs folder or Hugging Face's shared store.
     /// Looks only at the path, not at the disk.
     func isInSharedStore(_ file: ModelFileRecord) -> Bool {
