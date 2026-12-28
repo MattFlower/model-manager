@@ -234,7 +234,8 @@ public struct SafetyWarning: Codable, Sendable, Hashable, Identifiable {
 }
 
 public struct LocalModel: Codable, Sendable, Hashable, Identifiable {
-    /// Deterministic key across rescans: "<providerId>:<originalRootTilde>:<relativePath>"
+    /// Deterministic key across rescans: "<providerId>:<originalRootTilde>:<relativePath>". For Ollama, the path is the one
+    /// that the model has or that Ollama would give it in `manifests`, even if it's only in `manifests-v2`.
     public let id: String
     public let providerId: ProviderID
     public let displayName: String
@@ -290,8 +291,7 @@ public struct LocalModel: Codable, Sendable, Hashable, Identifiable {
         hasIncompleteFiles: Bool = false,
         isMetadataStub: Bool = false
     ) {
-        let normalizedRoot = PathHelpers.abbreviateHome(rootPath)
-        self.id = id ?? "\(providerId.rawValue):\(normalizedRoot):\(relativePath)"
+        self.id = id ?? Self.defaultID(providerId: providerId, rootPath: rootPath, relativePath: relativePath)
         self.providerId = providerId
         self.displayName = displayName
         self.rootPath = rootPath
@@ -314,6 +314,16 @@ public struct LocalModel: Codable, Sendable, Hashable, Identifiable {
         self.secondaryProviders = secondaryProviders
         self.hasIncompleteFiles = hasIncompleteFiles
         self.isMetadataStub = isMetadataStub
+    }
+
+    static func defaultID(providerId: ProviderID, rootPath: String, relativePath: String) -> String {
+        "\(providerId.rawValue):\(PathHelpers.abbreviateHome(rootPath)):\(relativePath)"
+    }
+
+    /// The manifests of an Ollama model that aren't links to a blob, relative to the models folder. The others are in
+    /// `symlinks`.
+    var ollamaManifestFiles: [String] {
+        providerId == .ollama ? files.filter { !isInSharedStore($0) }.map(\.relativePath) : []
     }
 
     /// Whether something else may use `file`, so that its disk space can't be counted for this model alone. True for every

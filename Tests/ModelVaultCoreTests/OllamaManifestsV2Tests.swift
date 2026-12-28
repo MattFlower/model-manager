@@ -1,0 +1,814 @@
+import Foundation
+import Testing
+@testable import ModelVaultCore
+
+/// Writes to an Ollama models folder what Ollama 0.40.25 does: links in `manifests-v2` that lead to manifests in `blobs/`,
+/// and for some models also a file in `manifests`, which older Ollama versions can read.
+private struct OllamaStore {
+    enum Folder: String { case legacy = "manifests/registry.ollama.ai", v2 = "manifests-v2/ollama.com" }
+
+    static let manifestType = "application/vnd.docker.distribution.manifest.v2+json"
+    static let listType = "application/vnd.ollama.manifest.list.v2+json"
+
+    let root: URL
+    private let fm = FileManager.default
+
+    /// `name` is such as `library/llama3/8b`.
+    func entry(_ name: String, in folder: Folder) -> URL { root.appendingPathComponent("\(folder.rawValue)/\(name)") }
+    func blob(_ name: String) -> URL { root.appendingPathComponent("blobs/\(name)") }
+    var blobs: Set<String> { Set((try? fm.contentsOfDirectory(atPath: root.appendingPathComponent("blobs").path)) ?? []) }
+
+    @discardableResult
+    func addBlob(_ data: Data) throws -> String {
+        let name = "sha256-" + SyntheticSandbox.sha256Hex(data)
+        try fm.createDirectory(at: root.appendingPathComponent("blobs"), withIntermediateDirectories: true)
+        try data.write(to: blob(name))
+        return name
+    }
+
+    private func descriptor(_ blobName: String, type: String = "application/vnd.ollama.image.model") -> [String: Any] {
+        ["mediaType": type, "digest": blobName.replacingOccurrences(of: "sha256-", with: "sha256:"), "size": 1]
+    }
+
+    private func json(_ object: [String: Any]) throws -> Data {
+        try JSONSerialization.data(withJSONObject: object, options: .sortedKeys)
+    }
+
+    private func manifest(config: String, layers: [[String: Any]]) throws -> Data {
+        try json([
+            "schemaVersion": 2, "mediaType": Self.manifestType,
+            "config": descriptor(config, type: "application/vnd.docker.container.image.v1+json"), "layers": layers,
+        ])
+    }
+
+    func link(_ name: String, to blobName: String) throws {
+        let link = entry(name, in: .v2)
+        try fm.createDirectory(at: link.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try? fm.removeItem(at: link)
+        try fm.createSymbolicLink(atPath: link.path, withDestinationPath: "../../../../blobs/\(blobName)")
+    }
+
+    private func writeLegacy(_ name: String, _ data: Data) throws {
+        let file = entry(name, in: .legacy)
+        try fm.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try data.write(to: file)
+    }
+
+    /// `ollama create` and `ollama cp`. Returns the name of the manifest's blob.
+    @discardableResult
+    func create(_ name: String, config: String, layers: [String]) throws -> String {
+        let blobName = try addBlob(manifest(config: config, layers: layers.map { descriptor($0) }))
+        try link(name, to: blobName)
+        try? fm.removeItem(at: entry(name, in: .legacy))
+        return blobName
+    }
+
+    /// `ollama pull`.
+    @discardableResult
+    func pull(_ name: String, config: String, layers: [String]) throws -> String {
+        let blobName = try create(name, config: config, layers: layers)
+        let descriptors = layers.map { descriptor($0) } + [descriptor(blobName, type: Self.manifestType)]
+        try writeLegacy(name, manifest(config: config, layers: descriptors))
+        return blobName
+    }
+
+    /// `ollama pull` of a name that has a manifest for each kind of runner. Downloads only the first, whose config and layers
+    /// are given. `others` are the names of the blobs of the rest.
+    @discardableResult
+    func pullList(_ name: String, config: String, layers: [String], others: [String]) throws -> (list: String, child: String) {
+        let child = try addBlob(manifest(config: config, layers: layers.map { descriptor($0) }))
+        let list = try addBlob(json([
+            "schemaVersion": 2, "mediaType": Self.listType,
+            "manifests": ([child] + others).map { descriptor($0, type: Self.manifestType) },
+        ]))
+        try link(name, to: list)
+        let anchors = [descriptor(list, type: Self.listType), descriptor(child, type: Self.manifestType)]
+        try writeLegacy(name, manifest(config: config, layers: layers.map { descriptor($0) } + anchors))
+        return (list, child)
+    }
+}
+
+/// Current Ollama versions keep manifests in `manifests-v2` too, or only there (MM-44).
+@Suite("Ollama Models in manifests-v2")
+struct OllamaManifestsV2Tests {
+    /// `pulled` is in both folders, and `derived` was created from it with other parameters, so it's only in `manifests-v2`.
+    private struct Fixture {
+        let sandbox: SyntheticSandbox
+        let store: OllamaStore
+        let vault: VaultStore
+        let database: CatalogDatabase
+        let engine: TransferEngine
+        let trash: FakeTrash
+        let weights: String
+        let config: String
+        let params: String
+        let otherConfig: String
+        let otherParams: String
+        let pulledManifest: String
+        let derivedManifest: String
+
+        static let pulled = "library/all-minilm/latest"
+        static let derived = "library/derived/latest"
+
+        init() throws {
+            sandbox = try SyntheticSandbox()
+            store = OllamaStore(root: sandbox.homeURL.appendingPathComponent(".ollama/models"))
+            weights = try store.addBlob(Data((0..<(96 * 1024)).map { UInt8($0 % 251) }))
+            config = try store.addBlob(Data("config".utf8))
+            params = try store.addBlob(Data("params".utf8))
+            otherConfig = try store.addBlob(Data("other config".utf8))
+            otherParams = try store.addBlob(Data("other params".utf8))
+            pulledManifest = try store.pull(Self.pulled, config: config, layers: [weights, params])
+            derivedManifest = try store.create(Self.derived, config: otherConfig, layers: [weights, otherParams])
+            vault = VaultStore(rootURL: sandbox.vaultURL)
+            database = try CatalogDatabase(path: sandbox.dbURL.path)
+            let trash = FakeTrash(folder: sandbox.baseURL.appendingPathComponent("trash"))
+            self.trash = trash
+            engine = TransferEngine(vault: vault, database: database, moveToTrash: { try trash.moveIn($0) })
+        }
+
+        var derivedBlobs: Set<String> { [weights, otherConfig, otherParams, derivedManifest] }
+        var pulledBlobs: Set<String> { [weights, config, params, pulledManifest] }
+
+        func options(keepLocalCopy: Bool = false, mode: LocalCleanupMode = .deleteImmediatelyAfterVerify) -> TransferOptions {
+            TransferOptions(
+                cleanupMode: mode,
+                nasSafetyBufferBytes: 1024 * 1024,
+                localRestoreSafetyBufferBytes: 1024 * 1024,
+                restoreHomeDirectory: sandbox.homeURL.path,
+                keepLocalCopyOnArchive: keepLocalCopy
+            )
+        }
+
+        func scan() async -> ScanResult { await ProviderRegistry().scanAll(env: sandbox.environment()) }
+
+        func model(_ name: String) async throws -> LocalModel {
+            try #require(await scan().models.first { $0.displayName == name })
+        }
+
+        func names() async -> [String] { await scan().models.map(\.displayName).sorted() }
+
+        func removeEverything() throws { try FileManager.default.removeItem(at: store.root) }
+
+        func hasEntry(_ name: String, in folder: OllamaStore.Folder) -> Bool {
+            PathHelpers.isSymlink(at: store.entry(name, in: folder))
+                || FileManager.default.fileExists(atPath: store.entry(name, in: folder).path)
+        }
+
+        /// Whether Ollama could load the model from this folder.
+        func works(_ name: String, in folder: OllamaStore.Folder) -> Bool {
+            guard let used = OllamaProvider.blobNames(inManifestAt: store.entry(name, in: folder), modelsRootPath: store.root.path)
+            else { return false }
+            return used.isSubset(of: store.blobs)
+        }
+    }
+
+    private func expectLocalContentChanged(_ body: () async throws -> Void) async {
+        await #expect {
+            try await body()
+        } throws: { error in
+            if case TransferError.localContentChanged = error { true } else { false }
+        }
+    }
+
+    // MARK: - Scanning
+
+    @Test("A scan lists each Ollama model once, whichever folders have its manifest")
+    func scanListsBothFolders() async throws {
+        let fixture = try Fixture()
+        defer { fixture.sandbox.cleanup() }
+        let scan = await fixture.scan()
+        #expect(scan.models.map(\.displayName).sorted() == ["all-minilm:latest", "derived:latest"])
+
+        let pulled = try await fixture.model("all-minilm:latest")
+        #expect(pulled.relativePath == "manifests/registry.ollama.ai/library/all-minilm/latest")
+        #expect(pulled.id.hasSuffix(":manifests/registry.ollama.ai/library/all-minilm/latest"))
+        #expect(pulled.symlinks == [SymlinkRecord(
+            linkPath: "manifests-v2/ollama.com/library/all-minilm/latest", target: "../../../../blobs/\(fixture.pulledManifest)"
+        )])
+        #expect(Set(pulled.ollamaBlobDigests) == fixture.pulledBlobs)
+
+        let derived = try await fixture.model("derived:latest")
+        #expect(derived.relativePath == "manifests-v2/ollama.com/library/derived/latest")
+        #expect(derived.id.hasSuffix(":manifests/registry.ollama.ai/library/derived/latest"))
+        #expect(Set(derived.files.map(\.relativePath)) == Set(fixture.derivedBlobs.map { "blobs/\($0)" }))
+        #expect(!pulled.hasIncompleteFiles && !derived.hasIncompleteFiles)
+
+        // Only the weights are shared. A model's own two manifests don't make its files shared.
+        let shared = scan.models.flatMap { model in model.files.filter(\.isSharedBlob).map(\.relativePath) }
+        #expect(shared == Array(repeating: "blobs/\(fixture.weights)", count: 2))
+    }
+
+    @Test("Manifests that belong to one name in Ollama belong to one model")
+    func names() {
+        func path(_ manifestPath: String) -> String { OllamaModelName(manifestPath: manifestPath).path }
+        let name = OllamaModelName(manifestPath: "manifests/registry.ollama.ai/library/llama3/8b")
+        for other in [
+            "manifests-v2/ollama.com/library/llama3/8b", "manifests/ollama.com/library/llama3/8b",
+            "manifests-v2/registry.ollama.ai/library/llama3/8b",
+        ] {
+            #expect(OllamaModelName(manifestPath: other) == name)
+        }
+        #expect(name.defaultManifestPath == "manifests/registry.ollama.ai/library/llama3/8b")
+        #expect(OllamaModelName(manifestPath: "manifests-v2/ollama.com/library/llama3/70b") != name)
+
+        let local = OllamaModelName(manifestPath: "manifests-v2/localhost%3A5000/me/llama3/8b")
+        #expect(local == OllamaModelName(manifestPath: "manifests/localhost:5000/me/llama3/8b"))
+        #expect(OllamaProvider.formatDisplayName(fromManifestRelativePath: local.path) == "localhost:5000/me/llama3:8b")
+        #expect(local == OllamaModelName(manifestPath: "manifests-v2/localhost%3a5000/me/llama3/8b"))
+        #expect(local.defaultManifestPath == "manifests/localhost:5000/me/llama3/8b")
+
+        // Ollama doesn't look here, so nothing says that these are the same model.
+        #expect(OllamaModelName(manifestPath: "manifests/odd/8b") != OllamaModelName(manifestPath: "manifests-v2/odd/8b"))
+        #expect(OllamaModelName(manifestPath: "manifests-v2/odd/8b").defaultManifestPath == "manifests-v2/odd/8b")
+    }
+
+    // MARK: - Cleanup
+
+    @Test("Removing an Ollama model keeps the files of a model that is only in manifests-v2", arguments: [
+        LocalCleanupMode.deleteImmediatelyAfterVerify, .moveToTrash,
+    ])
+    func cleanupKeepsFilesOfV2Models(mode: LocalCleanupMode) async throws {
+        let fixture = try Fixture()
+        defer { fixture.sandbox.cleanup() }
+        let pulled = try await fixture.model("all-minilm:latest")
+        let report = await fixture.engine.preflightArchive(models: [pulled], options: fixture.options(), checkProcesses: false)
+        #expect(report.reclaimableLocalBytes == pulled.reclaimableBytes)
+        #expect(report.sharedLocalBytesRetained == PathHelpers.fileAttributes(at: fixture.store.blob(fixture.weights)).allocated)
+
+        _ = try await fixture.engine.archive(model: pulled, options: fixture.options(mode: mode))
+        #expect(!fixture.hasEntry(Fixture.pulled, in: .legacy) && !fixture.hasEntry(Fixture.pulled, in: .v2))
+        #expect(fixture.store.blobs == fixture.derivedBlobs)
+        #expect(fixture.works(Fixture.derived, in: .v2))
+        let audit = try #require(try await fixture.database.fetchAuditLog().first { $0.action == "archive" })
+        #expect(audit.bytesReclaimed == (mode == .moveToTrash ? 0 : report.reclaimableLocalBytes))
+        if mode == .moveToTrash {
+            #expect(Set(fixture.trash.items) == ["latest", "latest 2", fixture.config, fixture.params, fixture.pulledManifest])
+        }
+
+        // The last model takes the rest with it.
+        _ = try await fixture.engine.archive(model: fixture.model("derived:latest"), options: fixture.options(mode: mode))
+        #expect(fixture.store.blobs.isEmpty)
+        #expect(await fixture.names().isEmpty)
+    }
+
+    @Test("Removing an Ollama model that is only in manifests-v2 keeps the files of the model it was made from")
+    func cleanupOfV2Model() async throws {
+        let fixture = try Fixture()
+        defer { fixture.sandbox.cleanup() }
+        // A second name for the same manifest, as `ollama cp` makes. Without it, the manifest's own blob is unused.
+        try fixture.store.create("library/copied/latest", config: fixture.otherConfig, layers: [fixture.weights, fixture.otherParams])
+        _ = try await fixture.engine.archive(model: fixture.model("derived:latest"), options: fixture.options())
+        #expect(!fixture.hasEntry(Fixture.derived, in: .v2))
+        #expect(fixture.store.blobs == fixture.pulledBlobs.union(fixture.derivedBlobs))
+        #expect(fixture.works("library/copied/latest", in: .v2))
+
+        _ = try await fixture.engine.archive(model: fixture.model("copied:latest"), options: fixture.options())
+        #expect(fixture.store.blobs == fixture.pulledBlobs)
+        #expect(fixture.works(Fixture.pulled, in: .v2) && fixture.works(Fixture.pulled, in: .legacy))
+    }
+
+    @Test("Manifests are found if Ollama deleted the empty manifests folder")
+    func noLegacyFolder() async throws {
+        let fixture = try Fixture()
+        defer { fixture.sandbox.cleanup() }
+        try fixture.store.create(Fixture.pulled, config: fixture.config, layers: [fixture.weights, fixture.params])
+        try FileManager.default.removeItem(at: fixture.store.root.appendingPathComponent("manifests"))
+        #expect(await fixture.names() == ["all-minilm:latest", "derived:latest"])
+        _ = try await fixture.engine.archive(model: fixture.model("all-minilm:latest"), options: fixture.options())
+        #expect(fixture.store.blobs == fixture.derivedBlobs)
+    }
+
+    @Test("Removing an Ollama model keeps its files if a manifest in manifests-v2 can't be read")
+    func unreadableV2Manifest() async throws {
+        let fixture = try Fixture()
+        defer { fixture.sandbox.cleanup() }
+        let pulled = try await fixture.model("all-minilm:latest")
+        let manifest = fixture.store.blob(fixture.derivedManifest)
+        try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: manifest.path)
+        let before = fixture.store.blobs
+
+        let report = await fixture.engine.preflightArchive(models: [pulled], options: fixture.options(), checkProcesses: false)
+        #expect(report.warnings.contains { $0.detail.contains("manifests-v2/ollama.com/library/derived/latest") })
+        _ = try await fixture.engine.archive(model: pulled, options: fixture.options())
+        #expect(!fixture.hasEntry(Fixture.pulled, in: .legacy) && !fixture.hasEntry(Fixture.pulled, in: .v2))
+        #expect(fixture.store.blobs == before)
+    }
+
+    @Test("A link to a manifest that is gone doesn't keep the files of other models")
+    func danglingLink() async throws {
+        let fixture = try Fixture()
+        defer { fixture.sandbox.cleanup() }
+        // Older app versions left such links behind.
+        let gone = "sha256-" + String(repeating: "0", count: 64)
+        try fixture.store.link("library/gone/latest", to: gone)
+        #expect(await fixture.names() == ["all-minilm:latest", "derived:latest"])
+        let pulled = try await fixture.model("all-minilm:latest")
+        let report = await fixture.engine.preflightArchive(models: [pulled], options: fixture.options(), checkProcesses: false)
+        #expect(!report.warnings.contains { $0.title == "Ollama files will stay on Mac" })
+        _ = try await fixture.engine.archive(model: pulled, options: fixture.options())
+        #expect(fixture.store.blobs == fixture.derivedBlobs)
+    }
+
+    // MARK: - Lists of manifests
+
+    @Test("The files of every manifest in a list count as used, and those that weren't downloaded don't matter")
+    func manifestList() async throws {
+        let fixture = try Fixture()
+        defer { fixture.sandbox.cleanup() }
+        let notDownloaded = "sha256-" + String(repeating: "1", count: 64)
+        let (list, child) = try fixture.store.pullList(
+            "library/listed/latest", config: fixture.config, layers: [fixture.weights, fixture.params], others: [notDownloaded]
+        )
+        // Only the list says which files this model needs.
+        try FileManager.default.removeItem(at: fixture.store.entry("library/listed/latest", in: .legacy))
+        let listed = try await fixture.model("listed:latest")
+        #expect(Set(listed.ollamaBlobDigests) == [list, child, fixture.config, fixture.weights, fixture.params])
+        #expect(!listed.hasIncompleteFiles)
+
+        _ = try await fixture.engine.archive(model: fixture.model("all-minilm:latest"), options: fixture.options())
+        _ = try await fixture.engine.archive(model: fixture.model("derived:latest"), options: fixture.options())
+        #expect(fixture.store.blobs == Set(listed.ollamaBlobDigests))
+        #expect(fixture.works("library/listed/latest", in: .v2))
+
+        let archive = try await fixture.engine.archive(model: listed, options: fixture.options())
+        #expect(fixture.store.blobs.isEmpty)
+        _ = try await fixture.engine.restore(manifest: archive, options: fixture.options())
+        #expect(fixture.store.blobs == Set(listed.ollamaBlobDigests))
+        #expect(fixture.works("library/listed/latest", in: .v2))
+    }
+
+    @Test("A list is incomplete if none of its manifests was downloaded")
+    func listWithoutManifests() async throws {
+        let fixture = try Fixture()
+        defer { fixture.sandbox.cleanup() }
+        let (_, child) = try fixture.store.pullList("library/listed/latest", config: fixture.config, layers: [fixture.weights], others: [])
+        try FileManager.default.removeItem(at: fixture.store.entry("library/listed/latest", in: .legacy))
+        try FileManager.default.removeItem(at: fixture.store.blob(child))
+        #expect(try await fixture.model("listed:latest").hasIncompleteFiles)
+    }
+
+    @Test("A list needs files that the model's manifest for older Ollama versions doesn't name")
+    func listNeedsMoreThanLegacyManifest() async throws {
+        let fixture = try Fixture()
+        defer { fixture.sandbox.cleanup() }
+        // The second manifest in the list is `derived`'s, which is on this Mac.
+        try fixture.store.pullList(
+            "library/listed/latest", config: fixture.config, layers: [fixture.weights, fixture.params], others: [fixture.derivedManifest]
+        )
+        let listed = try await fixture.model("listed:latest")
+        #expect(fixture.derivedBlobs.isSubset(of: listed.ollamaBlobDigests))
+        let archive = try await fixture.engine.archive(model: listed, options: fixture.options())
+        #expect(fixture.derivedBlobs.isSubset(of: archive.ollamaBlobDigests))
+        #expect(fixture.works(Fixture.derived, in: .v2) && fixture.works(Fixture.pulled, in: .v2))
+
+        try fixture.removeEverything()
+        _ = try await fixture.engine.restore(manifest: archive, options: fixture.options())
+        #expect(fixture.works("library/listed/latest", in: .v2) && fixture.works("library/listed/latest", in: .legacy))
+        #expect(fixture.store.blobs == Set(listed.ollamaBlobDigests))
+    }
+
+    @Test("A list with a damaged manifest or another list in it can't be read")
+    func unreadableList() throws {
+        let fixture = try Fixture()
+        defer { fixture.sandbox.cleanup() }
+        let store = fixture.store
+        let damaged = try store.addBlob(Data("{}".utf8))
+        let (list, _) = try store.pullList("library/a/latest", config: fixture.config, layers: [], others: [])
+        for other in [damaged, list] {
+            try store.pullList("library/b/latest", config: fixture.config, layers: [], others: [other])
+            #expect(OllamaProvider.blobNames(inManifestAt: store.entry("library/b/latest", in: .v2), modelsRootPath: store.root.path) == nil)
+            #expect(throws: UnreadableOllamaManifest.self) { try OllamaProvider.liveLocalBlobRefCounts(in: store.root.path) }
+        }
+    }
+
+    // MARK: - Archives and restoring
+
+    @Test("Restoring an Ollama model puts its manifests back where they were", arguments: [Fixture.pulled, Fixture.derived])
+    func roundtrip(name: String) async throws {
+        let fixture = try Fixture()
+        defer { fixture.sandbox.cleanup() }
+        let displayName = name == Fixture.pulled ? "all-minilm:latest" : "derived:latest"
+        let model = try await fixture.model(displayName)
+        let legacy = try? Data(contentsOf: fixture.store.entry(name, in: .legacy))
+        let archive = try await fixture.engine.archive(model: model, options: fixture.options())
+        #expect(archive.modelKey == model.id)
+        #expect(try await fixture.engine.verifyArchive(manifest: archive).isHealthy)
+
+        try fixture.removeEverything()
+        let path = try await fixture.engine.restore(manifest: archive, options: fixture.options())
+        #expect(path.hasSuffix("/.ollama/models/" + model.relativePath))
+        #expect(fixture.works(name, in: .v2))
+        let link = fixture.store.entry(name, in: .v2)
+        #expect(try FileManager.default.destinationOfSymbolicLink(atPath: link.path) == model.symlinks.first?.target)
+        #expect((try? Data(contentsOf: fixture.store.entry(name, in: .legacy))) == legacy)
+        let restored = try await fixture.model(displayName)
+        #expect(restored.id == model.id)
+        #expect(restored.files.map(\.relativePath) == model.files.map(\.relativePath))
+        #expect(!restored.hasIncompleteFiles)
+        #expect(await fixture.scan().models.count == 1)
+    }
+
+    /// `archive` as an older app version would have saved it: without the link, which it didn't know about.
+    private func changed(
+        _ archive: ArchiveManifest, originalRoot: String? = nil, originalRelativePath: String? = nil,
+        symlinks: [SymlinkRecord]? = nil
+    ) -> ArchiveManifest {
+        ArchiveManifest(
+            archiveId: archive.archiveId, modelKey: archive.modelKey, providerId: archive.providerId,
+            displayName: archive.displayName, metadata: archive.metadata, originalRoot: originalRoot ?? archive.originalRoot,
+            originalRelativePath: originalRelativePath ?? archive.originalRelativePath, archiveFolderRelativePath: archive.archiveFolderRelativePath,
+            archivedAt: archive.archivedAt, totalBytes: archive.totalBytes, files: archive.files,
+            symlinks: symlinks ?? archive.symlinks,
+            ollamaBlobDigests: archive.ollamaBlobDigests, isSingleFile: archive.isSingleFile
+        )
+    }
+
+    @Test("An archive from an older version still matches the model, and restores it")
+    func archiveFromOlderVersion() async throws {
+        let fixture = try Fixture()
+        defer { fixture.sandbox.cleanup() }
+        let pulled = try await fixture.model("all-minilm:latest")
+        let current = try await fixture.engine.archive(model: pulled, options: fixture.options(keepLocalCopy: true))
+        let archive = changed(current, symlinks: [])
+        try fixture.vault.writeManifestAtomically(archive)
+
+        _ = try await fixture.engine.freeLocalSpaceIfArchived(model: pulled, manifest: archive)
+        #expect(!fixture.hasEntry(Fixture.pulled, in: .legacy) && !fixture.hasEntry(Fixture.pulled, in: .v2))
+        #expect(fixture.store.blobs == fixture.derivedBlobs)
+        _ = try await fixture.engine.restore(manifest: archive, options: fixture.options())
+        #expect(fixture.works(Fixture.pulled, in: .legacy))
+        #expect(try await fixture.model("all-minilm:latest").id == pulled.id)
+
+        // The older version also left the link behind. It works again after restoring, so it stays.
+        try FileManager.default.removeItem(at: fixture.store.entry(Fixture.pulled, in: .legacy))
+        try FileManager.default.removeItem(at: fixture.store.blob(fixture.pulledManifest))
+        try fixture.store.link(Fixture.pulled, to: fixture.pulledManifest)
+        let report = await fixture.engine.preflightRestore(manifests: [archive], options: fixture.options())
+        #expect(!report.warnings.contains { $0.title.hasPrefix("Local copy already exists") })
+        _ = try await fixture.engine.restore(manifest: archive, options: fixture.options())
+        #expect(fixture.works(Fixture.pulled, in: .legacy) && fixture.works(Fixture.pulled, in: .v2))
+    }
+
+    @Test("Restoring an Ollama model replaces a local copy whose manifest is in the other folder", arguments: [false, true])
+    func restoreReplacesOtherFolder(archiveHasOnlyLegacy: Bool) async throws {
+        let fixture = try Fixture()
+        defer { fixture.sandbox.cleanup() }
+        let store = fixture.store
+        var archive: ArchiveManifest
+        if archiveHasOnlyLegacy {
+            let pulled = try await fixture.model("all-minilm:latest")
+            archive = changed(try await fixture.engine.archive(model: pulled, options: fixture.options()), symlinks: [])
+            // `ollama create` with the same name.
+            try store.create(Fixture.pulled, config: fixture.otherConfig, layers: [fixture.weights])
+        } else {
+            archive = try await fixture.engine.archive(model: fixture.model("derived:latest"), options: fixture.options())
+            // An older Ollama version pulled a model with that name.
+            try store.pull(Fixture.derived, config: fixture.config, layers: [fixture.weights])
+            try FileManager.default.removeItem(at: store.entry(Fixture.derived, in: .v2))
+        }
+        let name = archiveHasOnlyLegacy ? Fixture.pulled : Fixture.derived
+        let (archived, replaced): (OllamaStore.Folder, OllamaStore.Folder) = archiveHasOnlyLegacy ? (.legacy, .v2) : (.v2, .legacy)
+
+        let report = await fixture.engine.preflightRestore(manifests: [archive], options: fixture.options())
+        let warning = try #require(report.warnings.first { $0.title.hasPrefix("Local copy already exists") })
+        #expect(warning.detail.contains(replaced.rawValue))
+        #expect(report.dryRunOperations.compactMap(\.destination).allSatisfy { $0.hasSuffix("/\(archived.rawValue)/\(name)") })
+        _ = try await fixture.engine.restore(manifest: archive, options: fixture.options())
+        #expect(!fixture.hasEntry(name, in: replaced))
+        #expect(fixture.works(name, in: archived))
+        let restored = try await fixture.model(archive.displayName)
+        #expect(restored.id == archive.modelKey)
+        #expect(restored.ollamaBlobDigests == archive.ollamaBlobDigests)
+    }
+
+    @Test("Restoring doesn't write through a link that is where a manifest goes")
+    func restoreReplacesLink() async throws {
+        let fixture = try Fixture()
+        defer { fixture.sandbox.cleanup() }
+        let archive = try await fixture.engine.archive(
+            model: fixture.model("derived:latest"), options: fixture.options(keepLocalCopy: true)
+        )
+        let link = fixture.store.entry(Fixture.derived, in: .v2)
+        try fixture.store.link(Fixture.derived, to: fixture.pulledManifest)
+        _ = try await fixture.engine.restore(manifest: archive, options: fixture.options())
+        #expect(try FileManager.default.destinationOfSymbolicLink(atPath: link.path).hasSuffix(fixture.derivedManifest))
+        #expect(fixture.works(Fixture.derived, in: .v2) && fixture.works(Fixture.pulled, in: .v2))
+        #expect(try SyntheticSandbox.sha256Hex(Data(contentsOf: fixture.store.blob(fixture.pulledManifest)))
+            == fixture.pulledManifest.dropFirst("sha256-".count))
+    }
+
+    @Test("An Ollama model isn't archived or removed if its manifest in manifests-v2 changed after the scan")
+    func changedAfterScan() async throws {
+        let fixture = try Fixture()
+        defer { fixture.sandbox.cleanup() }
+        let derived = try await fixture.model("derived:latest")
+        let archive = try await fixture.engine.archive(model: derived, options: fixture.options(keepLocalCopy: true))
+        let newParams = try fixture.store.addBlob(Data("new params".utf8))
+        try fixture.store.create(Fixture.derived, config: fixture.otherConfig, layers: [fixture.weights, newParams])
+
+        await expectLocalContentChanged { _ = try await fixture.engine.archive(model: derived, options: fixture.options()) }
+        await expectLocalContentChanged {
+            _ = try await fixture.engine.freeLocalSpaceIfArchived(model: derived, manifest: archive)
+        }
+        // The new version has a file that the archive lacks.
+        let updated = try await fixture.model("derived:latest")
+        await expectLocalContentChanged {
+            _ = try await fixture.engine.freeLocalSpaceIfArchived(model: updated, manifest: archive)
+        }
+        #expect(fixture.works(Fixture.derived, in: .v2))
+    }
+
+    @Test("A manifest that isn't in the archive isn't deleted")
+    func manifestNotInArchive() async throws {
+        let fixture = try Fixture()
+        defer { fixture.sandbox.cleanup() }
+        let store = fixture.store
+        try FileManager.default.removeItem(at: store.entry(Fixture.pulled, in: .legacy))
+        let archive = try await fixture.engine.archive(
+            model: fixture.model("all-minilm:latest"), options: fixture.options(keepLocalCopy: true)
+        )
+        try store.pull(Fixture.pulled, config: fixture.config, layers: [fixture.weights, fixture.params])
+        let pulled = try await fixture.model("all-minilm:latest")
+        #expect(pulled.id == archive.modelKey)
+        await expectLocalContentChanged {
+            _ = try await fixture.engine.freeLocalSpaceIfArchived(model: pulled, manifest: archive)
+        }
+        #expect(fixture.works(Fixture.pulled, in: .legacy) && fixture.works(Fixture.pulled, in: .v2))
+    }
+
+    @Test("A model isn't archived or removed if one of its manifests is damaged, or is new since the scan", arguments: [false, true])
+    func manifestThatScanDidNotRecord(isDamaged: Bool) async throws {
+        let fixture = try Fixture()
+        defer { fixture.sandbox.cleanup() }
+        let store = fixture.store
+        let link = store.entry(Fixture.pulled, in: .v2)
+        if !isDamaged { try FileManager.default.removeItem(at: link) }
+        let before = try await fixture.model("all-minilm:latest")
+        let archive = try await fixture.engine.archive(model: before, options: fixture.options(keepLocalCopy: true))
+        if isDamaged {
+            try Data(#"{"config":"#.utf8).write(to: store.blob(fixture.pulledManifest))
+        } else {
+            try store.link(Fixture.pulled, to: fixture.pulledManifest)
+        }
+        // Another scan still lists the damaged one, because its other manifest can be read.
+        let model = isDamaged ? try await fixture.model("all-minilm:latest") : before
+
+        await expectLocalContentChanged {
+            _ = try await fixture.engine.archive(model: model, options: fixture.options(keepLocalCopy: true))
+        }
+        await expectLocalContentChanged { _ = try await fixture.engine.freeLocalSpaceIfArchived(model: model, manifest: archive) }
+        #expect(try fixture.vault.loadAllManifests().map(\.archiveId) == [archive.archiveId])
+        #expect(fixture.hasEntry(Fixture.pulled, in: .legacy) && fixture.hasEntry(Fixture.pulled, in: .v2))
+    }
+
+    // MARK: - Unusual folders
+
+    @Test("Models in a linked folder are listed, and can be archived and restored")
+    func linkedFolder() async throws {
+        let fixture = try Fixture()
+        defer { fixture.sandbox.cleanup() }
+        let fm = FileManager.default
+        let link = fixture.store.root.appendingPathComponent(OllamaStore.Folder.v2.rawValue)
+        // Relative links to `blobs/` don't work from here.
+        let folder = fixture.sandbox.homeURL.appendingPathComponent("elsewhere")
+        try fm.moveItem(at: link, to: folder)
+        try fm.createSymbolicLink(at: link, withDestinationURL: folder)
+        for (name, manifest) in [(Fixture.pulled, fixture.pulledManifest), (Fixture.derived, fixture.derivedManifest)] {
+            try fm.removeItem(at: folder.appendingPathComponent(name))
+            try fm.createSymbolicLink(at: folder.appendingPathComponent(name), withDestinationURL: fixture.store.blob(manifest))
+        }
+        #expect(await fixture.names() == ["all-minilm:latest", "derived:latest"])
+
+        for name in ["all-minilm:latest", "derived:latest"] {
+            let archive = try await fixture.engine.archive(model: fixture.model(name), options: fixture.options())
+            #expect(await !fixture.names().contains(name))
+            _ = try await fixture.engine.restore(manifest: archive, options: fixture.options())
+            #expect(await fixture.names().contains(name))
+        }
+        #expect(PathHelpers.isSymlink(at: link))
+        #expect(fixture.works(Fixture.pulled, in: .v2) && fixture.works(Fixture.derived, in: .v2))
+    }
+
+    @Test("An archive has no path of this Mac in a link, so the model works in another home folder")
+    func absoluteLink() async throws {
+        let fixture = try Fixture()
+        defer { fixture.sandbox.cleanup() }
+        let fm = FileManager.default
+        let link = fixture.store.entry(Fixture.derived, in: .v2)
+        try fm.removeItem(at: link)
+        try fm.createSymbolicLink(at: link, withDestinationURL: fixture.store.blob(fixture.derivedManifest))
+        let archive = try await fixture.engine.archive(model: fixture.model("derived:latest"), options: fixture.options())
+        #expect(archive.symlinks.map(\.target) == ["../../../../blobs/\(fixture.derivedManifest)"])
+
+        let otherHome = fixture.sandbox.baseURL.appendingPathComponent("other-home")
+        try fm.createDirectory(at: otherHome, withIntermediateDirectories: true)
+        var options = fixture.options()
+        options.restoreHomeDirectory = otherHome.path
+        // The sandbox isn't in this Mac's home folder, so the archive has its full path.
+        _ = try await fixture.engine.restore(manifest: changed(archive, originalRoot: "~/.ollama/models"), options: options)
+        let restored = OllamaStore(root: otherHome.appendingPathComponent(".ollama/models"))
+        #expect(fm.contents(atPath: restored.entry(Fixture.derived, in: .v2).path) != nil)
+    }
+
+    @Test("Restoring doesn't delete a folder that is where a manifest goes or could be", arguments: [
+        OllamaStore.Folder.legacy, .v2,
+    ])
+    fileprivate func folderInPlaceOfManifest(folder: OllamaStore.Folder) async throws {
+        let fixture = try Fixture()
+        defer { fixture.sandbox.cleanup() }
+        let archive = try await fixture.engine.archive(model: fixture.model("derived:latest"), options: fixture.options())
+        let notes = fixture.store.entry(Fixture.derived, in: folder).appendingPathComponent("notes.txt")
+        try FileManager.default.createDirectory(at: notes.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("notes".utf8).write(to: notes)
+
+        let report = await fixture.engine.preflightRestore(manifests: [archive], options: fixture.options())
+        #expect(!report.warnings.contains { $0.title.hasPrefix("Local copy already exists") })
+        if folder == .v2 {
+            await #expect(throws: (any Error).self) {
+                _ = try await fixture.engine.restore(manifest: archive, options: fixture.options())
+            }
+        } else {
+            _ = try await fixture.engine.restore(manifest: archive, options: fixture.options())
+            #expect(fixture.works(Fixture.derived, in: .v2))
+        }
+        #expect(FileManager.default.fileExists(atPath: notes.path))
+    }
+
+    @Test("Restoring keeps the manifest that it restored if the registry's name is in capitals")
+    func registryInCapitals() async throws {
+        let fixture = try Fixture()
+        defer { fixture.sandbox.cleanup() }
+        let fm = FileManager.default
+        let folder = fixture.store.root.appendingPathComponent("manifests")
+        try fm.moveItem(at: folder.appendingPathComponent("registry.ollama.ai"), to: folder.appendingPathComponent("OLLAMA.COM"))
+        try fm.removeItem(at: fixture.store.entry(Fixture.pulled, in: .v2))
+        let archive = try await fixture.engine.archive(model: fixture.model("all-minilm:latest"), options: fixture.options())
+        _ = try await fixture.engine.restore(manifest: archive, options: fixture.options())
+        #expect(fm.fileExists(atPath: folder.appendingPathComponent("OLLAMA.COM/\(Fixture.pulled)").path))
+        #expect(await fixture.names() == ["all-minilm:latest", "derived:latest"])
+    }
+
+    // MARK: - Unusual links
+
+    @Test("A model whose first manifest is gone can still be removed")
+    func danglingLegacyLink() async throws {
+        let fixture = try Fixture()
+        defer { fixture.sandbox.cleanup() }
+        let legacy = fixture.store.entry(Fixture.pulled, in: .legacy)
+        try FileManager.default.removeItem(at: legacy)
+        let gone = "sha256-" + String(repeating: "0", count: 64)
+        try FileManager.default.createSymbolicLink(atPath: legacy.path, withDestinationPath: "../../../../blobs/\(gone)")
+        _ = try await fixture.engine.archive(model: fixture.model("all-minilm:latest"), options: fixture.options())
+        #expect(!PathHelpers.isSymlink(at: legacy) && !fixture.hasEntry(Fixture.pulled, in: .v2))
+        #expect(fixture.store.blobs == fixture.derivedBlobs)
+    }
+
+    @Test("A link that leads to a manifest through another link, or names it in capitals, keeps it", arguments: [false, true])
+    func indirectLink(inCapitals: Bool) async throws {
+        let fixture = try Fixture()
+        defer { fixture.sandbox.cleanup() }
+        let fm = FileManager.default
+        let other = "library/other/latest"
+        if inCapitals {
+            let digest = fixture.pulledManifest.dropFirst("sha256-".count).uppercased()
+            try fixture.store.link(other, to: "sha256-\(digest)")
+            guard fm.fileExists(atPath: fixture.store.entry(other, in: .v2).path) else { return } // The volume is case-sensitive.
+        } else {
+            let middle = fixture.store.root.appendingPathComponent("current-manifest")
+            try fm.createSymbolicLink(atPath: middle.path, withDestinationPath: "blobs/\(fixture.pulledManifest)")
+            try fixture.store.link(other, to: "../current-manifest")
+        }
+        #expect(await fixture.names() == ["all-minilm:latest", "derived:latest", "other:latest"])
+        _ = try await fixture.engine.archive(model: fixture.model("all-minilm:latest"), options: fixture.options())
+        #expect(fixture.store.blobs == fixture.derivedBlobs.union(fixture.pulledBlobs))
+        #expect(fm.contents(atPath: fixture.store.entry(other, in: .v2).path) != nil)
+    }
+
+    @Test("A model isn't removed if its link leads to another manifest than in the archive")
+    func linkToOtherArchivedManifest() async throws {
+        let fixture = try Fixture()
+        defer { fixture.sandbox.cleanup() }
+        let name = "library/listed/latest"
+        let (_, child) = try fixture.store.pullList(name, config: fixture.config, layers: [fixture.weights], others: [])
+        let archive = try await fixture.engine.archive(
+            model: fixture.model("listed:latest"), options: fixture.options(keepLocalCopy: true)
+        )
+        try fixture.store.link(name, to: child)
+        let model = try await fixture.model("listed:latest")
+        await expectLocalContentChanged { _ = try await fixture.engine.freeLocalSpaceIfArchived(model: model, manifest: archive) }
+        #expect(fixture.hasEntry(name, in: .v2))
+    }
+
+    @Test("An empty list can't be read")
+    func emptyList() async throws {
+        let fixture = try Fixture()
+        defer { fixture.sandbox.cleanup() }
+        let list = try fixture.store.addBlob(Data(#"{"mediaType":"\#(OllamaStore.listType)","manifests":[]}"#.utf8))
+        try fixture.store.link("library/empty/latest", to: list)
+        #expect(await fixture.names() == ["all-minilm:latest", "derived:latest"])
+        #expect(throws: UnreadableOllamaManifest.self) {
+            try OllamaProvider.liveLocalBlobRefCounts(in: fixture.store.root.path)
+        }
+    }
+
+    @Test("Restoring replaces a manifest whose folder spells the registry's port in another way")
+    func portInLowerCase() async throws {
+        let fixture = try Fixture()
+        defer { fixture.sandbox.cleanup() }
+        let fm = FileManager.default
+        let root = fixture.store.root
+        let legacy = root.appendingPathComponent("manifests/localhost:5000")
+        try fm.moveItem(at: root.appendingPathComponent(OllamaStore.Folder.legacy.rawValue), to: legacy)
+        let archive = try await fixture.engine.archive(
+            model: fixture.model("localhost:5000/library/all-minilm:latest"), options: fixture.options()
+        )
+        let v2 = root.appendingPathComponent("manifests-v2/localhost%3a5000")
+        try fm.moveItem(at: root.appendingPathComponent(OllamaStore.Folder.v2.rawValue), to: v2)
+        try fm.removeItem(at: v2.appendingPathComponent("library/all-minilm"))
+        try fm.moveItem(at: v2.appendingPathComponent("library/derived"), to: v2.appendingPathComponent("library/all-minilm"))
+
+        let report = await fixture.engine.preflightRestore(manifests: [archive], options: fixture.options())
+        #expect(report.warnings.contains { $0.title.hasPrefix("Local copy already exists") })
+        _ = try await fixture.engine.restore(manifest: archive, options: fixture.options())
+        #expect(!PathHelpers.isSymlink(at: v2.appendingPathComponent(Fixture.pulled)))
+        #expect(await fixture.names() == ["localhost:5000/library/all-minilm:latest"])
+    }
+
+    @Test("A new manifest is noticed in a folder that can't be listed")
+    func folderThatCannotBeListed() async throws {
+        let fixture = try Fixture()
+        defer { fixture.sandbox.cleanup() }
+        let fm = FileManager.default
+        try fm.removeItem(at: fixture.store.entry(Fixture.pulled, in: .v2))
+        let pulled = try await fixture.model("all-minilm:latest")
+        try fixture.store.link(Fixture.pulled, to: fixture.derivedManifest)
+        let folder = fixture.store.root.appendingPathComponent(OllamaStore.Folder.v2.rawValue)
+        try fm.setAttributes([.posixPermissions: 0o111], ofItemAtPath: folder.path)
+        defer { try? fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: folder.path) }
+        await expectLocalContentChanged { _ = try await fixture.engine.archive(model: pulled, options: fixture.options()) }
+        #expect(fixture.hasEntry(Fixture.pulled, in: .legacy) && fixture.hasEntry(Fixture.pulled, in: .v2))
+    }
+
+    @Test("Restoring replaces a local copy whose name is in other case, if the volume ignores case")
+    func nameInOtherCase() async throws {
+        let fixture = try Fixture()
+        defer { fixture.sandbox.cleanup() }
+        let fm = FileManager.default
+        try fm.removeItem(at: fixture.store.entry(Fixture.pulled, in: .v2))
+        let archive = try await fixture.engine.archive(model: fixture.model("all-minilm:latest"), options: fixture.options())
+        let other = "library/All-MiniLM/latest"
+        try fixture.store.link(other, to: fixture.derivedManifest)
+        let ignoresCase = fm.fileExists(atPath: fixture.store.entry(Fixture.pulled, in: .v2).path)
+
+        let report = await fixture.engine.preflightRestore(manifests: [archive], options: fixture.options())
+        #expect(report.warnings.contains { $0.title.hasPrefix("Local copy already exists") } == ignoresCase)
+        _ = try await fixture.engine.restore(manifest: archive, options: fixture.options())
+        #expect(PathHelpers.isSymlink(at: fixture.store.entry(other, in: .v2)) == !ignoresCase)
+        #expect(await fixture.names().contains("all-minilm:latest"))
+    }
+
+    @Test("Removing an Ollama model keeps a file that another manifest names in capitals (MM-46)")
+    func digestInCapitals() async throws {
+        let fixture = try Fixture()
+        defer { fixture.sandbox.cleanup() }
+        let weights = "sha256-" + fixture.weights.dropFirst("sha256-".count).uppercased()
+        try fixture.store.create(Fixture.derived, config: fixture.otherConfig, layers: [weights])
+        _ = try await fixture.engine.archive(model: fixture.model("all-minilm:latest"), options: fixture.options())
+        #expect(fixture.store.blobs.contains(fixture.weights))
+    }
+
+    @Test("Restoring a damaged archive doesn't delete a file that isn't a manifest", arguments: [
+        "notes/local.txt", "manifests/a/../../notes/local.txt", "manifests/../notes/local.txt", "manifests/../../models/notes/local.txt",
+    ])
+    func damagedPathInArchive(path: String) async throws {
+        let fixture = try Fixture()
+        defer { fixture.sandbox.cleanup() }
+        let archive = try await fixture.engine.archive(model: fixture.model("derived:latest"), options: fixture.options())
+        let notes = fixture.store.root.appendingPathComponent("notes/local.txt")
+        for folder in [notes.deletingLastPathComponent(), fixture.store.root.appendingPathComponent("manifests/a")] {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        }
+        try Data("notes".utf8).write(to: notes)
+        _ = try? await fixture.engine.restore(manifest: changed(archive, originalRelativePath: path), options: fixture.options())
+        #expect(FileManager.default.fileExists(atPath: notes.path))
+    }
+
+    @Test("Restoring deletes every manifest of the replaced copy, even if they are hard links to one file")
+    func hardLinkedManifests() async throws {
+        let fixture = try Fixture()
+        defer { fixture.sandbox.cleanup() }
+        let fm = FileManager.default
+        try fm.removeItem(at: fixture.store.entry(Fixture.pulled, in: .v2))
+        let archive = try await fixture.engine.archive(model: fixture.model("all-minilm:latest"), options: fixture.options())
+        let copies = ["ollama.com", "registry.ollama.ai"].map {
+            fixture.store.root.appendingPathComponent("manifests-v2/\($0)/\(Fixture.pulled)")
+        }
+        for copy in copies { try fm.createDirectory(at: copy.deletingLastPathComponent(), withIntermediateDirectories: true) }
+        try fm.copyItem(at: fixture.store.blob(fixture.derivedManifest), to: copies[0])
+        try fm.linkItem(at: copies[0], to: copies[1])
+        _ = try await fixture.engine.restore(manifest: archive, options: fixture.options())
+        #expect(!copies.contains { fm.fileExists(atPath: $0.path) })
+        #expect(fixture.works(Fixture.pulled, in: .legacy))
+    }
+}
