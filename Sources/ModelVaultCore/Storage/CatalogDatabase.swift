@@ -11,7 +11,7 @@ public struct AuditRecord: Codable, Sendable, Hashable, Identifiable {
     public let providerId: String
     public let bytesTransferred: Int64
     public let bytesReclaimed: Int64
-    public let status: String       // "completed", "failed", "cancelled"
+    public let status: String       // "started", "completed", "failed", "cancelled"
     public let detail: String
 
     public init(
@@ -293,9 +293,10 @@ public actor CatalogDatabase {
 
     // MARK: - Audit Log
 
+    /// Replaces the record with the same ID, if there is one. If this throws, that record is still there.
     public func appendAudit(_ record: AuditRecord) throws {
         let sql = """
-        INSERT INTO audit_log
+        INSERT OR REPLACE INTO audit_log
             (id, timestamp, action, model_name, provider_id, bytes_transferred, bytes_reclaimed, status, detail)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);
         """

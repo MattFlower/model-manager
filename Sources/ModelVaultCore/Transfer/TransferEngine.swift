@@ -661,6 +661,7 @@ public actor TransferEngine {
         var totalTransferred: Int64 = 0
         var totalReclaimed: Int64 = 0
         var trashNote = ""
+        var auditId = UUID().uuidString
 
         @Sendable func emit(
             phase: TransferPhase,
@@ -1141,9 +1142,10 @@ public actor TransferEngine {
                     expectedFiles: verifiedRecords,
                     expectedSymlinks: model.symlinks
                 )
-                let cleanup = try performLocalCleanup(model: model, mode: options.cleanupMode)
+                let cleanup = try await performLocalCleanup(model: model, mode: options.cleanupMode)
                 totalReclaimed = cleanup.reclaimedBytes
                 trashNote = cleanup.trashNote
+                auditId = cleanup.auditId
             }
 
             let cleanupNote = options.keepLocalCopyOnArchive
@@ -1152,6 +1154,7 @@ public actor TransferEngine {
                     ? "moved local copy to Trash (empty Trash to reclaim space)\(trashNote)"
                     : "reclaimed \(ByteFormatting.format(totalReclaimed))")
             try? await database.appendAudit(AuditRecord(
+                id: auditId,
                 action: "archive",
                 modelName: model.displayName,
                 providerId: model.providerId.rawValue,
@@ -1607,12 +1610,13 @@ public actor TransferEngine {
             expectedFiles: manifest.files,
             expectedSymlinks: manifest.symlinks
         )
-        let cleanup = try performLocalCleanup(model: model, mode: cleanupMode)
+        let cleanup = try await performLocalCleanup(model: model, mode: cleanupMode)
         let reclaimed = cleanup.reclaimedBytes
         let detail = cleanupMode == .moveToTrash
             ? "Moved local copy to macOS Trash after verifying archive \(manifest.archiveId.prefix(8)) (empty Trash to reclaim space)\(cleanup.trashNote)"
             : "Freed \(ByteFormatting.format(reclaimed)) after verifying archive \(manifest.archiveId.prefix(8))"
         try? await database.appendAudit(AuditRecord(
+            id: cleanup.auditId,
             action: "delete_local",
             modelName: model.displayName,
             providerId: model.providerId.rawValue,
@@ -1843,6 +1847,9 @@ public actor TransferEngine {
         /// Where shared-store files are in the Trash if they became items of their own, because they couldn't go in with
         /// their repo.
         var separatelyTrashed: [URL] = []
+        /// The ID for the audit record of the finished cleanup. It replaces the record that `recordTrashStart` saved, if
+        /// any. If it can't be saved, that one still lists the files that went to the Trash separately.
+        var auditId = UUID().uuidString
 
         /// For the end of an audit message: what "Put Back" on the repo folder alone would leave in the Trash.
         var trashNote: String {
@@ -1853,7 +1860,40 @@ public actor TransferEngine {
         }
     }
 
-    private func performLocalCleanup(model: LocalModel, mode: LocalCleanupMode) throws -> LocalCleanupResult {
+    /// Saves which weight files are about to go to the Trash as separate items, and returns the record's ID. Nothing may
+    /// go there if this throws: the files are named only by their hash, so nobody could tell what they belong to.
+    private func recordTrashStart(of model: LocalModel, separateItems: Set<URL>) async throws -> String {
+        let names = separateItems.map(\.lastPathComponent).sorted().joined(separator: ", ")
+        let record = Self.trashRecord(
+            of: model, status: "started",
+            detail: "Moving local copy to macOS Trash, with \(separateItems.count) weight file(s) as separate items. "
+                + "To use this copy again, put back the model's folder and any of these that are in the Trash, where their "
+                + "names may have a suffix: \(names)"
+        )
+        do {
+            try await database.appendAudit(record)
+        } catch {
+            throw TransferError.trashListNotSaved(model: model.displayName, detail: error.localizedDescription)
+        }
+        return record.id
+    }
+
+    private static func trashRecord(
+        id: String = UUID().uuidString, of model: LocalModel, status: String, detail: String
+    ) -> AuditRecord {
+        AuditRecord(
+            id: id,
+            action: "delete_local",
+            modelName: model.displayName,
+            providerId: model.providerId.rawValue,
+            bytesTransferred: 0,
+            bytesReclaimed: 0,
+            status: status,
+            detail: detail
+        )
+    }
+
+    private func performLocalCleanup(model: LocalModel, mode: LocalCleanupMode) async throws -> LocalCleanupResult {
         let fm = FileManager.default
         var reclaimed: Int64 = 0
         let freesSpaceImmediately = (mode == .deleteImmediatelyAfterVerify)
@@ -1892,7 +1932,7 @@ public actor TransferEngine {
         }
 
         // Standard directory or single-file local cleanup
-        var separatelyTrashed: [URL] = []
+        var result = LocalCleanupResult()
         let targetURL = URL(fileURLWithPath: model.fullPath)
         if fm.fileExists(atPath: targetURL.path) {
             // Hugging Face weights can live outside the repo folder, in the shared store: remove the repo's links
@@ -1923,12 +1963,26 @@ public actor TransferEngine {
                 _ = removeUnreferencedSharedBlobs(removableBlobs.intersection(heldByRepo), mode: .deleteImmediatelyAfterVerify)
                 removableBlobs.subtract(heldByRepo)
             }
-            try removeOrTrash(url: targetURL, mode: mode)
+            let listsSeparateItems = mode == .moveToTrash && !removableBlobs.isEmpty
+            if listsSeparateItems {
+                result.auditId = try await recordTrashStart(of: model, separateItems: removableBlobs)
+            }
+            do {
+                try removeOrTrash(url: targetURL, mode: mode)
+            } catch {
+                if listsSeparateItems {
+                    try? await database.appendAudit(Self.trashRecord(
+                        id: result.auditId, of: model, status: "failed",
+                        detail: "Couldn't move local copy to macOS Trash. (\(MessageText.singleLine(error.localizedDescription)))"
+                    ))
+                }
+                throw error
+            }
             let removed = removeUnreferencedSharedBlobs(removableBlobs, mode: mode)
-            reclaimed += removed.freedBytes
-            separatelyTrashed = removed.trashed
+            result.reclaimedBytes = reclaimed + removed.freedBytes
+            result.separatelyTrashed = removed.trashed
         }
-        return LocalCleanupResult(reclaimedBytes: reclaimed, separatelyTrashed: separatelyTrashed)
+        return result
     }
 
     /// What the folder of a model that isn't an Ollama model or a single file holds now, as a scan would report it.
