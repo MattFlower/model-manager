@@ -216,6 +216,60 @@ struct ProviderTests {
         #expect(try await claimed.scan(directory: folder, env: sandbox.environment()).isEmpty)
     }
 
+    @Test(
+        "A stray scan doesn't list a folder as one model if another location is inside it",
+        arguments: ["A", "A/", "Link", "."], ["A/managed", "a/MANAGED", "A/.hidden/managed"]
+    )
+    func strayFolderAroundClaimedLocation(scanned: String, location: String) async throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        let shard = try writeStrayFile("Scratch/A/model-00001-of-00001.safetensors", in: sandbox)
+        try sandbox.writeFile("Scratch/A/model.safetensors.index.json", data: Data("{}".utf8))
+        // Beside the other location's folder, with a name that starts the same.
+        _ = try writeStrayFile("Scratch/A/managed-not/loose.gguf", in: sandbox)
+        // Written with the case on disk, because `location` may be typed differently.
+        let folder = location.contains(".hidden") ? "Scratch/A/.hidden/managed" : "Scratch/A/managed"
+        let weights = try writeStrayFile(folder + "/B/weights.gguf", in: sandbox)
+        try FileManager.default.createSymbolicLink(
+            atPath: sandbox.homeURL.appendingPathComponent("Scratch/Link").path, withDestinationPath: "A"
+        )
+        // Only volumes that ignore case have the folder by the other spelling.
+        guard FileManager.default.fileExists(atPath: sandbox.homeURL.appendingPathComponent("Scratch/" + location).path) else { return }
+
+        let scan = await ProviderRegistry().scanAll(
+            env: sandbox.environment(), customFolders: ["~/Scratch/" + location], includeStrayScanIn: ["~/Scratch/" + scanned]
+        )
+        let custom = scan.models.filter { $0.providerId == .custom }
+        #expect(custom.map(\.displayName) == ["B"])
+        let strays = scan.models.filter { $0.providerId == .stray }
+        #expect(Set(strays.map(\.displayName)) == [shard.lastPathComponent, "loose.gguf"])
+        #expect(!strays.flatMap(\.files).contains { $0.relativePath.hasSuffix(weights.lastPathComponent) })
+    }
+
+    @Test("A stray scan doesn't list a folder with a config file, or a Core ML model, as one model if another location is inside it")
+    func otherStrayFoldersAroundClaimedLocations() async throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        let weights = Data(repeating: 0x21, count: 8 * 1024)
+        for model in ["org/A", "org/C.mlmodelc", "org/Whole", "org/Whole.mlmodelc"] {
+            try sandbox.writeFile("Scratch/\(model)/config.json", data: Data("{}".utf8))
+            try sandbox.writeFile("Scratch/\(model)/weight.bin", data: weights)
+        }
+        var claimed: Set<String> = []
+        for model in ["org/A", "org/C.mlmodelc"] {
+            let file = try sandbox.writeFile("Scratch/\(model)/managed/B/weights.gguf", data: weights)
+            claimed.insert(file.deletingLastPathComponent().deletingLastPathComponent().resolvingSymlinksInPath().path)
+        }
+
+        let scanner = StrayModelScanner(claimedRoots: claimed, minimumSingleFileBytes: 1024)
+        let strays = try await scanner.scan(
+            directory: sandbox.homeURL.appendingPathComponent("Scratch").path, env: sandbox.environment()
+        )
+        #expect(Set(strays.map(\.relativePath)) == [
+            "org/A/weight.bin", "org/C.mlmodelc/weight.bin", "org/Whole", "org/Whole.mlmodelc",
+        ])
+    }
+
     /// Writes a file that is large enough for the stray scan, but takes up little space.
     private func writeStrayFile(_ relativeToHome: String, in sandbox: SyntheticSandbox) throws -> URL {
         let url = try sandbox.writeFile(relativeToHome, data: Data(count: 4096))
