@@ -65,6 +65,68 @@ struct TransferEngineTests {
         #expect(resolvedData.count == 64 * 1024)
     }
 
+    @Test("Models in a folder whose name starts with a combining accent keep it in their path (MM-60)", arguments: [false, true])
+    func folderNameStartingWithAccent(scansLink: Bool) async throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        let fm = FileManager.default
+
+        let names = ["a.gguf", "\u{301}org/a.gguf", "\u{301}org/M/\u{301}sub/b.gguf", "\u{301}org/M/config.json"]
+        let contents = Dictionary(uniqueKeysWithValues: names.enumerated().map { index, name in
+            (name, Data(repeating: UInt8(index + 1), count: 4096))
+        })
+        for (name, data) in contents where name != "\u{301}org/a.gguf" { try sandbox.writeFile("custom/" + name, data: data) }
+        for name in names.prefix(2) { try sandbox.writeFile("stray/" + name, data: try #require(contents[name])) }
+        if scansLink {
+            try sandbox.moveAndLink("custom")
+            try sandbox.moveAndLink("stray")
+        }
+
+        let env = sandbox.environment()
+        let customURL = sandbox.homeURL.appendingPathComponent("custom"), strayURL = sandbox.homeURL.appendingPathComponent("stray")
+        let provider = CustomFolderProvider(folders: [customURL.path])
+        let root = try #require(await provider.discoverRoots(env: env).first)
+        let custom = try await provider.scan(root: root, env: env, installStatus: .unknown)
+        let strays = try await StrayModelScanner(claimedRoots: [], minimumSingleFileBytes: 1).scan(directory: strayURL.path, env: env)
+        #expect(Set(custom.map(\.relativePath)) == ["a.gguf", "\u{301}org/M"])
+        #expect(Set(strays.map(\.relativePath)) == ["a.gguf", "\u{301}org/a.gguf"])
+        let folderModel = try #require(custom.first { $0.files.count == 2 })
+        #expect(Set(folderModel.files.map(\.relativePath)) == ["\u{301}sub/b.gguf", "config.json"])
+
+        let vault = VaultStore(rootURL: sandbox.vaultURL)
+        let engine = TransferEngine(vault: vault, database: try CatalogDatabase(path: sandbox.dbURL.path))
+        let models = custom + strays
+        for model in models {
+            _ = try await engine.archive(model: model, options: testOptions(home: sandbox.homeURL))
+            #expect(!fm.fileExists(atPath: model.fullPath))
+        }
+
+        let archives = try vault.loadAllManifests()
+        #expect(Set(archives.map(\.modelKey)) == Set(models.map(\.id)))
+        try #require(archives.count == 4)
+        for archive in archives { _ = try await engine.restore(manifest: archive, options: testOptions(home: sandbox.homeURL)) }
+        for (name, data) in contents {
+            let folders = name == "a.gguf" ? [customURL, strayURL] : [name == "\u{301}org/a.gguf" ? strayURL : customURL]
+            for folder in folders { #expect(try Data(contentsOf: URL(fileURLWithPath: folder.path + "/" + name)) == data) }
+        }
+
+        for archive in archives { try await engine.deleteArchive(manifest: archive) }
+        #expect(try vault.loadAllManifests().isEmpty)
+        for archive in archives { #expect(!fm.fileExists(atPath: vault.rootURL.path + "/" + archive.archiveFolderRelativePath)) }
+    }
+
+    @Test("Relative paths compare whole names, and treat /private/var as /var", arguments: [
+        ("/r/a/b", "/r", "a/b"), ("/r/a", "/r/", "a"), ("/a", "/", "a"), ("/r/\u{301}a/b", "/r", "\u{301}a/b"),
+        ("/\u{301}a/b", "/", "\u{301}a/b"), ("/\u{301}r/\u{301}a", "/\u{301}r", "\u{301}a"), ("/r2/a", "/r", "a"),
+        ("/private/\u{301}a/b", "/", "private/\u{301}a/b"), ("/private/none/b", "/", "private/none/b"),
+        ("/r\u{301}/x/a", "/r", "a"), ("/r", "/r", "r"),
+        ("/private/var/none/a/b", "/var/none", "a/b"), ("/var/none/a/b", "/private/var/none", "a/b")
+    ])
+    func relativePaths(item: String, root: String, expected: String) {
+        let path = PathHelpers.relativePath(of: URL(fileURLWithPath: item), under: URL(fileURLWithPath: root))
+        #expect(Array(path.utf8) == Array(expected.utf8))
+    }
+
     @Test("Ollama archive protects shared local blobs, deduplicates on NAS, and restores cleanly")
     func ollamaSharedBlobProtectionAndRestore() async throws {
         let sandbox = try SyntheticSandbox()
