@@ -69,7 +69,7 @@ public final class AppState {
     public var archivedManifests: [ArchiveManifest] = []
     /// The archives as they were when the vault was last read. Unlike `archivedManifests`, may have some that its index lacks.
     private var knownArchives = KnownArchives.none
-    /// Which shared files of `scanResult` cleanup may keep, such as for one of `knownArchives`, so that they don't count as
+    /// Shared files of `scanResult` that cleanup may keep, mostly for one of `knownArchives`, so they don't count as
     /// reclaimable.
     private var neededByArchives = SharedFilesNeededByArchives.none
     /// True while the vault is being read. Its archives may have changed, so until then no shared Hugging Face file counts
@@ -363,7 +363,7 @@ public final class AppState {
         let vaultPath = config.vaultPath
         let needed = await sharedFilesNeeded(of: result.models, by: knownArchives)
         scanResult = result
-        neededByArchives = config.vaultPath == vaultPath ? needed : .none
+        neededByArchives = config.vaultPath == vaultPath ? needed : needed.withoutArchives
 
         await syncVaultIndex()
         await refreshAuditLog()
@@ -456,7 +456,7 @@ public final class AppState {
         }
         if config.vaultPath != targetPath { // What the other vault's archives need doesn't matter for this one.
             knownArchives = .none
-            neededByArchives = .none
+            neededByArchives = neededByArchives.withoutArchives
             isCheckingArchives = false
         }
         config.vaultPath = targetPath
