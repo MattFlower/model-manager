@@ -399,9 +399,8 @@ public struct VaultStore: Sendable {
     public func ollamaArchiveBlobRefCounts() throws -> [String: Int] {
         var counts: [String: Int] = [:]
         for archive in try everyArchive(index: loadManifestIndex()) {
-            let manifests = archive.allManifests.filter { $0.providerId == .ollama }
-            for digest in Set(manifests.flatMap(\.ollamaBlobDigests)) {
-                counts[digest, default: 0] += 1
+            for name in Set(archive.allManifests.flatMap(\.ollamaBlobNames)) {
+                counts[name, default: 0] += 1
             }
         }
         return counts
