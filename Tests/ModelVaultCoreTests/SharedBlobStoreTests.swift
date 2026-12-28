@@ -88,9 +88,11 @@ struct SharedBlobStoreTests {
         }
 
         /// Saves an archive like versions before shared-store support did: with the repo's links, but not the stored files
-        /// they lead to. `links` replaces the repo's own links.
+        /// they lead to. `links` replaces the repo's own links, and `folder` the archive's usual folder in the vault.
         @discardableResult
-        func archiveLinksOnly(_ model: LocalModel, links: [SymlinkRecord]? = nil) throws -> ArchiveManifest {
+        func archiveLinksOnly(
+            _ model: LocalModel, links: [SymlinkRecord]? = nil, folder: String? = nil
+        ) throws -> ArchiveManifest {
             try vault.ensureInitialized()
             let walk = try PathHelpers.walkDirectory(rootURL: URL(fileURLWithPath: model.fullPath))
             let manifest = ArchiveManifest(
@@ -101,7 +103,7 @@ struct SharedBlobStoreTests {
                 metadata: model.metadata,
                 originalRoot: PathHelpers.abbreviateHome(model.rootPath),
                 originalRelativePath: model.relativePath,
-                archiveFolderRelativePath: "archives/huggingface/old-\(model.relativePath)",
+                archiveFolderRelativePath: folder ?? "archives/huggingface/old-\(model.relativePath)",
                 archivedAt: Date(timeIntervalSince1970: 1_700_000_000),
                 totalBytes: walk.totalBytes,
                 files: walk.files,
@@ -825,6 +827,76 @@ struct SharedBlobStoreTests {
         #expect(report.sharedLocalBytesRetained == 0)
         #expect(try await fixture.freeLocalCopy(of: model) == report.reclaimableLocalBytes)
         #expect(!fixture.storeBlobExists)
+    }
+
+    @Test("Cleanup keeps a stored file that an archive needs if the index lists another archive in its folder", arguments: [
+        "B", // Archiving this repo again deletes the listed archive, but not the one that is in its folder now.
+        "C",
+    ])
+    func outdatedIndexEntryKeepsBlob(listedRepo: String) async throws {
+        let fixture = try Fixture(repos: ["A", "B", "C"])
+        defer { fixture.sandbox.cleanup() }
+        let fm = FileManager.default
+        let models = await fixture.scan().models.sorted { $0.displayName < $1.displayName }
+        try #require(models.count == 3)
+        var copyOnly = fixture.options
+        copyOnly.keepLocalCopyOnArchive = true
+        let listed = try await fixture.engine.archive(
+            model: try #require(models.first { $0.displayName == "org/\(listedRepo)" }), options: copyOnly
+        )
+        try fm.removeItem(at: fixture.vault.archiveDirectoryURL(for: listed))
+        let hidden = try fixture.archiveLinksOnly(models[0], folder: listed.archiveFolderRelativePath)
+        try fm.removeItem(at: fixture.vault.indexFileURL(for: hidden.archiveId))
+        try #require(try fixture.vault.loadAllManifests().map(\.archiveId) == [listed.archiveId])
+        for repo in [models[0], models[2]] { try fm.removeItem(atPath: repo.fullPath) }
+
+        let scan = await fixture.scan()
+        let model = try #require(scan.models.first)
+        let report = await fixture.engine.preflightArchive(
+            models: [model], sharedBlobRefCounts: scan.sharedBlobRefCounts, options: fixture.options, checkProcesses: false
+        )
+        #expect(report.sharedLocalBytesRetained == PathHelpers.fileAttributes(at: fixture.storeBlob).allocated)
+        let warning = report.warnings.first { $0.title.contains("org/A") }
+        #expect(warning?.detail.contains(listed.archiveFolderRelativePath) == true)
+
+        _ = try await fixture.engine.archive(model: model, options: fixture.options)
+        #expect(!fm.fileExists(atPath: model.fullPath))
+        #expect(fixture.storeBlobExists)
+        let listsOldArchive = fm.fileExists(atPath: fixture.vault.indexFileURL(for: listed.archiveId).path)
+        #expect(listsOldArchive == (listedRepo == "C"))
+
+        _ = try await fixture.engine.restore(manifest: hidden, options: fixture.options)
+        #expect(try fixture.snapshotContents("A") == Self.weights)
+    }
+
+    @Test("A listed archive without a readable manifest in its folder keeps the stored file until it is deleted", arguments: [false, true])
+    func unreadableManifestInListedFolderKeepsBlob(isMissing: Bool) async throws {
+        let fixture = try Fixture(repos: ["A", "B"])
+        defer { fixture.sandbox.cleanup() }
+        let fm = FileManager.default
+        let models = await fixture.scan().models.sorted { $0.displayName < $1.displayName }
+        try #require(models.count == 2)
+        let damaged = try await fixture.engine.archive(model: models[0], options: fixture.options)
+        let folder = fixture.vault.archiveDirectoryURL(for: damaged)
+        let folderManifest = folder.appendingPathComponent("archive-manifest.json")
+        if isMissing { try fm.removeItem(at: folderManifest) } else { try Data("{".utf8).write(to: folderManifest) }
+
+        let scan = await fixture.scan()
+        let model = try #require(scan.models.first)
+        func preflight() async -> PreFlightReport {
+            await fixture.engine.preflightArchive(
+                models: [model], sharedBlobRefCounts: scan.sharedBlobRefCounts, options: fixture.options, checkProcesses: false
+            )
+        }
+        let report = await preflight()
+        let warning = report.warnings.first { $0.title == "Shared Hugging Face files will stay on Mac" }
+        #expect(warning?.detail.contains(damaged.archiveFolderRelativePath) == true)
+        #expect(try await fixture.freeLocalCopy(of: model) == report.reclaimableLocalBytes)
+        #expect(fixture.storeBlobExists)
+
+        try await fixture.engine.deleteArchive(manifest: damaged)
+        #expect(!fm.fileExists(atPath: folder.path))
+        #expect(await preflight().sharedLocalBytesRetained == 0)
     }
 
     @Test("Pre-flight says which folder an unlisted archive is in now, with special characters escaped")

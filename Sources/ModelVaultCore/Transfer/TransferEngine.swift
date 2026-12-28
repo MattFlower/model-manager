@@ -1590,6 +1590,7 @@ public actor TransferEngine {
     }
 
     /// Deletes an archived model from the NAS (safely refcounting Ollama shared blobs on the NAS!).
+    /// If its folder now holds a different archive, that folder stays.
     public func deleteArchive(manifest: ArchiveManifest) async throws {
         let fm = FileManager.default
         let indexFile = vault.indexFileURL(for: manifest.archiveId)
@@ -1599,7 +1600,7 @@ public actor TransferEngine {
         if fm.fileExists(atPath: indexFile.path) {
             try fm.removeItem(at: indexFile)
         }
-        if fm.fileExists(atPath: archiveDir.path) {
+        if fm.fileExists(atPath: archiveDir.path), !vault.folderHoldsAnotherArchive(than: manifest) {
             try fm.removeItem(at: archiveDir)
         }
 
