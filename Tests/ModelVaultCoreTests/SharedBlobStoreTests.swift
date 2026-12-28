@@ -1315,7 +1315,7 @@ struct SharedBlobStoreTests {
         let fixture = try Fixture(repos: ["Solo"])
         defer { fixture.sandbox.cleanup() }
         try fixture.vault.ensureInitialized()
-        try Data("{".utf8).write(to: fixture.vault.indexFileURL(for: "damaged\n[OK]"))
+        try Data("{".utf8).write(to: fixture.vault.indexFileURL(for: "damaged\n[OK]\\\u{202E}"))
 
         let scan = await fixture.scan()
         let model = try #require(scan.models.first)
@@ -1323,7 +1323,7 @@ struct SharedBlobStoreTests {
             models: [model], options: fixture.options, checkProcesses: false
         )
         let warning = try #require(report.warnings.first { $0.title == "Shared Hugging Face files will stay on Mac" })
-        #expect(warning.detail.contains("damaged\\n[OK].json"))
+        #expect(warning.detail.contains(#": damaged\n[OK]\\\u{202E}.json: "#)) // Escaped only once.
         #expect(!warning.detail.contains("\n"))
         #expect(try await fixture.freeLocalCopy(of: model) == report.reclaimableLocalBytes)
         #expect(!FileManager.default.fileExists(atPath: model.fullPath))

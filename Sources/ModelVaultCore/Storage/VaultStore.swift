@@ -77,11 +77,12 @@ public enum VaultStoreError: Error, LocalizedError {
     case invalidManifest(String)
     case stagingFolderHoldsArchive(folder: String, archiveFolder: String?)
 
+    /// Escapes names and paths, as `TransferError` does. To put this in another message, use `MessageText.message(of:)`.
     public var errorDescription: String? {
         switch self {
-        case .vaultNotMounted(let path): return "Network share vault is not mounted or accessible: \(path)"
-        case .vaultNotWritable(let path): return "Network share vault is not writable: \(path)"
-        case .invalidManifest(let msg): return "Invalid archive manifest: \(msg)"
+        case .vaultNotMounted(let path): return "Network share vault is not mounted or accessible: \(MessageText.singleLine(path))"
+        case .vaultNotWritable(let path): return "Network share vault is not writable: \(MessageText.singleLine(path))"
+        case .invalidManifest(let msg): return "Invalid archive manifest: \(MessageText.singleLine(msg))"
         case .stagingFolderHoldsArchive(let folder, let archiveFolder):
             let destination = archiveFolder.map(MessageText.singleLine) ?? "its folder in archives"
             return "\(MessageText.singleLine(folder)) was NOT deleted, because it may hold an archive that is still needed. It was moved there while an archive was being deleted. To use it again, move it to \(destination) on the share."

@@ -394,7 +394,7 @@ public final class AppState {
         } catch VaultStoreError.vaultNotMounted {
             archivedManifests = []
         } catch {
-            bannerMessage = "Could not read share index: \(error.localizedDescription)"
+            bannerMessage = "Could not read share index: \(MessageText.message(of: error))"
         }
 
         // Reading every archive's own manifest takes longer, so do that only if it can matter.
@@ -431,7 +431,7 @@ public final class AppState {
             try config.save()
             refreshVolumes()
         } catch {
-            errorAlertMessage = "Failed to save settings: \(error.localizedDescription)"
+            errorAlertMessage = "Failed to save settings: \(MessageText.message(of: error))"
         }
     }
 
@@ -455,7 +455,7 @@ public final class AppState {
             try store.ensureInitialized()
             bannerMessage = "Connected to vault at \(targetPath)"
         } catch {
-            errorAlertMessage = error.localizedDescription
+            errorAlertMessage = MessageText.message(of: error)
         }
         Task { await syncVaultIndex() }
     }
@@ -624,7 +624,7 @@ public final class AppState {
                 }
             } catch {
                 activeProgress = nil
-                errorAlertMessage = error.localizedDescription
+                errorAlertMessage = MessageText.message(of: error)
             }
         }
     }
@@ -642,7 +642,7 @@ public final class AppState {
                 bannerMessage = "Verified archive and freed \(ByteFormatting.format(reclaimed)) on Mac."
             } catch {
                 await refreshAuditLog()
-                errorAlertMessage = error.localizedDescription
+                errorAlertMessage = MessageText.message(of: error)
             }
         }
     }
@@ -658,7 +658,7 @@ public final class AppState {
                 await refreshAll()
                 bannerMessage = "Removed archive for \(entry.displayName) from network share."
             } catch {
-                errorAlertMessage = error.localizedDescription
+                errorAlertMessage = MessageText.message(of: error)
             }
         }
     }
@@ -674,7 +674,7 @@ public final class AppState {
             Task { await syncVaultIndex() }
             bannerMessage = "Cleaned temporary staging folder \(jobId.prefix(8))."
         } catch {
-            errorAlertMessage = error.localizedDescription
+            errorAlertMessage = MessageText.message(of: error)
         }
     }
 
