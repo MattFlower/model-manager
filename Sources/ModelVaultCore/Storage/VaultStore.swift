@@ -433,7 +433,14 @@ public struct VaultStore: Sendable {
     private func mustKeepStagingFolder(jobId: String) throws -> Bool {
         guard let deletedId = Self.deletedArchiveId(inStagingFolderName: jobId) else { return false }
         return try contents(of: stagingDirectoryURL(for: jobId), expecting: deletedId) != .expectedArchive
-            || exists(indexFileURL(for: deletedId))
+            || isListed(deletedId)
+    }
+
+    /// Whether `index/` lists the archive with this ID. The name of the file there may not be the ID, such as if a sync tool
+    /// or a person renamed or copied it. Throws if any file in `index/` can't be read, because it might list the archive.
+    private func isListed(_ archiveId: String) throws -> Bool {
+        try exists(indexFileURL(for: archiveId))
+            || loadManifestIndex().everyManifest().contains { $0.archiveId == archiveId }
     }
 
     /// The ID of the archive that was being deleted, if `moveToStaging` gave a `.staging/` folder its name.
