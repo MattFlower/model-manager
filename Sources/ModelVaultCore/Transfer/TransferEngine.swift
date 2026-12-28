@@ -79,6 +79,7 @@ public actor TransferEngine {
     public let database: CatalogDatabase
     private let registry: ProviderRegistry
     private let faultHook: any TransferFaultHook
+    private let moveToTrash: @Sendable (URL) throws -> URL
     private let sleepAssertion = SleepAssertion()
 
     public static func resumeJobId(for model: LocalModel) -> String {
@@ -86,16 +87,24 @@ public actor TransferEngine {
         return "\(digest.prefix(16))-archive"
     }
 
+    /// `moveToTrash` returns where the item is in the Trash, which may be under another name. Tests replace it, so that
+    /// they don't use the real Trash.
     public init(
         vault: VaultStore,
         database: CatalogDatabase,
         registry: ProviderRegistry = ProviderRegistry(),
-        faultHook: any TransferFaultHook = NoOpFaultHook()
+        faultHook: any TransferFaultHook = NoOpFaultHook(),
+        moveToTrash: @escaping @Sendable (URL) throws -> URL = { url in
+            var trashed: NSURL?
+            try FileManager.default.trashItem(at: url, resultingItemURL: &trashed)
+            return trashed as URL? ?? url
+        }
     ) {
         self.vault = vault
         self.database = database
         self.registry = registry
         self.faultHook = faultHook
+        self.moveToTrash = moveToTrash
     }
 
     // MARK: - Pre-Flight & Dry Run
@@ -285,7 +294,7 @@ public actor TransferEngine {
             warnings.append(SafetyWarning(
                 severity: .info,
                 title: "Shared blobs will stay on Mac",
-                detail: "\(ByteFormatting.format(batch.remainingSharedBytes)) is still used outside this selection (by other local models, by archives that don't hold their own copy, or by hard links to the same files) and will stay on disk."
+                detail: "\(ByteFormatting.format(batch.remainingSharedBytes)) is still used outside this selection (by other local models, by archives that don't hold their own copy, or by hard links to the same files, such as from a model in the Trash) and will stay on disk."
             ))
             dryRun.append(DryRunOperation(
                 verb: "KEEP_SHARED",
@@ -653,6 +662,7 @@ public actor TransferEngine {
         let throttler = ChunkProgressThrottler(minIntervalMs: 250)
         var totalTransferred: Int64 = 0
         var totalReclaimed: Int64 = 0
+        var trashNote = ""
 
         @Sendable func emit(
             phase: TransferPhase,
@@ -1118,13 +1128,15 @@ public actor TransferEngine {
                     expectedFiles: verifiedRecords,
                     expectedSymlinks: model.symlinks
                 )
-                totalReclaimed = try performLocalCleanup(model: model, mode: options.cleanupMode)
+                let cleanup = try performLocalCleanup(model: model, mode: options.cleanupMode)
+                totalReclaimed = cleanup.reclaimedBytes
+                trashNote = cleanup.trashNote
             }
 
             let cleanupNote = options.keepLocalCopyOnArchive
                 ? "kept local copy"
                 : (options.cleanupMode == .moveToTrash
-                    ? "moved local copy to Trash (empty Trash to reclaim space)"
+                    ? "moved local copy to Trash (empty Trash to reclaim space)\(trashNote)"
                     : "reclaimed \(ByteFormatting.format(totalReclaimed))")
             try? await database.appendAudit(AuditRecord(
                 action: "archive",
@@ -1575,9 +1587,10 @@ public actor TransferEngine {
             expectedFiles: manifest.files,
             expectedSymlinks: manifest.symlinks
         )
-        let reclaimed = try performLocalCleanup(model: model, mode: cleanupMode)
+        let cleanup = try performLocalCleanup(model: model, mode: cleanupMode)
+        let reclaimed = cleanup.reclaimedBytes
         let detail = cleanupMode == .moveToTrash
-            ? "Moved local copy to macOS Trash after verifying archive \(manifest.archiveId.prefix(8)) (empty Trash to reclaim space)"
+            ? "Moved local copy to macOS Trash after verifying archive \(manifest.archiveId.prefix(8)) (empty Trash to reclaim space)\(cleanup.trashNote)"
             : "Freed \(ByteFormatting.format(reclaimed)) after verifying archive \(manifest.archiveId.prefix(8))"
         try? await database.appendAudit(AuditRecord(
             action: "delete_local",
@@ -1749,7 +1762,23 @@ public actor TransferEngine {
         }
     }
 
-    private func performLocalCleanup(model: LocalModel, mode: LocalCleanupMode) throws -> Int64 {
+    private struct LocalCleanupResult {
+        /// 0 when moving to the Trash.
+        var reclaimedBytes: Int64 = 0
+        /// Where shared-store files are in the Trash if they became items of their own, because they couldn't go in with
+        /// their repo.
+        var separatelyTrashed: [URL] = []
+
+        /// For the end of an audit message: what "Put Back" on the repo folder alone would leave in the Trash.
+        var trashNote: String {
+            guard !separatelyTrashed.isEmpty else { return "" }
+            let names = separatelyTrashed.map(\.lastPathComponent).sorted().joined(separator: ", ")
+            return ". \(separatelyTrashed.count) weight file(s) went to the Trash as separate items. "
+                + "To use this copy again, put these back along with the model's folder: \(names)"
+        }
+    }
+
+    private func performLocalCleanup(model: LocalModel, mode: LocalCleanupMode) throws -> LocalCleanupResult {
         let fm = FileManager.default
         var reclaimed: Int64 = 0
         let freesSpaceImmediately = (mode == .deleteImmediatelyAfterVerify)
@@ -1784,29 +1813,44 @@ public actor TransferEngine {
                     }
                 }
             }
-            return reclaimed
+            return LocalCleanupResult(reclaimedBytes: reclaimed)
         }
 
         // Standard directory or single-file local cleanup
+        var separatelyTrashed: [URL] = []
         let targetURL = URL(fileURLWithPath: model.fullPath)
         if fm.fileExists(atPath: targetURL.path) {
             // Hugging Face weights can live outside the repo folder, in the shared store: remove the repo's links
             // first, then only the shared files that nothing links to any more, in the cache or from an archive.
             let storeBlobs = Self.sharedStoreBlobs(of: model)
-            let removableBlobs = storeBlobs.isEmpty
+            var removableBlobs = storeBlobs.isEmpty
                 ? [] : HuggingFaceSharedBlobStore.storeBlobsUsedOnly(
                     byRepoAt: targetURL, files: model.files, archives: vault.loadEveryManifest
                 )
             if freesSpaceImmediately {
+                // Files outside the repo folder are counted when they are removed. A file in it that is hard-linked from
+                // elsewhere frees nothing. Look again, because that may have changed since the scan.
                 let storePaths = Set(storeBlobs.map(\.path))
-                reclaimed = model.files.reduce(model.allocatedBytes) { bytes, file in
-                    storePaths.contains(file.absolutePath ?? "") ? bytes - file.allocatedBytes : bytes
+                let live = model.providerId == .huggingFace ? try? HuggingFaceSharedBlobStore.walkRepo(at: targetURL) : nil
+                reclaimed = (live?.files ?? model.files).reduce(live?.allocatedBytes ?? model.allocatedBytes) { bytes, file in
+                    file.isSharedBlob || storePaths.contains(file.absolutePath ?? "") ? bytes - file.allocatedBytes : bytes
                 }
             }
+            if mode == .moveToTrash, !storeBlobs.isEmpty {
+                // Make the repo folder complete first, so that it is one Trash item and "Put Back" restores a working
+                // model. That includes files other repos use too: those repos may be gone by the time it is put back.
+                // The stored files are then only second names for data the folder holds. Remove those before the folder
+                // goes, so that nothing is left behind if it can't be moved to the Trash.
+                let heldByRepo = HuggingFaceSharedBlobStore.replaceStoreLinks(inRepoAt: targetURL, files: model.files)
+                _ = removeUnreferencedSharedBlobs(removableBlobs.intersection(heldByRepo), mode: .deleteImmediatelyAfterVerify)
+                removableBlobs.subtract(heldByRepo)
+            }
             try removeOrTrash(url: targetURL, mode: mode)
-            reclaimed += removeUnreferencedSharedBlobs(removableBlobs, mode: mode)
+            let removed = removeUnreferencedSharedBlobs(removableBlobs, mode: mode)
+            reclaimed += removed.freedBytes
+            separatelyTrashed = removed.trashed
         }
-        return reclaimed
+        return LocalCleanupResult(reclaimedBytes: reclaimed, separatelyTrashed: separatelyTrashed)
     }
 
     /// The files of a Hugging Face model that live in the cache-wide shared store rather than in its repo folder.
@@ -1815,27 +1859,34 @@ public actor TransferEngine {
         return HuggingFaceSharedBlobStore.storeBlobs(in: model.files, ofRepoAt: URL(fileURLWithPath: model.fullPath))
     }
 
-    /// Returns the bytes freed immediately (0 when moving to the Trash).
-    private func removeUnreferencedSharedBlobs(_ blobs: Set<URL>, mode: LocalCleanupMode) -> Int64 {
-        blobs.reduce(Int64(0)) { total, blob in
+    /// Returns where the files are in the Trash, or the bytes freed immediately if they were deleted.
+    private func removeUnreferencedSharedBlobs(
+        _ blobs: Set<URL>, mode: LocalCleanupMode
+    ) -> (trashed: [URL], freedBytes: Int64) {
+        var trashed: [URL] = []
+        var freedBytes: Int64 = 0
+        for blob in blobs {
             let freed = HuggingFaceSharedBlobStore.removeIfUnreferenced(blob) { url in
-                try removeOrTrash(url: url, mode: mode)
+                if let inTrash = try removeOrTrash(url: url, mode: mode) { trashed.append(inTrash) }
                 // Keep the manifest when trashing, so "Put Back" restores a blob that is still tracked.
                 if mode == .deleteImmediatelyAfterVerify {
                     try? FileManager.default.removeItem(at: HuggingFaceSharedBlobStore.manifestURL(for: url))
                 }
             }
-            return mode == .deleteImmediatelyAfterVerify ? total + freed : total
+            if mode == .deleteImmediatelyAfterVerify { freedBytes += freed }
         }
+        return (trashed, freedBytes)
     }
 
-    private func removeOrTrash(url: URL, mode: LocalCleanupMode) throws {
-        let fm = FileManager.default
+    /// Returns where the item is in the Trash, or nil if it was deleted.
+    @discardableResult
+    private func removeOrTrash(url: URL, mode: LocalCleanupMode) throws -> URL? {
         switch mode {
         case .deleteImmediatelyAfterVerify:
-            try fm.removeItem(at: url)
+            try FileManager.default.removeItem(at: url)
+            return nil
         case .moveToTrash:
-            try fm.trashItem(at: url, resultingItemURL: nil)
+            return try moveToTrash(url)
         }
     }
 

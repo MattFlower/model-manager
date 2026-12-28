@@ -320,8 +320,6 @@ public final class ProviderRegistry: Sendable {
                             sharedBlobRefCounts[digest, default: 0] += 1
                         }
                     }
-                } else if root.providerId == .huggingFace {
-                    sharedBlobRefCounts.merge(HuggingFaceSharedBlobStore.holderCounts(for: scanned)) { $1 }
                 }
                 allModels.append(contentsOf: scanned)
             } catch {
@@ -332,6 +330,11 @@ public final class ProviderRegistry: Sendable {
                 ))
             }
         }
+
+        // Counted for all caches together, because one file can be hard-linked into several.
+        sharedBlobRefCounts.merge(
+            HuggingFaceSharedBlobStore.holderCounts(for: allModels.filter { $0.providerId == .huggingFace })
+        ) { $1 }
 
         // Optional stray model scan in requested directories, skipping already-claimed roots
         if !includeStrayScanIn.isEmpty {
@@ -374,6 +377,7 @@ public final class ProviderRegistry: Sendable {
         // Count how many selected models reference each blob (keyed like `ScanResult.sharedBlobRefCounts`)
         var selectedBlobUses: [String: Int] = [:]
         var blobAllocatedSize: [String: Int64] = [:]
+        var keptBlobs = Set<String>()
 
         for model in selected {
             if model.providerId == .ollama {
@@ -392,10 +396,13 @@ public final class ProviderRegistry: Sendable {
             } else {
                 reclaimable += model.allocatedBytes
                 for file in model.files {
-                    guard let path = file.absolutePath, file.isSharedBlob || keptBlobPaths.contains(path) else { continue }
+                    guard let path = file.absolutePath, let key = file.sharedBlobKey else { continue }
+                    let isKept = keptBlobPaths.contains(path)
+                    guard file.isSharedBlob || isKept else { continue }
+                    if isKept { keptBlobs.insert(key) }
                     reclaimable -= file.allocatedBytes
-                    blobAllocatedSize[path] = max(blobAllocatedSize[path] ?? 0, file.allocatedBytes)
-                    selectedBlobUses[path, default: 0] += 1
+                    blobAllocatedSize[key] = max(blobAllocatedSize[key] ?? 0, file.allocatedBytes)
+                    selectedBlobUses[key, default: 0] += 1
                 }
             }
         }
@@ -403,7 +410,7 @@ public final class ProviderRegistry: Sendable {
         for (digest, usedBySelection) in selectedBlobUses {
             let totalRefs = sharedBlobRefCounts[digest] ?? usedBySelection
             let size = blobAllocatedSize[digest] ?? 0
-            if usedBySelection >= totalRefs && !keptBlobPaths.contains(digest) {
+            if usedBySelection >= totalRefs && !keptBlobs.contains(digest) {
                 reclaimable += size
             } else {
                 stillShared += size

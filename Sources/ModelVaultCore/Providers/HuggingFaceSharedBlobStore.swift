@@ -19,6 +19,31 @@ enum HuggingFaceSharedBlobStore {
         var remainingLinks: [SymlinkRecord] = []
         var linksByBlob: [URL: [SymlinkRecord]] = [:]
 
+        // Hard links to one file share its disk space, and it stays on disk while it has a name outside the repo.
+        // `replaceStoreLinks` makes such files.
+        var hardLinks: [FileIdentity: (names: Int, indices: [Int])] = [:]
+        for (index, file) in walk.files.enumerated() {
+            guard let path = file.absolutePath, let info = try? fileStatus(path, followLinks: false), info.st_nlink > 1 else { continue }
+            hardLinks[FileIdentity(info), default: (Int(info.st_nlink), [])].indices.append(index)
+        }
+        let namesInRepo = hardLinks.isEmpty ? [:] : hardLinkCounts(in: repoURL)
+        for (identity, (names, indices)) in hardLinks {
+            for (position, index) in indices.enumerated() {
+                let file = walk.files[index]
+                walk.files[index] = ModelFileRecord(
+                    relativePath: file.relativePath,
+                    absolutePath: file.absolutePath,
+                    sizeBytes: file.sizeBytes,
+                    allocatedBytes: position == 0 ? file.allocatedBytes : 0,
+                    modifiedAt: file.modifiedAt,
+                    accessedAt: file.accessedAt,
+                    isSharedBlob: names > max(indices.count, namesInRepo[identity] ?? 0),
+                    hardLinkID: identity.text
+                )
+                if position > 0 { walk.allocatedBytes -= file.allocatedBytes }
+            }
+        }
+
         for link in walk.symlinks {
             let linkURL = repoURL.appendingPathComponent(link.linkPath)
             if link.linkPath.hasPrefix("blobs/"), let blobURL = storeBlob(linkedFrom: linkURL, hubURL: hubURL) {
@@ -34,6 +59,8 @@ enum HuggingFaceSharedBlobStore {
         for (blobURL, links) in linksByBlob {
             let attrs = PathHelpers.fileAttributes(at: blobURL)
             let isShared = holderCount(of: blobURL) > links.count
+            let info = try? fileStatus(blobURL.path, followLinks: false)
+            let hardLinkID = info.flatMap { $0.st_nlink > 1 ? FileIdentity($0).text : nil }
             for (index, link) in links.enumerated() {
                 walk.files.append(ModelFileRecord(
                     relativePath: link.linkPath,
@@ -42,7 +69,8 @@ enum HuggingFaceSharedBlobStore {
                     allocatedBytes: index == 0 ? attrs.allocated : 0, // One file on disk, however many links.
                     modifiedAt: attrs.modified,
                     accessedAt: attrs.accessed,
-                    isSharedBlob: isShared
+                    isSharedBlob: isShared,
+                    hardLinkID: hardLinkID
                 ))
                 walk.totalBytes += attrs.size
             }
@@ -54,6 +82,23 @@ enum HuggingFaceSharedBlobStore {
         walk.files.sort { $0.relativePath < $1.relativePath }
         walk.symlinks = remainingLinks
         return walk
+    }
+
+    /// How many names each file with several hard links has in `folder`, including names that a walk leaves out. Doesn't
+    /// use `FileManager`, which leaves out `._` files.
+    private static func hardLinkCounts(in folder: URL) -> [FileIdentity: Int] {
+        var counts: [FileIdentity: Int] = [:]
+        folder.path.withCString { path in
+            var roots: [UnsafeMutablePointer<CChar>?] = [UnsafeMutablePointer(mutating: path), nil]
+            guard let tree = fts_open(&roots, FTS_PHYSICAL | FTS_NOCHDIR, nil) else { return }
+            defer { fts_close(tree) }
+            while let entry = fts_read(tree) {
+                guard Int32(entry.pointee.fts_info) == FTS_F, let info = entry.pointee.fts_statp?.pointee,
+                      info.st_nlink > 1 else { continue }
+                counts[FileIdentity(info), default: 0] += 1
+            }
+        }
+        return counts
     }
 
     /// The files of a walked repo that live in the shared store rather than in the repo folder.
@@ -154,8 +199,24 @@ enum HuggingFaceSharedBlobStore {
 
     /// `holderCount` for every shared blob of `models`, keyed like `ScanResult.sharedBlobRefCounts`.
     static func holderCounts(for models: [LocalModel]) -> [String: Int] {
-        let paths = Set(models.flatMap(\.files).filter(\.isSharedBlob).compactMap(\.absolutePath))
-        return Dictionary(uniqueKeysWithValues: paths.map { ($0, holderCount(of: URL(fileURLWithPath: $0))) })
+        var counts: [String: Int] = [:]
+        var countedPaths: Set<String> = []
+        for model in models where model.files.contains(where: \.isSharedBlob) {
+            let stored = storeBlobs(in: model.files, ofRepoAt: URL(fileURLWithPath: model.fullPath))
+            for file in model.files where file.isSharedBlob {
+                guard let path = file.absolutePath, let key = file.sharedBlobKey, countedPaths.insert(path).inserted else { continue }
+                let url = URL(fileURLWithPath: path)
+                guard counts[key] != .max, let file = try? fileStatus(path, followLinks: false) else {
+                    counts[key] = .max
+                    continue
+                }
+                // Every name of the file holds it, except that a name in a store stands for the repos that link there.
+                let names = Int(file.st_nlink)
+                let holders = stored.contains(url) ? holderCount(of: url) : names
+                counts[key] = holders == .max ? .max : (counts[key] ?? names) + holders - names
+            }
+        }
+        return counts
     }
 
     /// How many repo blobs and extra hard links keep this file's data on disk.
@@ -196,10 +257,41 @@ enum HuggingFaceSharedBlobStore {
         return "\(hash.prefix(2))/\(hash)"
     }
 
+    /// Replaces a walked repo's links to shared files with hard links to the same files. That takes no disk space, and the
+    /// repo folder then holds its own weights, like one downloaded without the shared store.
+    ///
+    /// Returns the shared files the repo no longer needs. A file that can't be hard-linked, such as one on another
+    /// volume, keeps its link and isn't returned.
+    static func replaceStoreLinks(inRepoAt repoURL: URL, files: [ModelFileRecord]) -> Set<URL> {
+        var replaced = storeBlobs(in: files, ofRepoAt: repoURL)
+        for file in files {
+            guard let blobURL = file.absolutePath.map({ URL(fileURLWithPath: $0) }), replaced.contains(blobURL) else { continue }
+            if !replaceLink(at: repoURL.appendingPathComponent(file.relativePath), withHardLinkTo: blobURL) {
+                replaced.remove(blobURL)
+            }
+        }
+        return replaced
+    }
+
+    /// Returns false, and leaves the link as it was, if it doesn't lead to `fileURL` or can't be replaced.
+    private static func replaceLink(at linkURL: URL, withHardLinkTo fileURL: URL) -> Bool {
+        guard let entry = try? fileStatus(linkURL.path, followLinks: false), entry.st_mode & S_IFMT == S_IFLNK,
+              let target = try? fileStatus(linkURL.path, followLinks: true),
+              let file = try? fileStatus(fileURL.path, followLinks: false), isRegularFile(file),
+              FileIdentity(target) == FileIdentity(file) else { return false }
+        let newPath = linkURL.path + ".modelvault-\(UUID().uuidString)"
+        guard link(fileURL.path, newPath) == 0 else { return false }
+        guard rename(newPath, linkURL.path) == 0 else {
+            unlink(newPath)
+            return false
+        }
+        return true
+    }
+
     /// Deletes a shared file with `remove` if no repo links to it any more, and returns the bytes that freed.
     ///
-    /// Call this after removing the repo's own link, for files from `storeBlobsUsedOnly`. Any doubt (unknown store version, missing or unreadable
-    /// `.refs`, lock held by a download that is about to link the file) keeps the file.
+    /// Call this after removing or replacing the repo's own link, for files from `storeBlobsUsedOnly`. Any doubt (unknown
+    /// store version, missing or unreadable `.refs`, lock held by a download that is about to link the file) keeps the file.
     static func removeIfUnreferenced(_ blobURL: URL, remove: (URL) throws -> Void) -> Int64 {
         let lock = open(blobURL.path + ".lock", O_WRONLY | O_CREAT | O_NOFOLLOW, 0o666)
         guard lock >= 0 else { return 0 }
@@ -291,5 +383,8 @@ enum HuggingFaceSharedBlobStore {
             device = info.st_dev
             inode = info.st_ino
         }
+
+        /// For `ModelFileRecord.hardLinkID`.
+        var text: String { "\(device):\(inode)" }
     }
 }
