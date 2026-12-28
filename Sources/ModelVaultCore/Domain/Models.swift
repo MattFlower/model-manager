@@ -397,6 +397,15 @@ public struct ArchiveManifest: Codable, Sendable, Hashable, Identifiable {
         self.isSingleFile = isSingleFile
     }
 
+    /// The names of the files in `ollama-blobs/` that this Ollama archive uses. The manifest lists them in both
+    /// `ollamaBlobDigests` and `files`, and if it was edited or damaged, either list may leave some out.
+    var ollamaBlobNames: Set<String> {
+        guard providerId == .ollama else { return [] }
+        let prefix = "blobs/"
+        let inFiles = files.map(\.relativePath).filter { $0.hasPrefix(prefix) }.map { String($0.dropFirst(prefix.count)) }
+        return Set(ollamaBlobDigests).union(inFiles)
+    }
+
     /// True if this Hugging Face archive holds only a link to some of its files. A restored copy then works only where
     /// those files still exist. Older versions archived every repo with weights in the shared store this way.
     public var isIncomplete: Bool { !linksToUnarchivedFiles.isEmpty }
