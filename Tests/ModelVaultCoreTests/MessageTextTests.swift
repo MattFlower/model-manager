@@ -43,6 +43,23 @@ struct MessageTextTests {
         #expect(report.dryRunOperations.first?.destination?.hasSuffix("/.omlx/models/\(Self.name)") == true)
     }
 
+    @Test("Invisible characters in a name are shown, so that it doesn't look like another name", arguments: [
+        (name: "model\u{34F}A", shown: #"model\u{034F}A"#), // An accent to Unicode
+        ("model\u{200B}A", #"model\u{200B}A"#), // A format character
+        ("model\u{3164}A", #"model\u{3164}A"#), // A letter
+        ("model\u{E01EF}A", #"model\u{000E01EF}A"#), // A variation selector
+        ("❤\u{FE0F}", #"❤\u{FE0F}"#), // In an emoji too, because the same selector can't be seen after most other characters
+    ])
+    func invisibleCharactersAreShown(name: String, shown: String) {
+        #expect(MessageText.singleLine(name) == shown)
+    }
+
+    @Test("Letters, accents, spaces and emoji in a name are shown as they are", arguments: ["café", "cafe\u{301}", "モデル 7B", "नमूना", "🦙"])
+    func visibleCharactersStay(name: String) {
+        // Compares scalars, because Swift treats both ways to write "é" as equal.
+        #expect(Array(MessageText.singleLine(name).unicodeScalars) == Array(name.unicodeScalars))
+    }
+
     @Test("A failure stays on one line whatever the error says, and escaped text isn't escaped again", arguments: [
         (message: "The file “a.gguf” couldn’t be opened.", shown: "The file “a.gguf” couldn’t be opened."),
         ("The file “a\r\n\nOther: failed” couldn’t be opened.", #"The file “a\r\n\nOther: failed” couldn’t be opened."#),
