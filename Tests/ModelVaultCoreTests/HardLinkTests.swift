@@ -452,7 +452,7 @@ struct HardLinkTests {
         defer { sandbox.cleanup() }
         let pipe = sandbox.homeURL.appendingPathComponent("pipe")
         try #require(mkfifo(pipe.path, 0o600) == 0)
-        #expect(OllamaProvider.blobNames(inManifestAt: pipe) == nil)
+        #expect(OllamaProvider.blobNames(inManifestAt: pipe, modelsRootPath: sandbox.homeURL.path) == nil)
     }
 }
 

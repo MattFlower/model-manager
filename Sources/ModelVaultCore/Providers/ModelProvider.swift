@@ -419,7 +419,7 @@ public final class ProviderRegistry: Sendable {
         }
         for model in models {
             let ollamaBlobs = model.providerId == .ollama
-                ? OllamaProvider.blobNames(inManifestAt: URL(fileURLWithPath: model.fullPath)) ?? [] : []
+                ? OllamaProvider.blobNames(usedBy: model) ?? [] : []
             var checkedPaths: Set<String> = [] // A model counts once for each, however many links it has to it.
             for file in model.files where model.mayShare(file) && model.isInSharedStore(file) {
                 guard let path = file.absolutePath, let key = file.sharedBlobKey, checkedPaths.insert(path).inserted else { continue }

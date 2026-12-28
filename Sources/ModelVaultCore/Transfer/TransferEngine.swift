@@ -428,7 +428,13 @@ public actor TransferEngine {
             let name = MessageText.singleLine(manifest.displayName)
             let destRoot = PathHelpers.expandTilde(manifest.originalRoot, home: options.restoreHomeDirectory)
             let destPath = URL(fileURLWithPath: destRoot).appendingPathComponent(manifest.originalRelativePath).path
-            let hasLocalCopy = FileManager.default.fileExists(atPath: destPath)
+            // An Ollama model's local copy may have its manifest in another place.
+            var localCopyPath = FileManager.default.fileExists(atPath: destPath) ? destPath : nil
+            if manifest.providerId == .ollama, localCopyPath == nil || PathHelpers.isDirectory(at: URL(fileURLWithPath: destPath)) {
+                localCopyPath = OllamaProvider.manifestPaths(ofModelAt: manifest.originalRelativePath, in: destRoot)
+                    .map { destRoot + "/" + $0 }.first(where: FileManager.default.fileExists)
+            }
+            let hasLocalCopy = localCopyPath != nil
             let unarchived = manifest.unarchivedFiles(inRoot: destRoot)
             let missingCount = Self.missingFiles(among: unarchived, afterReplacing: destPath).count
             let wouldReplaceWithIncomplete = hasLocalCopy && missingCount > 0
@@ -448,11 +454,11 @@ public actor TransferEngine {
                     detail: "It holds only links to \(unarchived.count) file(s). Those are still on this Mac, so the restored model will work.\(advice)"
                 ))
             }
-            if hasLocalCopy && !wouldReplaceWithIncomplete {
+            if let localCopyPath, !wouldReplaceWithIncomplete {
                 warnings.append(SafetyWarning(
                     severity: .warning,
                     title: "Local copy already exists for \(name)",
-                    detail: "\(MessageText.singleLine(destPath)) already exists and will be safely replaced after verification."
+                    detail: "\(MessageText.singleLine(localCopyPath)) already exists and will be safely replaced after verification."
                 ))
             }
 
@@ -720,7 +726,7 @@ public actor TransferEngine {
                 throw TransferError.preFlightBlocked(blocking)
             }
             if model.providerId == .ollama {
-                try Self.checkOllamaBlobs(of: model, manifestURL: URL(fileURLWithPath: model.fullPath), files: model.files)
+                try Self.checkOllamaBlobs(of: model, files: model.files)
             }
 
             // Prepare staging directory and prune any obsolete files left over from a prior interrupted attempt (F6, F15)
@@ -1057,9 +1063,7 @@ public actor TransferEngine {
             // The local manifest may have been replaced after the check above and before it was copied. Check the copy before
             // it replaces an older archive.
             if model.providerId == .ollama {
-                try Self.checkOllamaBlobs(
-                    of: model, manifestURL: stagingPayloadDir.appendingPathComponent(model.relativePath), files: verifiedRecords
-                )
+                try Self.checkOllamaBlobs(of: model, copiesFolder: stagingPayloadDir, files: verifiedRecords)
             }
 
             // PHASE 4: Atomic Commit on NAS
@@ -1290,7 +1294,7 @@ public actor TransferEngine {
                 let localBlobsDir = destRootURL.appendingPathComponent("blobs", isDirectory: true)
                 try fm.createDirectory(at: localBlobsDir, withIntermediateDirectories: true)
 
-                var manifestFileRecord: ModelFileRecord?
+                var manifestFiles: [ModelFileRecord] = []
                 emit(phase: .staging, message: "Restoring Ollama blobs from share")
 
                 for (idx, file) in manifest.files.enumerated() {
@@ -1340,26 +1344,29 @@ public actor TransferEngine {
                         }
                         emit(phase: .staging, file: file.relativePath, completedFiles: idx + 1, bytesProcessed: bytesSoFar)
                     } else {
-                        manifestFileRecord = file
+                        manifestFiles.append(file)
                     }
                 }
 
-                // Write manifest LAST so Ollama sees a complete model atomically
-                if let mf = manifestFileRecord {
+                // Write manifests LAST so Ollama sees a complete model atomically
+                let stagedManifest = localStageDir.appendingPathComponent("manifest.json")
+                for mf in manifestFiles {
                     emit(phase: .committing, file: mf.relativePath, completedFiles: manifest.files.count, bytesProcessed: bytesSoFar, message: "Writing Ollama manifest")
                     let srcManifest = payloadURL.appendingPathComponent(mf.relativePath)
-                    let stagedManifest = localStageDir.appendingPathComponent("manifest.json")
                     let copyRes = try await FileHasher.copyAndHash(from: srcManifest, to: stagedManifest)
                     if let expectedSHA = mf.sha256, copyRes.sha256 != expectedSHA {
                         throw TransferError.verificationFailed(file: mf.relativePath, expected: expectedSHA, actual: copyRes.sha256)
                     }
-                    try fm.createDirectory(at: finalDestURL.deletingLastPathComponent(), withIntermediateDirectories: true)
-                    if fm.fileExists(atPath: finalDestURL.path) {
-                        _ = try fm.replaceItemAt(finalDestURL, withItemAt: stagedManifest)
-                    } else {
-                        try fm.moveItem(at: stagedManifest, to: finalDestURL)
-                    }
+                    try Self.place(stagedManifest, at: destRootURL.appendingPathComponent(mf.relativePath))
                 }
+                for link in manifest.symlinks {
+                    let destination = destRootURL.appendingPathComponent(link.linkPath)
+                    try fm.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
+                    let target = OllamaProvider.linkTarget(for: link, modelsRootPath: destRootURL.path)
+                    try fm.createSymbolicLink(atPath: stagedManifest.path, withDestinationPath: target)
+                    try Self.place(stagedManifest, at: destination)
+                }
+                try Self.removeReplacedOllamaManifests(of: manifest, in: destRootURL)
             } else {
                 // STANDARD / HUGGINGFACE / COMFYUI / OMLX / MTPLX RESTORE
                 emit(phase: .staging, message: "Downloading and verifying model files")
@@ -1478,6 +1485,51 @@ public actor TransferEngine {
             emit(phase: .failed, message: error.localizedDescription)
             throw error
         }
+    }
+
+    /// Moves a file or link to `destination`, replacing the file or link there. If that is a link, replaces the link and not
+    /// the file it leads to. Throws if a folder is there.
+    private static func place(_ staged: URL, at destination: URL) throws {
+        let fm = FileManager.default
+        try fm.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
+        if rename(staged.path, destination.path) == 0 { return }
+        let error = POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        guard error.code == .EXDEV else { throw error }
+        // The folder is on another volume. Copying there can fail, so what is there stays until the copy is complete.
+        let copy = destination.deletingLastPathComponent().appendingPathComponent(".\(UUID().uuidString)")
+        do {
+            try fm.moveItem(at: staged, to: copy)
+            guard rename(copy.path, destination.path) == 0 else {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+        } catch {
+            try? fm.removeItem(at: copy)
+            throw error
+        }
+    }
+
+    /// Deletes the manifests that the local copy of a restored model had in other places than the archived one. Ollama might
+    /// use one of those instead. Keeps a link to a manifest that the archive has too: older app versions didn't archive the
+    /// link, and left it behind when they removed the model.
+    private static func removeReplacedOllamaManifests(of archive: ArchiveManifest, in rootURL: URL) throws {
+        let archived = Set(archive.files.map(\.relativePath) + archive.symlinks.map(\.linkPath))
+        // One of these may be found under another spelling of its path.
+        let restored = itemIdentities(of: archived.filter { !$0.hasPrefix("blobs/") }, in: rootURL)
+        for path in OllamaProvider.manifestPaths(ofModelAt: archive.originalRelativePath, in: rootURL.path) {
+            let url = rootURL.appendingPathComponent(path)
+            let linkedBlob = OllamaProvider.linkedBlobName(at: url.path, modelsRootPath: rootURL.path)
+            if linkedBlob.map({ archived.contains("blobs/" + $0) }) == true { continue }
+            guard restored.isDisjoint(with: itemIdentities(of: [path], in: rootURL)) else { continue }
+            // Unlike `removeItem`, this can't delete a folder.
+            guard unlink(url.path) == 0 || errno == ENOENT else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        }
+    }
+
+    /// What is at `paths`, which are relative to `rootURL`. For a link, that is the link itself.
+    private static func itemIdentities(of paths: some Sequence<String>, in rootURL: URL) -> Set<FileIdentity> {
+        Set(paths.compactMap { path in
+            (try? fileStatus(rootURL.path + "/" + path, followLinks: false)).map { FileIdentity($0) }
+        })
     }
 
     // MARK: - Vault Integrity Scrubbing & Safe Cleanup
@@ -1782,7 +1834,13 @@ public actor TransferEngine {
                 }
             }
             // Last, because reading the files can take long enough for the manifest to be replaced.
-            try Self.checkOllamaBlobs(of: model, manifestURL: manifestURL, files: expectedFiles)
+            try Self.checkOllamaBlobs(of: model, files: expectedFiles)
+            for link in expectedSymlinks {
+                let blob = OllamaProvider.linkedBlobName(at: rootURL.path + "/" + link.linkPath, modelsRootPath: rootURL.path)
+                if let blob, blob != (link.target as NSString).lastPathComponent {
+                    throw TransferError.localContentChanged(model: model.displayName, detail: "\(link.linkPath) links to another file")
+                }
+            }
             return
         }
 
@@ -1844,18 +1902,24 @@ public actor TransferEngine {
     }
 
     /// Throws if an Ollama model changed since the scan that `model` is from, for example because of `ollama pull`: its
-    /// manifest names other blobs, or one that is on this Mac but not in `files`, which are the files in the archive.
-    /// `manifestURL` is the model's manifest or a copy of it.
-    private static func checkOllamaBlobs(of model: LocalModel, manifestURL: URL, files: [ModelFileRecord]) throws {
-        guard let blobNames = OllamaProvider.blobNames(inManifestAt: manifestURL) else {
+    /// manifests name other blobs, it has a manifest that the scan didn't find or couldn't read, or `files`, which are the
+    /// files in the archive, lack one of its manifests or a blob that is on this Mac. If `copiesFolder` is given, checks the
+    /// copies of the manifests there.
+    private static func checkOllamaBlobs(of model: LocalModel, copiesFolder: URL? = nil, files: [ModelFileRecord]) throws {
+        guard let blobNames = OllamaProvider.blobNames(usedBy: model, copiesFolder: copiesFolder) else {
             throw TransferError.localContentChanged(model: model.displayName, detail: "manifest can't be read")
         }
         guard blobNames == Set(model.ollamaBlobDigests) else {
             throw TransferError.localContentChanged(model: model.displayName, detail: "manifest names different files")
         }
-        // The scan leaves out blobs that are missing, but they may have been downloaded since.
         let rootURL = URL(fileURLWithPath: model.rootPath, isDirectory: true)
-        let added = Set(blobNames.map { "blobs/\($0)" }).subtracting(files.map(\.relativePath))
+        let scanned = itemIdentities(of: model.ollamaManifestFiles + model.symlinks.map(\.linkPath), in: rootURL)
+        for path in OllamaProvider.manifestPaths(ofModelAt: model.relativePath, in: model.rootPath)
+        where scanned.isDisjoint(with: itemIdentities(of: [path], in: rootURL)) {
+            throw TransferError.localContentChanged(model: model.displayName, detail: "\(path) is new or can't be read")
+        }
+        // The scan leaves out blobs that are missing, but they may have been downloaded since.
+        let added = Set(blobNames.map { "blobs/\($0)" } + model.ollamaManifestFiles).subtracting(files.map(\.relativePath))
             .filter { FileManager.default.fileExists(atPath: rootURL.appendingPathComponent($0).path) }.sorted()
         guard added.isEmpty else {
             throw TransferError.localContentChanged(
@@ -1928,16 +1992,20 @@ public actor TransferEngine {
         let freesSpaceImmediately = (mode == .deleteImmediatelyAfterVerify)
 
         if model.providerId == .ollama {
-            // 1. Delete local manifest file FIRST
-            let manifestURL = URL(fileURLWithPath: model.fullPath)
-            if fm.fileExists(atPath: manifestURL.path) {
-                if freesSpaceImmediately {
+            // 1. Delete the model's local manifests FIRST, wherever Ollama keeps them
+            let rootURL = URL(fileURLWithPath: model.rootPath)
+            for path in model.ollamaManifestFiles + model.symlinks.map(\.linkPath) {
+                let manifestURL = rootURL.appendingPathComponent(path)
+                // `fileExists` is false for a link to a blob that is gone.
+                let isLink = PathHelpers.isSymlink(at: manifestURL)
+                guard isLink || fm.fileExists(atPath: manifestURL.path) else { continue }
+                if freesSpaceImmediately && !isLink {
                     reclaimed += Self.bytesFreedByDeletingFile(at: manifestURL)
                 }
                 try removeOrTrash(url: manifestURL, mode: mode)
                 pruneEmptyParentDirectories(
                     startingAt: manifestURL.deletingLastPathComponent(),
-                    stoppingAt: URL(fileURLWithPath: model.rootPath).appendingPathComponent("manifests")
+                    stoppingAt: rootURL.appendingPathComponent(String(path.prefix { $0 != "/" }))
                 )
             }
 
@@ -1950,9 +2018,10 @@ public actor TransferEngine {
             }
             let blobsRoot = URL(fileURLWithPath: model.rootPath).appendingPathComponent("blobs")
 
-            // 3. Delete ONLY blobs with 0 remaining local references
+            // 3. Delete ONLY blobs with 0 remaining local references, also under a name in other case
+            let usedBlobs = Set(liveRefs.keys.map { $0.lowercased() })
             for digest in Set(model.ollamaBlobDigests) {
-                if (liveRefs[digest] ?? 0) == 0 {
+                if !usedBlobs.contains(digest.lowercased()) {
                     let blobURL = blobsRoot.appendingPathComponent(digest)
                     if fm.fileExists(atPath: blobURL.path) {
                         if freesSpaceImmediately {
@@ -2052,6 +2121,7 @@ public actor TransferEngine {
             allocatedBytes: files.reduce(0) { $0 + $1.allocatedBytes },
             fileCount: files.count,
             files: files,
+            symlinks: model.symlinks,
             unlistedHardLinks: unlistedHardLinks ?? [:]
         )
     }
@@ -2097,7 +2167,7 @@ public actor TransferEngine {
         var current = dir.standardizedFileURL
         let stop = stopDir.standardizedFileURL
 
-        while current.path != stop.path && current.path.hasPrefix(stop.path + "/") {
+        while current.path != stop.path && current.path.hasPrefix(stop.path + "/") && !PathHelpers.isSymlink(at: current) {
             let contents = (try? fm.contentsOfDirectory(atPath: current.path)) ?? []
             if contents.isEmpty {
                 try? fm.removeItem(at: current)
