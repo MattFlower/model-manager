@@ -659,6 +659,9 @@ public final class AppState {
                 bannerMessage = "Removed archive for \(entry.displayName) from network share."
             } catch {
                 errorAlertMessage = MessageText.message(of: error)
+                // Some of the archive may be gone, and what is left of it is then listed under Transfers.
+                await syncVaultIndex()
+                await refreshAuditLog()
             }
         }
     }

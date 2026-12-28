@@ -729,6 +729,12 @@ public actor TransferEngine {
                 try Self.checkOllamaBlobs(of: model, files: model.files)
             }
 
+            guard !vault.isReservedForDeletions(jobId: jobId) else {
+                throw TransferError.ioFailure(
+                    path: vault.stagingDirectoryURL(for: jobId).path,
+                    underlying: "A transfer can't use this name, because it is for archives that are being deleted."
+                )
+            }
             // Prepare staging directory and prune any obsolete files left over from a prior interrupted attempt (F6, F15)
             let stagingDir = vault.stagingDirectoryURL(for: jobId)
             let stagingPayloadDir = stagingDir.appendingPathComponent("payload", isDirectory: true)
@@ -1117,11 +1123,12 @@ public actor TransferEngine {
             try vault.writeManifestAtomically(manifest)
             try await database.upsertManifest(manifest)
 
+            vault.retryUnfinishedDeletions()
             // Safely supersede any older archive for the same modelKey now that the new archive is committed (F4)
             if let existingManifests = try? vault.loadAllManifests() {
                 for older in existingManifests where older.modelKey == manifest.modelKey && older.archiveId != manifest.archiveId {
                     do {
-                        try await deleteArchive(manifest: older)
+                        try await deleteArchiveWithoutRetries(manifest: older)
                     } catch {
                         // The new archive is safe, so this isn't a failure. But the app shows only the newest archive of a
                         // model, so nobody would find out about the older one.
@@ -1205,8 +1212,12 @@ public actor TransferEngine {
     }
 
     private static func olderArchiveWarning(model: LocalModel, older: ArchiveManifest, error: any Error) -> String {
-        "The new archive of \(MessageText.singleLine(model.displayName)) was saved, but its older archive couldn't be deleted completely. "
-            + "It may still use space on the share, in \(MessageText.singleLine(older.archiveFolderRelativePath)). Reason: \(MessageText.message(of: error))"
+        var (folder, reason) = (older.archiveFolderRelativePath, MessageText.message(of: error))
+        if case TransferError.archivePartlyDeleted(_, let stagingFolder, let leftoverReason) = error {
+            (folder, reason) = (stagingFolder, leftoverReason)
+        }
+        return "The new archive of \(MessageText.singleLine(model.displayName)) was saved, but its older archive couldn't be deleted completely. "
+            + "It may still use space on the share, in \(MessageText.singleLine(folder)). Reason: \(reason)"
     }
 
     // MARK: - Restore Transaction
@@ -1689,7 +1700,31 @@ public actor TransferEngine {
     /// stay if any other archive can't be read, because that one might need them.
     /// If its folder now holds a different archive, that folder stays. If the folder has a manifest that can't be opened,
     /// it might hold a different archive, so nothing is deleted.
+    /// Throws `archivePartlyDeleted` if the archive is gone but some files of its folder couldn't be deleted. The next
+    /// deletion, or the next time a model is archived, tries to delete those again.
     public func deleteArchive(manifest: ArchiveManifest) async throws {
+        vault.retryUnfinishedDeletions()
+        do {
+            try await deleteArchiveWithoutRetries(manifest: manifest)
+        } catch let error as TransferError {
+            if case .archivePartlyDeleted = error {
+                try? await database.appendAudit(AuditRecord(
+                    action: "delete_archive",
+                    modelName: manifest.displayName,
+                    providerId: manifest.providerId.rawValue,
+                    bytesTransferred: 0,
+                    bytesReclaimed: 0,
+                    status: "failed",
+                    detail: error.localizedDescription
+                ))
+            }
+            throw error
+        }
+    }
+
+    /// `deleteArchive`, but doesn't try again to delete what is left of other archives, and leaves it to the caller to
+    /// record a failure in the audit log.
+    private func deleteArchiveWithoutRetries(manifest: ArchiveManifest) async throws {
         let fm = FileManager.default
         let indexFile = vault.indexFileURL(for: manifest.archiveId)
         let stagedFolder = try await moveFolderToStaging(of: manifest)
@@ -1705,8 +1740,15 @@ public actor TransferEngine {
                 throw error
             }
         }
-        if let stagedFolder {
-            try fm.removeItem(at: vault.markAsDeleted(stagedFolder))
+        // The archive can't be found any more, so finish deleting it even if some files of its folder can't be deleted now.
+        var leftover: (folder: URL, reason: String)?
+        if var folder = stagedFolder {
+            do {
+                folder = try vault.markAsDeleted(folder)
+                try fm.removeItem(at: folder)
+            } catch {
+                if !vault.wasDeletedElsewhere(folder) { leftover = (folder, MessageText.message(of: error)) }
+            }
         }
 
         // For Ollama, garbage-collect NAS blobs no longer referenced by any remaining archive
@@ -1723,11 +1765,20 @@ public actor TransferEngine {
                 throw VaultStoreError.vaultNotMounted(path)
             } catch {
                 // The archive itself is already gone, so finish deleting it.
-                auditDetail += ". Its files in ollama-blobs/ were kept, because not every archive on the share can be read and one of them might need them. (\(MessageText.message(of: error)))"
+                let note = "Its files in ollama-blobs/ were kept, because not every archive on the share can be read and one of them might need them. (\(MessageText.message(of: error)))"
+                auditDetail += ". \(note)"
+                leftover?.reason += " \(note)"
             }
         }
 
         try await database.deleteManifest(archiveId: manifest.archiveId)
+        if let leftover {
+            throw TransferError.archivePartlyDeleted(
+                model: manifest.displayName,
+                stagingFolder: "\(vault.stagingRootURL.lastPathComponent)/\(leftover.folder.lastPathComponent)",
+                reason: leftover.reason
+            )
+        }
         try? await database.appendAudit(AuditRecord(
             action: "delete_archive",
             modelName: manifest.displayName,

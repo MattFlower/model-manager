@@ -26,6 +26,8 @@ public struct StaleStagingEntry: Sendable, Identifiable, Hashable {
     public let url: URL
     public let sizeBytes: Int64
     public let modifiedAt: Date?
+    /// Whether this is what a deletion left of an archive that isn't needed any more, rather than an unfinished transfer.
+    public let isDeletedArchive: Bool
 }
 
 public struct CorruptManifestEntry: Sendable, Equatable {
@@ -103,6 +105,8 @@ public struct VaultStore: Sendable {
     private static let archiveManifestFileName = "archive-manifest.json"
     /// Comes before the archive ID in the name of a `.staging/` folder that `moveToStaging` created.
     private static let deletionMarker = "-deleting-"
+    /// Ends the name of a `.staging/` folder that `markAsDeleted` renamed.
+    private static let deletedSuffix = "-deleted"
 
     public let rootURL: URL
 
@@ -317,7 +321,60 @@ public struct VaultStore: Sendable {
     /// Gives a folder from `moveToStaging` a name that says it isn't needed any more, and returns its new location. If
     /// deleting it is interrupted, `removeStagingEntry` can delete the rest, even once its manifest is gone.
     func markAsDeleted(_ staged: URL) throws -> URL {
-        try rename(staged, toStagingFolder: "\(UUID().uuidString)-deleted")
+        try rename(staged, toStagingFolder: "\(UUID().uuidString)\(Self.deletedSuffix)")
+    }
+
+    /// Whether `markAsDeleted` gave a `.staging/` folder its name. The share may ignore case, so this does too.
+    private static func isMarkedAsDeleted(_ stagingFolderName: String) -> Bool {
+        guard let suffix = stagingFolderName.range(of: deletedSuffix, options: [.caseInsensitive, .anchored, .backwards]) else {
+            return false
+        }
+        return UUID(uuidString: String(stagingFolderName[..<suffix.lowerBound])) != nil
+    }
+
+    /// Whether a transfer with this job ID would keep its files where `retryUnfinishedDeletions` deletes them. `.staging/`
+    /// must exist.
+    func isReservedForDeletions(jobId: String) -> Bool {
+        // Only the folder directly in `.staging/` counts. A job ID with several parts can lead there by `..` or a link.
+        var folder = PathHelpers.canonicalFolder(stagingRootURL)
+        let root = PathHelpers.componentsResolvedByName(folder.path)
+        for part in PathHelpers.components(jobId) {
+            let next = folder.appendingPathComponent(String(part), isDirectory: true)
+            folder = PathHelpers.canonicalFolder(next)
+            for path in [next.path, folder.path] { // A link's own name counts too.
+                let parts = PathHelpers.componentsResolvedByName(path)
+                guard parts.count > root.count, parts.starts(with: root) else { continue }
+                let name = String(parts[root.count])
+                if Self.isMarkedAsDeleted(name) || Self.deletedArchiveId(inStagingFolderName: name) != nil { return true }
+            }
+        }
+        return false
+    }
+
+    /// Whether a `.staging/` folder is what a deletion left of an archive that isn't needed any more.
+    private func isRestOfDeletedArchive(_ name: String) -> Bool {
+        Self.isMarkedAsDeleted(name)
+            || (Self.deletedArchiveId(inStagingFolderName: name) != nil && (try? mustKeepStagingFolder(jobId: name)) == false)
+    }
+
+    /// Tries again to delete what deletions left in `.staging/` before, on this or another computer. What still can't be
+    /// deleted stays there, and `listStaleStagingEntries` lists it.
+    func retryUnfinishedDeletions() {
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: stagingRootURL.path)) ?? []
+        for name in names where isRestOfDeletedArchive(name) {
+            var folder = stagingDirectoryURL(for: name)
+            if !Self.isMarkedAsDeleted(name) {
+                guard let marked = try? markAsDeleted(folder) else { continue }
+                folder = marked
+            }
+            try? FileManager.default.removeItem(at: folder)
+        }
+    }
+
+    /// Whether a `.staging/` folder is gone because another computer is deleting it: see `retryUnfinishedDeletions`. While
+    /// the share is disconnected, all of `.staging/` is gone, and the folder may still be there.
+    func wasDeletedElsewhere(_ staged: URL) -> Bool {
+        (try? exists(staged)) == false && (try? exists(stagingRootURL)) == true
     }
 
     /// Not `moveItem`: between volumes it copies the folder and then deletes it by its path, whatever it holds by then.
@@ -332,12 +389,17 @@ public struct VaultStore: Sendable {
     /// Whether a `.staging/` folder may hold an archive that is still needed. That is so for one from `moveToStaging`,
     /// unless it holds the archive that was being deleted and `index/` no longer lists that.
     private func mustKeepStagingFolder(jobId: String) throws -> Bool {
-        // The share may ignore case, so a name in another case can lead to the same folder.
-        guard let marker = jobId.range(of: Self.deletionMarker, options: .caseInsensitive),
-              UUID(uuidString: String(jobId[..<marker.lowerBound])) != nil else { return false }
-        let deletedId = String(jobId[marker.upperBound...])
+        guard let deletedId = Self.deletedArchiveId(inStagingFolderName: jobId) else { return false }
         return try contents(of: stagingDirectoryURL(for: jobId), expecting: deletedId) != .expectedArchive
             || exists(indexFileURL(for: deletedId))
+    }
+
+    /// The ID of the archive that was being deleted, if `moveToStaging` gave a `.staging/` folder its name.
+    private static func deletedArchiveId(inStagingFolderName name: String) -> String? {
+        // The share may ignore case, so a name in another case can lead to the same folder.
+        guard let marker = name.range(of: deletionMarker, options: .caseInsensitive),
+              UUID(uuidString: String(name[..<marker.lowerBound])) != nil else { return nil }
+        return String(name[marker.upperBound...])
     }
 
     private func stagingFoldersToKeep() throws -> [String] {
@@ -476,7 +538,8 @@ public struct VaultStore: Sendable {
                 jobId: url.lastPathComponent,
                 url: url,
                 sizeBytes: walk?.totalBytes ?? 0,
-                modifiedAt: mod
+                modifiedAt: mod,
+                isDeletedArchive: isRestOfDeletedArchive(url.lastPathComponent)
             ))
         }
         return results
