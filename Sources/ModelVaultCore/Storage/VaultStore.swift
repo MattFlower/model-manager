@@ -48,13 +48,26 @@ public struct VaultIndexLoadResult: Sendable {
     }
 
     /// All manifests in the index. Throws if any of them couldn't be read, for callers that must not overlook an archive.
-    /// The index itself may be missing archives: see `VaultStore.unlistedArchives`.
+    /// The index itself may be missing archives, or parts of them: see `VaultStore.everyArchive`.
     func everyManifest() throws -> [ArchiveManifest] {
         if let bad = corruptFiles.first {
             throw VaultStoreError.invalidManifest("\(bad.fileName): \(bad.errorDescription)")
         }
         return manifests
     }
+}
+
+/// An archive in the vault with everything its manifests say. The app writes the same manifest to `index/` and to the
+/// archive's folder, but one of them may have been edited or damaged since.
+struct VaultArchive: Sendable {
+    /// The manifest from `index/`, or from the archive's folder if `index/` doesn't list the archive.
+    let manifest: ArchiveManifest
+    /// Manifests in the folder of a listed archive that aren't the same as `manifest`. Any of them may be the right one.
+    let differentManifests: [ArchiveManifest]
+    /// Where the archive is now, relative to the vault, if `index/` doesn't list it.
+    let unlistedFolder: String?
+
+    var allManifests: [ArchiveManifest] { [manifest] + differentManifests }
 }
 
 public enum VaultStoreError: Error, LocalizedError {
@@ -175,25 +188,34 @@ public struct VaultStore: Sendable {
         try loadManifestIndex().manifests
     }
 
-    /// Loads the manifest of every archive in the vault, whether or not `index/` lists it. Throws if any of them can't be
-    /// read, for callers that must not overlook an archive.
+    /// Loads every manifest of every archive in the vault, whether or not `index/` lists it. An archive with two different
+    /// manifests is included with both. Throws if any of them can't be read, for callers that must not overlook an archive.
     func loadEveryManifest() throws -> [ArchiveManifest] {
-        let index = try loadManifestIndex()
-        return try index.everyManifest() + unlistedArchives(index: index).map { $0.manifest }
+        try everyArchive(index: loadManifestIndex()).flatMap(\.allManifests)
     }
 
-    /// The archives that have a folder in the vault but aren't in `index`, with the manifest from that folder. This
-    /// happens when `index/` is lost: `ensureInitialized` creates it again, and it then lists only newer archives. It also
-    /// happens when a folder is replaced, such as from a backup: `index` can then list the archive that was there before.
-    /// Only a folder's own manifest tells which archive it holds, so this reads the manifest of every archive folder.
-    /// `folder` is where the archive is now, relative to the vault. Throws if an archive folder has no readable manifest.
-    func unlistedArchives(index: VaultIndexLoadResult) throws -> [(folder: String, manifest: ArchiveManifest)] {
-        let listedIds = Dictionary(grouping: index.manifests, by: \.archiveFolderRelativePath)
-            .mapValues { Set($0.map(\.archiveId)) }
-        let folders = try subfolders(of: archivesRootURL.lastPathComponent).flatMap(subfolders)
-        return try folders.compactMap { folder in
-            let manifest = try readArchiveManifest(inFolder: folder)
-            return listedIds[folder]?.contains(manifest.archiveId) == true ? nil : (folder, manifest)
+    /// The archives in `index`, then those that have a folder in the vault but aren't in `index`. That happens when
+    /// `index/` is lost: `ensureInitialized` creates it again, and it then lists only newer archives. It also happens when
+    /// a folder is replaced, such as from a backup: `index` can then list the archive that was there before.
+    /// Only a folder's own manifest tells which archive it holds, and it may list files that the one in `index` leaves out,
+    /// so this reads the manifest of every archive folder. Throws if any manifest, in `index` or in a folder, can't be read.
+    func everyArchive(index: VaultIndexLoadResult) throws -> [VaultArchive] {
+        let listed = try index.everyManifest()
+        let inFolders = try subfolders(of: archivesRootURL.lastPathComponent).flatMap(subfolders).map { folder in
+            (folder: folder, manifest: try readArchiveManifest(inFolder: folder))
+        }
+        let foldersByPath = Dictionary(grouping: inFolders) { $0.folder }
+        let listedIds = Dictionary(grouping: listed, by: \.archiveFolderRelativePath).mapValues { Set($0.map(\.archiveId)) }
+
+        return listed.map { manifest in
+            let own = (foldersByPath[manifest.archiveFolderRelativePath] ?? []).map { $0.manifest }
+            return VaultArchive(
+                manifest: manifest,
+                differentManifests: own.filter { $0.archiveId == manifest.archiveId && $0 != manifest },
+                unlistedFolder: nil
+            )
+        } + inFolders.filter { listedIds[$0.folder]?.contains($0.manifest.archiveId) != true }.map {
+            VaultArchive(manifest: $0.manifest, differentManifests: [], unlistedFolder: $0.folder)
         }
     }
 
@@ -291,10 +313,10 @@ public struct VaultStore: Sendable {
     /// Computes Ollama blob refcounts across all archives in the vault, whether or not `index/` lists them (so deleting one
     /// archived tag won't remove shared blobs). Throws if any archive can't be read, because it might need any blob.
     public func ollamaArchiveBlobRefCounts() throws -> [String: Int] {
-        let manifests = try loadEveryManifest()
         var counts: [String: Int] = [:]
-        for m in manifests where m.providerId == .ollama {
-            for digest in Set(m.ollamaBlobDigests) {
+        for archive in try everyArchive(index: loadManifestIndex()) {
+            let manifests = archive.allManifests.filter { $0.providerId == .ollama }
+            for digest in Set(manifests.flatMap(\.ollamaBlobDigests)) {
                 counts[digest, default: 0] += 1
             }
         }

@@ -1180,6 +1180,61 @@ struct SharedBlobStoreTests {
         #expect(try fixture.snapshotContents("A") == Self.weights)
     }
 
+    @Test(
+        "Cleanup keeps a stored file that only one of an archive's two manifests links to",
+        arguments: [false, true]
+    )
+    func differentManifestsKeepBlob(indexLeavesOutLinks: Bool) async throws {
+        let fixture = try Fixture(repos: ["A", "B"])
+        defer { fixture.sandbox.cleanup() }
+        let fm = FileManager.default
+        let models = await fixture.scan().models.sorted { $0.displayName < $1.displayName }
+        try #require(models.count == 2)
+        let oldArchive = try fixture.archiveLinksOnly(models[0])
+        try fm.removeItem(atPath: models[0].fullPath)
+        let folderManifest = fixture.vault.archiveDirectoryURL(for: oldArchive).appendingPathComponent("archive-manifest.json")
+        let indexManifest = fixture.vault.indexFileURL(for: oldArchive.archiveId)
+        try setJSONField("symlinks", to: [Any](), in: indexLeavesOutLinks ? indexManifest : folderManifest)
+
+        let scan = await fixture.scan()
+        let model = try #require(scan.models.first)
+        let report = await fixture.engine.preflightArchive(
+            models: [model], sharedBlobRefCounts: scan.sharedBlobRefCounts, options: fixture.options, checkProcesses: false
+        )
+        #expect(report.sharedLocalBytesRetained == PathHelpers.fileAttributes(at: fixture.storeBlob).allocated)
+        let warnings = report.warnings.filter { $0.title.contains("org/A") }
+        #expect(warnings.count == 1)
+        let detail = try #require(warnings.first?.detail)
+        #expect(detail.contains("\(oldArchive.archiveFolderRelativePath) don't match"))
+        #expect(!detail.contains("isn't in the share's index"))
+        #expect(!detail.contains("archive it again")) // Restoring uses the index, so that could lose the links for good.
+
+        _ = try await fixture.engine.archive(model: model, options: fixture.options)
+        #expect(!fm.fileExists(atPath: model.fullPath))
+        #expect(fixture.storeBlobExists)
+
+        _ = try await fixture.engine.restore(manifest: oldArchive, options: fixture.options)
+        #expect(try fixture.snapshotContents("A") == Self.weights)
+    }
+
+    @Test("Archiving a repo again replaces its links-only archive even if that has two different manifests")
+    func differentManifestsOfReplacedArchiveDoNotKeepBlob() async throws {
+        let fixture = try Fixture(repos: ["Solo"])
+        defer { fixture.sandbox.cleanup() }
+        let scan = await fixture.scan()
+        let model = try #require(scan.models.first)
+        let oldArchive = try fixture.archiveLinksOnly(model)
+        try setJSONField("symlinks", to: [Any](), in: fixture.vault.indexFileURL(for: oldArchive.archiveId))
+
+        let report = await fixture.engine.preflightArchive(
+            models: [model], sharedBlobRefCounts: scan.sharedBlobRefCounts, options: fixture.options, checkProcesses: false
+        )
+        #expect(report.sharedLocalBytesRetained == 0)
+        _ = try await fixture.engine.archive(model: model, options: fixture.options)
+        #expect(!FileManager.default.fileExists(atPath: fixture.vault.archiveDirectoryURL(for: oldArchive).path))
+        #expect(!fixture.storeBlobExists)
+    }
+
     @Test("A listed archive without a readable manifest in its folder keeps the stored file until it is deleted", arguments: [false, true])
     func unreadableManifestInListedFolderKeepsBlob(isMissing: Bool) async throws {
         let fixture = try Fixture(repos: ["A", "B"])
@@ -1262,9 +1317,7 @@ struct SharedBlobStoreTests {
         try fm.removeItem(at: fixture.vault.indexFileURL(for: newer.archiveId))
         let folderManifest = folder.appendingPathComponent("archive-manifest.json")
         func setProvider(_ provider: String) throws {
-            var json = try #require(JSONSerialization.jsonObject(with: Data(contentsOf: folderManifest)) as? [String: Any])
-            json["providerId"] = provider
-            try JSONSerialization.data(withJSONObject: json).write(to: folderManifest)
+            try setJSONField("providerId", to: provider, in: folderManifest)
         }
         try setProvider("from-a-newer-version")
 

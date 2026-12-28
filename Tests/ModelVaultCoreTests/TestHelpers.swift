@@ -1,5 +1,6 @@
 import Foundation
 import CryptoKit
+import Testing
 @testable import ModelVaultCore
 
 struct SyntheticSandbox {
@@ -195,4 +196,11 @@ final class FakeTrash: @unchecked Sendable {
             originals[name] = nil
         }
     }
+}
+
+/// Changes one field of a manifest or other JSON file, like someone who edits it by hand.
+func setJSONField(_ name: String, to value: Any, in file: URL) throws {
+    var json = try #require(JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any])
+    json[name] = value
+    try JSONSerialization.data(withJSONObject: json).write(to: file)
 }
