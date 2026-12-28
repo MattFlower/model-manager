@@ -149,8 +149,13 @@ public actor TransferEngine {
         // Compute transfer bytes (accounting for Ollama blobs already in NAS pool and resumed checkpoints)
         var totalTransferBytes: Int64 = 0
         var seenUploadOllamaBlobs = Set<String>()
+        var plans: [[DryRunOperation]] = [] // Of each model.
 
         for model in models {
+            defer {
+                plans.append(dryRun)
+                dryRun = []
+            }
             if let existing = existingArchiveByKey[model.id] {
                 let advice = existing.isIncomplete
                     ? "It's missing some of the model's files. Re-archiving will replace it after the new copy is verified."
@@ -286,6 +291,8 @@ public actor TransferEngine {
         let neededByArchives = SharedFilesNeededByArchives(of: models, by: archives)
         let ollama = Self.ollamaBlobUse(of: models)
         warnings += Self.warnings(about: neededByArchives, by: archives, whenArchiving: models) + ollama.warnings
+        let archiveOrder = neededByArchives.archiveOrder(of: models)
+        dryRun = archiveOrder.flatMap { plans[$0] }
         let modelsNow = models.map(Self.asOnDisk)
         let batch = ProviderRegistry.computeBatchReclaimableBytes(
             selected: modelsNow,
@@ -334,6 +341,7 @@ public actor TransferEngine {
         return PreFlightReport(
             direction: .archive,
             modelNames: models.map(\.displayName),
+            archiveOrder: archiveOrder,
             totalTransferBytes: totalTransferBytes,
             reclaimableLocalBytes: options.keepLocalCopyOnArchive ? 0 : batch.reclaimableBytes,
             sharedLocalBytesRetained: batch.remainingSharedBytes,

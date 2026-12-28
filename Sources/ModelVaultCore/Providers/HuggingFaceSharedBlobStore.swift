@@ -299,18 +299,31 @@ enum HuggingFaceSharedBlobStore {
         }
 
         private static func entriesByFile(inHub hubURL: URL) throws -> [FileIdentity: Set<HubEntry>] {
+            let hub = FileIdentity(try fileStatus(hubURL.path, followLinks: true))
             var entriesByFile: [FileIdentity: Set<HubEntry>] = [:]
+            var linksToHardLinks: [(file: FileIdentity, from: HubEntry, to: FileIdentity)] = []
             for name in try FileManager.default.contentsOfDirectory(atPath: hubURL.path) where name != "blobs" {
                 let path = hubURL.appendingPathComponent(name).path
                 guard let item = try reachableFileStatus(path, followLinks: false),
                       let folder = try reachableFileStatus(path) else { continue }
                 let entry = HubEntry(item: FileIdentity(item), folder: FileIdentity(folder))
                 try followLinks(from: [path], linkTargets: []) { path, file in
-                    // A link to another name of a stored file, such as a hard link in the repo, needs only that name. Those
-                    // are counted by themselves.
-                    guard file.st_nlink == 1 || storeBlob(linkedFrom: URL(fileURLWithPath: path), hubURL: hubURL) != nil else { return }
-                    entriesByFile[FileIdentity(file), default: []].insert(entry)
+                    let url = URL(fileURLWithPath: path)
+                    if file.st_nlink == 1 || storeBlob(linkedFrom: url, hubURL: hubURL) != nil {
+                        entriesByFile[FileIdentity(file), default: []].insert(entry)
+                    } else if let target = user(
+                        ofLinkAt: url.resolvingSymlinksInPath().path, FileIdentity(file), hub: hub, knownFolders: [entry.folder]
+                    ) {
+                        linksToHardLinks.append((FileIdentity(file), entry, target))
+                    }
                 }
+            }
+            // A link to another name of a stored file, such as a hard link in a repo, needs only that name. Those are counted
+            // by themselves. But if that name is in another repo that uses the stored file, cleanup of that repo keeps the
+            // stored file because of the link.
+            let usersByFile = entriesByFile.mapValues { Set($0.map(\.folder)) }
+            for link in linksToHardLinks where usersByFile[link.file]?.contains(link.to) == true {
+                entriesByFile[link.file, default: []].insert(link.from)
             }
             return entriesByFile
         }

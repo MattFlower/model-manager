@@ -274,6 +274,24 @@ public struct VaultStore: Sendable {
         "/" + PathHelpers.componentsResolvedByName("\(rootURL.path)/\(folder)").joined(separator: "/")
     }
 
+    /// Whether `manifest`, from `index/`, lists the archive that was found in `folder` with the manifest `found`, as
+    /// `everyArchive` tells. Another folder can hold an archive with the same ID, such as a copy.
+    func lists(_ manifest: ArchiveManifest, archiveIn folder: String, with found: ArchiveManifest) -> Bool {
+        guard manifest.archiveId == found.archiveId else { return false }
+        let isStaged = folder.hasPrefix(stagingRootURL.lastPathComponent + "/")
+        return place(of: manifest.archiveFolderRelativePath) == (isStaged ? place(of: found.archiveFolderRelativePath) : resolvedPath(folder))
+    }
+
+    /// Every archive in a vault that has no index, and maybe no `archives/` either. Throws if any manifest can't be read.
+    func everyArchiveWithoutIndex() throws -> [VaultArchive] {
+        guard try exists(archivesRootURL) else {
+            return try stagingFoldersToKeep().map {
+                VaultArchive(manifest: try readArchiveManifest(inFolder: $0), differentManifests: [], unlistedFolder: $0)
+            }
+        }
+        return try everyArchive(index: VaultIndexLoadResult(manifests: [], corruptFiles: []))
+    }
+
     /// Every folder in `archives/`, relative to the vault, with its manifest.
     private func readArchiveFolders() throws -> [(folder: String, manifest: ArchiveManifest)] {
         try subfolders(of: archivesRootURL.lastPathComponent).flatMap(subfolders).map {

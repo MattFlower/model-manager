@@ -124,7 +124,8 @@ struct ModelListView: View {
                         Text("\(ByteFormatting.format(batch.reclaimable)) reclaimable on Mac")
                             .foregroundStyle(.secondary)
                         if batch.sharedRetained > 0 {
-                            Text("• \(ByteFormatting.format(batch.sharedRetained)) shared blobs kept")
+                            let shared = ByteFormatting.format(batch.sharedRetained)
+                            Text(batch.isPreliminary ? "• \(shared) shared (checking archives…)" : "• \(shared) shared blobs kept")
                                 .foregroundStyle(.orange)
                         }
                     }

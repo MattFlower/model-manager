@@ -116,6 +116,9 @@ public struct DryRunOperation: Sendable, Hashable, Identifiable {
 public struct PreFlightReport: Sendable {
     public let direction: TransferDirection
     public let modelNames: [String]
+    /// The order to archive the models in, so that this frees `reclaimableLocalBytes`: their positions in the models that
+    /// were checked. Empty for a restore.
+    public let archiveOrder: [Int]
     public let totalTransferBytes: Int64
     public let reclaimableLocalBytes: Int64
     public let sharedLocalBytesRetained: Int64
@@ -132,6 +135,7 @@ public struct PreFlightReport: Sendable {
     public init(
         direction: TransferDirection,
         modelNames: [String],
+        archiveOrder: [Int] = [],
         totalTransferBytes: Int64,
         reclaimableLocalBytes: Int64,
         sharedLocalBytesRetained: Int64 = 0,
@@ -143,6 +147,7 @@ public struct PreFlightReport: Sendable {
     ) {
         self.direction = direction
         self.modelNames = modelNames
+        self.archiveOrder = archiveOrder
         self.totalTransferBytes = totalTransferBytes
         self.reclaimableLocalBytes = reclaimableLocalBytes
         self.sharedLocalBytesRetained = sharedLocalBytesRetained
