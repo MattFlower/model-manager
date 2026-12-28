@@ -54,8 +54,9 @@ extension PathHelpers {
         return FileIdentity(info).text
     }
 
-    /// The record of a file that belongs to its model by itself, not as part of a folder.
-    static func fileRecord(at url: URL, relativePath: String) -> ModelFileRecord {
+    /// The record of a file that belongs to its model by itself, not as part of a folder. A file in a store that several
+    /// models can use is always marked as shared.
+    static func fileRecord(at url: URL, relativePath: String, isInSharedStore: Bool = false) -> ModelFileRecord {
         let attrs = fileAttributes(at: url)
         let hardLinkID = hardLinkID(ofFileAt: url)
         return ModelFileRecord(
@@ -65,7 +66,7 @@ extension PathHelpers {
             allocatedBytes: attrs.allocated,
             modifiedAt: attrs.modified,
             accessedAt: attrs.accessed,
-            isSharedBlob: hardLinkID != nil,
+            isSharedBlob: isInSharedStore || hardLinkID != nil,
             hardLinkID: hardLinkID
         )
     }

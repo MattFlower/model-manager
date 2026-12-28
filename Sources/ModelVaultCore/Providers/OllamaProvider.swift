@@ -182,20 +182,21 @@ public struct OllamaProvider: ModelProvider {
 
         var counts: [String: Int] = [:]
         for case let fileURL as URL in enumerator {
-            guard let values = try? fileURL.resourceValues(forKeys: [.isRegularFileKey]),
-                  values.isRegularFile == true,
-                  let data = try? Data(contentsOf: fileURL),
-                  let doc = try? JSONDecoder().decode(OllamaManifestDocument.self, from: data) else {
-                continue
-            }
-            var digests: [String] = []
-            if let c = doc.config?.digest { digests.append(c) }
-            if let layers = doc.layers { digests.append(contentsOf: layers.map(\.digest)) }
-            for d in Set(digests.map(blobFileName(fromDigest:))) {
-                counts[d, default: 0] += 1
+            for name in blobNames(inManifestAt: fileURL) ?? [] {
+                counts[name, default: 0] += 1
             }
         }
         return counts
+    }
+
+    /// The blobs that a model's manifest uses now, or nil if it can't be read.
+    static func blobNames(inManifestAt url: URL) -> Set<String>? {
+        // Reading something else, such as a named pipe, may never end.
+        guard let values = try? url.resourceValues(forKeys: [.isRegularFileKey]), values.isRegularFile == true,
+              let data = try? Data(contentsOf: url),
+              let doc = try? JSONDecoder().decode(OllamaManifestDocument.self, from: data) else { return nil }
+        let digests = [doc.config?.digest].compactMap { $0 } + (doc.layers ?? []).map(\.digest)
+        return Set(digests.map(blobFileName(fromDigest:)))
     }
 
     private static func collectRegularFiles(under directory: URL) -> [URL] {

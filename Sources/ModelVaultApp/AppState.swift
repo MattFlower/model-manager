@@ -447,13 +447,12 @@ public final class AppState {
 
         isPreparingPreFlight = true
         let locals = localEntries.compactMap(\.local)
-        let refs = scanResult?.sharedBlobRefCounts ?? [:]
         let options = TransferOptions(from: config)
         let store = VaultStore(rootPath: vaultPath)
         let engine = TransferEngine(vault: store, database: db)
 
         Task {
-            let report = await engine.preflightArchive(models: locals, sharedBlobRefCounts: refs, options: options, checkProcesses: true)
+            let report = await engine.preflightArchive(models: locals, options: options, checkProcesses: true)
             self.isPreparingPreFlight = false
             self.pendingRequest = PendingTransferRequest(direction: .archive, entries: localEntries, report: report)
         }

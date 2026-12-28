@@ -18,6 +18,28 @@ struct HardLinkTests {
         ProviderRegistry.computeBatchReclaimableBytes(selected: models, sharedBlobRefCounts: scan.sharedBlobRefCounts)
     }
 
+    private func engine(in sandbox: SyntheticSandbox) throws -> TransferEngine {
+        TransferEngine(vault: VaultStore(rootURL: sandbox.vaultURL), database: try CatalogDatabase(path: sandbox.dbURL.path))
+    }
+
+    /// What the check before archiving says that removing `models` would free and keep.
+    private func preview(_ models: [LocalModel], by engine: TransferEngine) async -> (freed: Int64, kept: Int64) {
+        let options = TransferOptions(nasSafetyBufferBytes: 1024 * 1024)
+        let report = await engine.preflightArchive(models: models, options: options, checkProcesses: false)
+        return (report.reclaimableLocalBytes, report.sharedLocalBytesRetained)
+    }
+
+    /// Archives `models`, then removes the local copies. Returns the bytes reported as freed.
+    private func freeLocalCopies(of models: [LocalModel], by engine: TransferEngine) async throws -> Int64 {
+        let options = TransferOptions(nasSafetyBufferBytes: 1024 * 1024, keepLocalCopyOnArchive: true)
+        var freed: Int64 = 0
+        for model in models {
+            let manifest = try await engine.archive(model: model, options: options)
+            freed += try await engine.freeLocalSpaceIfArchived(model: model, manifest: manifest)
+        }
+        return freed
+    }
+
     @Test("A file with a name in each of three providers' folders is counted once, and reclaimable only with all three")
     func fileInSeveralProviders() async throws {
         let sandbox = try SyntheticSandbox()
@@ -255,6 +277,182 @@ struct HardLinkTests {
         try #require(scan.models.count == 2)
         #expect(batch(scan.models, in: scan) == (0, bytes))
         #expect(scan.totalLocalAllocatedBytes == bytes)
+    }
+
+    // MARK: - Hard links that change after the scan (MM-28)
+
+    @Test("The check before archiving doesn't promise a file that got a hard link elsewhere after the scan", arguments: [
+        ProviderID.omlx, .comfyUI, .huggingFace, .ollama,
+    ])
+    func linkMadeAfterScan(provider: ProviderID) async throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        let file: URL
+        switch provider {
+        case .huggingFace:
+            let blobs = try sandbox.createHuggingFaceModel().appendingPathComponent("blobs")
+            file = blobs.appendingPathComponent(SyntheticSandbox.sha256Hex(Data(repeating: 0x42, count: 64 * 1024)))
+        case .ollama:
+            let blobName = try sandbox.createOllamaSharedBlobFixtures().uniqueBlob1
+            file = sandbox.homeURL.appendingPathComponent(".ollama/models/blobs/\(blobName)")
+        case .comfyUI: // One file, without a folder of its own.
+            file = try sandbox.writeFile("Documents/ComfyUI/models/checkpoints/a.safetensors", data: Self.weights)
+        default:
+            _ = try sandbox.writeFile(".omlx/models/Qwen/config.json", data: Data("{}".utf8))
+            file = try sandbox.writeFile(".omlx/models/Qwen/model.safetensors", data: Self.weights)
+        }
+        let bytes = PathHelpers.fileAttributes(at: file).allocated
+        let scan = await ProviderRegistry().scanAll(env: sandbox.environment())
+        let model = try #require(scan.models.first { model in
+            model.files.contains { $0.absolutePath?.hasSuffix("/" + file.lastPathComponent) == true }
+        })
+        try #require(model.providerId == provider)
+        let engine = try engine(in: sandbox)
+        let before = await preview([model], by: engine)
+        #expect(before == batch([model], in: scan))
+
+        _ = try link(file, to: "elsewhere/copy", in: sandbox)
+        let after = await preview([model], by: engine)
+        #expect(after == (before.freed - bytes, before.kept + bytes))
+        #expect(try await freeLocalCopies(of: [model], by: engine) == after.freed)
+    }
+
+    @Test("The check before archiving doesn't promise an Ollama blob that another model started to use after the scan")
+    func ollamaModelAddedAfterScan() async throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        let blobName = try sandbox.createOllamaSharedBlobFixtures().uniqueBlob1
+        let blob = sandbox.homeURL.appendingPathComponent(".ollama/models/blobs/\(blobName)")
+        let bytes = PathHelpers.fileAttributes(at: blob).allocated
+        let scan = await ProviderRegistry().scanAll(env: sandbox.environment())
+        let model = try #require(scan.models.first { $0.ollamaBlobDigests.contains(blobName) })
+        let engine = try engine(in: sandbox)
+        let before = await preview([model], by: engine)
+
+        let manifest = URL(fileURLWithPath: model.fullPath)
+        try FileManager.default.copyItem(at: manifest, to: manifest.deletingLastPathComponent().appendingPathComponent("copy"))
+        #expect(await preview([model], by: engine) == (before.freed - bytes, before.kept + bytes))
+    }
+
+    @Test("The check before archiving promises a file whose hard link elsewhere was removed after the scan")
+    func linkRemovedAfterScan() async throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        let file = try sandbox.writeFile("my-models/A/a.gguf", data: Self.weights)
+        let other = try link(file, to: "elsewhere/a.gguf", in: sandbox)
+        let bytes = PathHelpers.fileAttributes(at: file).allocated
+        let scan = await ProviderRegistry().scanAll(env: sandbox.environment(), customFolders: ["~/my-models"])
+        let engine = try engine(in: sandbox)
+        #expect(await preview(scan.models, by: engine) == (0, bytes))
+
+        try FileManager.default.removeItem(at: other)
+        #expect(await preview(scan.models, by: engine) == (bytes, 0))
+        #expect(try await freeLocalCopies(of: scan.models, by: engine) == bytes)
+    }
+
+    @Test("The check before archiving promises a file whose new hard link goes with the model's folder")
+    func ignoredNameMadeAfterScan() async throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        let file = try sandbox.writeFile("my-models/A/a.gguf", data: Self.weights)
+        let bytes = PathHelpers.fileAttributes(at: file).allocated
+        let scan = await ProviderRegistry().scanAll(env: sandbox.environment(), customFolders: ["~/my-models"])
+
+        _ = try link(file, to: "my-models/A/._a.gguf", in: sandbox)
+        let engine = try engine(in: sandbox)
+        #expect(await preview(scan.models, by: engine) == (bytes, 0))
+        #expect(try await freeLocalCopies(of: scan.models, by: engine) == bytes)
+    }
+
+    @Test("The check before archiving counts copies once if they were replaced with hard links after the scan", arguments: [
+        "my-models/A/b.gguf", "my-models/B/b.gguf", "my-models/b.gguf",
+    ])
+    func copiesReplacedWithLinksAfterScan(second: String) async throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        let file = try sandbox.writeFile("my-models/A/a.gguf", data: Self.weights)
+        let copy = try sandbox.writeFile(second, data: Self.weights)
+        let bytes = PathHelpers.fileAttributes(at: file).allocated
+        let scan = await ProviderRegistry().scanAll(env: sandbox.environment(), customFolders: ["~/my-models"])
+        let engine = try engine(in: sandbox)
+        #expect(await preview(scan.models, by: engine) == (2 * bytes, 0))
+
+        try FileManager.default.removeItem(at: copy)
+        _ = try link(file, to: second, in: sandbox)
+        #expect(await preview(scan.models, by: engine) == (bytes, 0))
+        if scan.models.count == 2 {
+            for model in scan.models { #expect(await preview([model], by: engine) == (0, bytes)) }
+        }
+        #expect(try await freeLocalCopies(of: scan.models, by: engine) == bytes)
+    }
+
+    @Test("The check before archiving doesn't count a file added after the scan, because cleanup then keeps the folder")
+    func fileAddedAfterScan() async throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        let file = try sandbox.writeFile("my-models/A/b.gguf", data: Self.weights)
+        let bytes = PathHelpers.fileAttributes(at: file).allocated
+        let scan = await ProviderRegistry().scanAll(env: sandbox.environment(), customFolders: ["~/my-models"])
+        let engine = try engine(in: sandbox)
+
+        try sandbox.writeFile("my-models/A/a.gguf", data: Self.weights)
+        #expect(await preview(scan.models, by: engine) == (bytes, 0))
+        try FileManager.default.removeItem(at: sandbox.homeURL.appendingPathComponent("my-models/A/a.gguf"))
+        _ = try link(file, to: "my-models/A/a.gguf", in: sandbox)
+        #expect(await preview(scan.models, by: engine) == (0, bytes))
+        await #expect(throws: TransferError.self) { try await freeLocalCopies(of: scan.models, by: engine) }
+    }
+
+    @Test("The check before archiving counts nothing for a hard link that was deleted after the scan")
+    func selectedNameDeletedAfterScan() async throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        let file = try sandbox.writeFile("my-models/a.gguf", data: Self.weights)
+        let other = try link(file, to: "my-models/b.gguf", in: sandbox)
+        let bytes = PathHelpers.fileAttributes(at: file).allocated
+        let scan = await ProviderRegistry().scanAll(env: sandbox.environment(), customFolders: ["~/my-models"])
+        try #require(scan.models.count == 2)
+
+        try FileManager.default.removeItem(at: other)
+        #expect(await preview(scan.models, by: try engine(in: sandbox)) == (bytes, 0))
+    }
+
+    @Test("The check before archiving doesn't count an Ollama model as a user of a blob it no longer uses")
+    func ollamaModelUpdatedAfterScan() async throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        let blobs = try sandbox.createOllamaSharedBlobFixtures()
+        let shared = sandbox.homeURL.appendingPathComponent(".ollama/models/blobs/\(blobs.sharedBlobName)")
+        let bytes = PathHelpers.fileAttributes(at: shared).allocated
+        let scan = await ProviderRegistry().scanAll(env: sandbox.environment())
+        let updated = try #require(scan.models.first { $0.ollamaBlobDigests.contains(blobs.uniqueBlob1) })
+        let other = try #require(scan.models.first { $0.ollamaBlobDigests.contains(blobs.uniqueBlob2) })
+        let engine = try engine(in: sandbox)
+        let before = await (updated: preview([updated], by: engine), other: preview([other], by: engine))
+        #expect(before.updated.kept == bytes)
+
+        let manifest = URL(fileURLWithPath: updated.fullPath)
+        func replaceBlob(_ name: String) throws {
+            let digest = name.replacingOccurrences(of: "sha256-", with: "sha256:")
+            let text = try String(contentsOf: manifest, encoding: .utf8)
+            try #require(text.contains(digest))
+            try Data(text.replacingOccurrences(of: digest, with: "sha256:" + String(repeating: "a", count: 64)).utf8).write(to: manifest)
+        }
+        try replaceBlob(blobs.uniqueBlob1) // No model uses it now, so cleanup deletes it.
+        #expect(await preview([updated], by: engine) == before.updated)
+        try replaceBlob(blobs.sharedBlobName)
+        #expect(await preview([updated], by: engine) == before.updated)
+        #expect(await preview([other], by: engine) == (before.other.freed + bytes, 0))
+        #expect(await preview(scan.models, by: engine) == (scan.totalLocalAllocatedBytes, 0))
+    }
+
+    @Test("An Ollama manifest that was replaced with a named pipe isn't read", .timeLimit(.minutes(1)))
+    func ollamaManifestIsNamedPipe() throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        let pipe = sandbox.homeURL.appendingPathComponent("pipe")
+        try #require(mkfifo(pipe.path, 0o600) == 0)
+        #expect(OllamaProvider.blobNames(inManifestAt: pipe) == nil)
     }
 }
 
