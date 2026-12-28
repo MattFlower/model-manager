@@ -37,11 +37,14 @@ public struct CustomFolderProvider: ModelProvider {
 
 /// Heuristic scanner for finding unclaimed/stray model files in user-chosen directories
 /// (e.g. ~/Downloads or external scratch folders) while respecting already-claimed provider roots
-/// and never splitting sharded model directories apart.
+/// and never splitting sharded model directories apart, unless a claimed root is inside one. Removing such a folder as one
+/// model would remove the claimed root too, so its files are listed one by one.
 public struct StrayModelScanner: Sendable {
     public let claimedRoots: Set<String>
     public let minimumSingleFileBytes: Int64
     public let maxDepth: Int
+    /// The components of each claimed root's path, with links followed and names spelled as on disk.
+    private let claimedComponents: [[Substring]]
 
     public init(
         claimedRoots: Set<String>,
@@ -51,6 +54,7 @@ public struct StrayModelScanner: Sendable {
         self.claimedRoots = claimedRoots
         self.minimumSingleFileBytes = minimumSingleFileBytes
         self.maxDepth = maxDepth
+        self.claimedComponents = claimedRoots.map(Self.canonicalComponents)
     }
 
     public func scan(directory: String, env: ProviderEnvironment) async throws -> [LocalModel] {
@@ -58,8 +62,7 @@ public struct StrayModelScanner: Sendable {
         let rootURL = URL(fileURLWithPath: directory)
         guard fm.fileExists(atPath: rootURL.path) else { return [] }
 
-        let rootCanonical = rootURL.resolvingSymlinksInPath().path
-        if isInsideClaimedRoot(rootCanonical) { return [] }
+        if isInsideClaimedRoot(rootURL) { return [] }
 
         // Support scanning a specific restored single-file stray target directly without scanning its parent directory (F2)
         if !PathHelpers.isDirectory(at: rootURL) {
@@ -97,8 +100,7 @@ public struct StrayModelScanner: Sendable {
 
         func walk(_ dirURL: URL, depth: Int) throws {
             guard depth <= maxDepth else { return }
-            let canonical = dirURL.resolvingSymlinksInPath().path
-            if isInsideClaimedRoot(canonical) { return }
+            if isInsideClaimedRoot(dirURL) { return }
 
             guard let entries = try? fm.contentsOfDirectory(
                 at: dirURL,
@@ -115,7 +117,7 @@ public struct StrayModelScanner: Sendable {
                 depth > 0 && names.contains("config.json") && names.contains(where: { isModelWeightFile($0) })
             )
 
-            if isShardedFolder {
+            if isShardedFolder && !containsClaimedRoot(dirURL) {
                 let walkResult = try PathHelpers.walkModelFolder(rootURL: dirURL)
                 if walkResult.totalBytes >= minimumSingleFileBytes {
                     // If the scanned folder is itself the model, and is a link, the model has the path that the link leads to.
@@ -160,7 +162,7 @@ public struct StrayModelScanner: Sendable {
                     // Skip macOS app bundles, git repos, node_modules, build dirs
                     let skipDirs: Set<String> = ["node_modules", ".git", ".build", "DerivedData", "Library"]
                     if name.hasSuffix(".app") || skipDirs.contains(name) { continue }
-                    if name.hasSuffix(".mlmodelc") {
+                    if name.hasSuffix(".mlmodelc") && !containsClaimedRoot(item) {
                         let walkResult = try PathHelpers.walkModelFolder(rootURL: item)
                         if walkResult.totalBytes >= minimumSingleFileBytes {
                             let rel = PathHelpers.relativePath(of: item, under: listedRootURL)
@@ -218,12 +220,17 @@ public struct StrayModelScanner: Sendable {
         return found
     }
 
-    private func isInsideClaimedRoot(_ canonicalPath: String) -> Bool {
-        for claimed in claimedRoots {
-            if canonicalPath == claimed || canonicalPath.hasPrefix(claimed + "/") {
-                return true
-            }
-        }
-        return false
+    private func isInsideClaimedRoot(_ url: URL) -> Bool {
+        let path = Self.canonicalComponents(url.path)
+        return claimedComponents.contains { path.starts(with: $0) }
+    }
+
+    private func containsClaimedRoot(_ url: URL) -> Bool {
+        let path = Self.canonicalComponents(url.path)
+        return claimedComponents.contains { $0.starts(with: path) }
+    }
+
+    private static func canonicalComponents(_ path: String) -> [Substring] {
+        PathHelpers.components(PathHelpers.canonicalFolder(URL(fileURLWithPath: path)).path)
     }
 }

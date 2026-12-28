@@ -173,6 +173,30 @@ struct TransferEngineTests {
         #expect(try Data(contentsOf: link.appendingPathComponent("model-00001-of-00001.safetensors")) == weights)
     }
 
+    @Test("Archiving what a stray scan finds in a folder keeps another location's models that are inside it")
+    func strayModelAroundClaimedLocation() async throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        let weights = Data(repeating: 0x21, count: 8 * 1024)
+        try sandbox.writeFile("A/model.safetensors.index.json", data: Data("{}".utf8))
+        let shard = try sandbox.writeFile("A/model-00001-of-00001.safetensors", data: weights)
+        let other = try sandbox.writeFile("A/managed/B/weights.gguf", data: weights)
+
+        let claimed = sandbox.homeURL.appendingPathComponent("A/managed").resolvingSymlinksInPath().path
+        let scanner = StrayModelScanner(claimedRoots: [claimed], minimumSingleFileBytes: 1024)
+        let strays = try await scanner.scan(directory: sandbox.homeURL.appendingPathComponent("A").path, env: sandbox.environment())
+        try #require(!strays.isEmpty)
+
+        let engine = TransferEngine(vault: VaultStore(rootURL: sandbox.vaultURL), database: try CatalogDatabase(path: sandbox.dbURL.path))
+        for model in strays {
+            let archive = try await engine.archive(model: model, options: testOptions(home: sandbox.homeURL))
+            #expect(!FileManager.default.fileExists(atPath: shard.path))
+            #expect(try Data(contentsOf: other) == weights)
+            _ = try await engine.restore(manifest: archive, options: testOptions(home: sandbox.homeURL))
+            #expect(try Data(contentsOf: shard) == weights)
+        }
+    }
+
     /// Two archived Ollama models that share their weights in the vault, and no longer have a local copy.
     private struct OllamaArchives {
         let sandbox: SyntheticSandbox
