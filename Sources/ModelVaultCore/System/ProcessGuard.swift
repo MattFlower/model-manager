@@ -57,16 +57,21 @@ public enum ProcessGuard {
         return matched.sorted()
     }
 
-    public static func detectOpenFileHandles(paths: [String]) -> [String] {
-        // Limit to existing files/dirs (lsof on hundreds of individual files can be slow; check top paths)
-        let existing = paths.prefix(20).filter { FileManager.default.fileExists(atPath: $0) }
-        guard !existing.isEmpty else { return [] }
+    /// Each folder needs its own recursive `lsof +D`, so only this many are searched.
+    static let maxDirectoriesToSearch = 20
 
+    /// Keeps one `lsof` command line well below the 1 MB `ARG_MAX`. Going over it would stop `lsof` from starting at all.
+    static let maxPathBytesPerCall = 256 * 1024
+
+    /// Names of the processes that hold one of the files open, or a file inside one of the folders.
+    /// Every file is checked: `lsof` takes about 0.2 s to list the open files and little more to look for 1,000 paths
+    /// among them (0.35 s), so the number of calls matters, not the number of files.
+    public static func detectOpenFileHandles(paths: [String]) -> [String] {
         var commands = Set<String>()
         var regularFiles: [String] = []
         var directories: [String] = []
 
-        for path in existing {
+        for path in paths where FileManager.default.fileExists(atPath: path) {
             if PathHelpers.isDirectory(at: URL(fileURLWithPath: path)) {
                 directories.append(path)
             } else {
@@ -75,21 +80,36 @@ public enum ProcessGuard {
         }
 
         // For directories, use `+D <dir>` so lsof reports processes holding files open inside the directory
-        for dir in directories {
+        for dir in directories.prefix(maxDirectoriesToSearch) {
             if let output = runQuickCommand("/usr/sbin/lsof", arguments: ["-F", "c", "+D", dir]) {
                 parseLsofCommands(output, into: &commands)
             }
         }
 
-        if !regularFiles.isEmpty {
-            var args = ["-F", "c", "--"]
-            args.append(contentsOf: regularFiles)
-            if let output = runQuickCommand("/usr/sbin/lsof", arguments: args) {
+        for batch in batches(of: regularFiles, maxBytes: maxPathBytesPerCall) {
+            if let output = runQuickCommand("/usr/sbin/lsof", arguments: ["-F", "c", "--"] + batch) {
                 parseLsofCommands(output, into: &commands)
             }
         }
 
         return commands.sorted()
+    }
+
+    /// Splits `paths`, in order, into groups of at most `maxBytes` each. A longer path gets a group of its own.
+    static func batches(of paths: [String], maxBytes: Int) -> [[String]] {
+        var batches: [[String]] = []
+        var bytesInLast = 0
+        for path in paths {
+            let bytes = path.utf8.count + 1 // the terminating NUL
+            if batches.isEmpty || bytesInLast + bytes > maxBytes {
+                batches.append([path])
+                bytesInLast = bytes
+            } else {
+                batches[batches.count - 1].append(path)
+                bytesInLast += bytes
+            }
+        }
+        return batches
     }
 
     private static func parseLsofCommands(_ output: String, into commands: inout Set<String>) {
@@ -115,11 +135,14 @@ public enum ProcessGuard {
             .filter { $0.lowercased() == target || $0.lowercased().hasPrefix(target + ":") }
     }
 
-    private static func runQuickCommand(_ executable: String, arguments: [String]) -> String? {
+    /// Runs a command without this process's environment, except for what sets the character encoding of its output.
+    /// The environment counts towards `ARG_MAX`, so a large one could stop a command with many arguments from starting.
+    static func runQuickCommand(_ executable: String, arguments: [String]) -> String? {
         guard FileManager.default.isExecutableFile(atPath: executable) else { return nil }
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: executable)
         proc.arguments = arguments
+        proc.environment = ProcessInfo.processInfo.environment.filter { ["LANG", "LC_ALL", "LC_CTYPE"].contains($0.key) }
         let pipe = Pipe()
         proc.standardOutput = pipe
         proc.standardError = FileHandle.nullDevice
