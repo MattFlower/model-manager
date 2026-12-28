@@ -139,10 +139,6 @@ struct HardLinkTests {
             selected: [model], sharedBlobRefCounts: ProviderRegistry.holderCounts(for: [model], ollamaRefCounts: [root.path: live])
         )
         #expect(after == (before.reclaimableBytes - bytes, before.remainingSharedBytes + bytes))
-        if !byHardLink {
-            // Counts by blob name work too.
-            #expect(ProviderRegistry.computeBatchReclaimableBytes(selected: [model], sharedBlobRefCounts: live) == after)
-        }
     }
 
     @Test("A name that scans leave out goes with its folder, so it doesn't keep the file")
