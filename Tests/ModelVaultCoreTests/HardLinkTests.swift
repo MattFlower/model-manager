@@ -143,6 +143,107 @@ struct HardLinkTests {
         #expect(freed.reduce(0, +) == scan.totalLocalAllocatedBytes)
     }
 
+    /// Adds weights directly in the Ollama folder, so that all of it is also one model of the custom folder `~/.ollama`.
+    private func scanOllamaFolderAsModel(in sandbox: SyntheticSandbox) async throws -> (scan: ScanResult, folder: LocalModel, tags: [LocalModel]) {
+        try sandbox.writeFile(".ollama/models/extra.gguf", data: Self.weights)
+        let scan = await ProviderRegistry().scanAll(env: sandbox.environment(), customFolders: ["~/.ollama", "~/my-models"])
+        let folder = try #require(scan.models.first { $0.providerId == .custom && $0.fullPath.hasSuffix(".ollama/models") })
+        return (scan, folder, scan.models.filter { $0.providerId == .ollama })
+    }
+
+    @Test("An Ollama blob with a hard link elsewhere stays, even if a folder that holds it and models that use it are selected (MM-38)",
+          arguments: [1, 2])
+    func ollamaBlobInSelectedFolderLinkedElsewhere(tagCount: Int) async throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        let blobName = try sandbox.createOllamaSharedBlobFixtures().sharedBlobName
+        let blob = sandbox.homeURL.appendingPathComponent(".ollama/models/blobs/\(blobName)")
+        _ = try link(blob, to: "elsewhere/llama.gguf", in: sandbox)
+        if tagCount == 1 {
+            let second = ".ollama/models/manifests/registry.ollama.ai/library/llama3-coder"
+            try FileManager.default.removeItem(at: sandbox.homeURL.appendingPathComponent(second))
+        }
+        let bytes = PathHelpers.fileAttributes(at: blob).allocated
+
+        let (scan, folder, tags) = try await scanOllamaFolderAsModel(in: sandbox)
+        try #require(tags.count == tagCount)
+        try #require(folder.files.contains { $0.relativePath == "blobs/\(blobName)" })
+        let engine = try engine(in: sandbox)
+        for selection in [[folder], [folder, tags[0]], [tags[0], folder], [folder] + tags, tags + [folder]] {
+            #expect(batch(selection, in: scan) == (scan.totalLocalAllocatedBytes - bytes, bytes))
+            #expect(await preview(selection, by: engine) == (scan.totalLocalAllocatedBytes - bytes, bytes))
+        }
+        #expect(batch(tags, in: scan).remainingSharedBytes == bytes)
+        #expect(await preview(tags, by: engine).kept == bytes)
+    }
+
+    @Test("An Ollama blob goes with the folders that hold all its names, whichever models that use it are selected too (MM-38)",
+          arguments: [".ollama/models/llama.gguf", "my-models/llama.gguf"])
+    func ollamaBlobWithAllNamesInSelectedFolders(otherName: String) async throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        let blobName = try sandbox.createOllamaSharedBlobFixtures().sharedBlobName
+        let blob = sandbox.homeURL.appendingPathComponent(".ollama/models/blobs/\(blobName)")
+        _ = try link(blob, to: otherName, in: sandbox)
+        let bytes = PathHelpers.fileAttributes(at: blob).allocated
+
+        let (scan, folder, tags) = try await scanOllamaFolderAsModel(in: sandbox)
+        try #require(tags.count == 2)
+        let folders = scan.models.filter { $0.providerId == .custom }
+        let engine = try engine(in: sandbox)
+        for selection in [folders, folders + [tags[0]], [tags[0]] + folders, folders + tags, tags + folders] {
+            #expect(batch(selection, in: scan) == (scan.totalLocalAllocatedBytes, 0))
+            #expect(await preview(selection, by: engine) == (scan.totalLocalAllocatedBytes, 0))
+        }
+        #expect(batch(tags, in: scan).remainingSharedBytes == bytes)
+        if folders.count == 2 {
+            #expect(batch([folder] + tags, in: scan).remainingSharedBytes == bytes)
+            let other = try #require(folders.first { $0.id != folder.id })
+            #expect(batch([other, tags[0]], in: scan).remainingSharedBytes == bytes)
+            #expect(batch([other] + tags, in: scan).remainingSharedBytes == 0)
+        }
+    }
+
+    @Test("A folder's name for an Ollama blob isn't taken for one in the blobs folder that differs only in how an accent is encoded")
+    func ollamaBlobNamesWithEquivalentUnicode() {
+        // macOS volumes don't allow both in one folder, but others do.
+        func model(_ provider: ProviderID, _ name: String, listing path: String) -> LocalModel {
+            LocalModel(
+                providerId: provider, displayName: name, rootPath: "/models", relativePath: name, fullPath: "/models/\(name)",
+                totalBytes: 4096, allocatedBytes: 4096, fileCount: 1,
+                files: [ModelFileRecord(
+                    relativePath: "blobs/sha256-1", absolutePath: path, sizeBytes: 4096, isSharedBlob: true, hardLinkID: "1:2"
+                )]
+            )
+        }
+        let stored = "/caf\u{e9}/blobs/sha256-1"
+        let tags = ["a", "b"].map { model(.ollama, $0, listing: stored) }
+        let folder = model(.custom, "folder", listing: "/cafe\u{301}/blobs/sha256-1")
+        // Two models use the name in the blobs folder, and the other name is a hard link.
+        let counts = ["1:2": 3, ProviderRegistry.storeNameKey(Data(stored.utf8), ofFile: "1:2"): 2]
+        #expect(ProviderRegistry.computeBatchReclaimableBytes(selected: [folder, tags[0]], sharedBlobRefCounts: counts) == (0, 4096))
+        #expect(ProviderRegistry.computeBatchReclaimableBytes(selected: [folder] + tags, sharedBlobRefCounts: counts) == (4096, 0))
+    }
+
+    @Test("How many models use an Ollama blob isn't mixed up with another blob whose path has the first one's path in it")
+    func ollamaBlobPathInsideAnother() async throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        let blobName = try sandbox.createOllamaSharedBlobFixtures().sharedBlobName
+        let root = PathHelpers.canonicalFolder(sandbox.homeURL.appendingPathComponent(".ollama/models"))
+        let copy = sandbox.baseURL.appendingPathComponent("copy")
+        try FileManager.default.copyItem(at: root, to: copy)
+        try FileManager.default.removeItem(at: copy.appendingPathComponent("manifests/registry.ollama.ai/library/llama3-coder"))
+        let second = URL(fileURLWithPath: root.path + "/blobs/\(blobName):" + root.path)
+        try FileManager.default.createDirectory(at: second.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try FileManager.default.moveItem(at: copy, to: second)
+
+        let scan = await ProviderRegistry().scanAll(env: sandbox.environment(extraEnv: ["OLLAMA_MODELS": second.path]))
+        let inSecond = scan.models.filter { $0.rootPath == second.path }
+        try #require(scan.models.count == 3 && inSecond.count == 1)
+        #expect(batch(inSecond, in: scan) == (inSecond[0].allocatedBytes, 0)) // Only this model uses its copy.
+    }
+
     @Test("Two Ollama folders that each hold their own copy of a blob use its space twice")
     func separateOllamaCopies() async throws {
         let sandbox = try SyntheticSandbox()

@@ -367,7 +367,8 @@ public final class ProviderRegistry: Sendable {
     }
 
     /// How many models and other hard links keep each shared file of `models` on disk, keyed like
-    /// `ScanResult.sharedBlobRefCounts`. `Int.max` when that can't be established.
+    /// `ScanResult.sharedBlobRefCounts`. `Int.max` when that can't be established. For each name of a file in a shared store,
+    /// this also has how many of those are models that use the file by that name, under `storeNameKey`.
     ///
     /// `ollamaRefCounts` says how many models use each Ollama blob, by models folder and then by blob name. A blob that is
     /// missing from its folder's counts has no users. `storeHolders` is what the scan found in each Hugging Face hub folder.
@@ -379,11 +380,16 @@ public final class ProviderRegistry: Sendable {
     ) -> [String: Int] {
         var counts: [String: Int] = [:]
         var countedPaths: Set<Data> = [] // In UTF-8, as in `computeBatchReclaimableBytes`.
+        var countedStorePaths: Set<Data> = []
         var storeHolders = storeHolders
         for model in models {
             for file in model.files where model.mayShare(file) {
-                guard let path = file.absolutePath, let key = file.sharedBlobKey,
-                      countedPaths.insert(Data(path.utf8)).inserted else { continue }
+                guard let path = file.absolutePath, let key = file.sharedBlobKey else { continue }
+                // A folder around a shared store lists the files in it as its own, so it can't tell who uses them. The models
+                // that use the store can, whichever comes first.
+                let isInStore = model.isInSharedStore(file)
+                let isNewPath = countedPaths.insert(Data(path.utf8)).inserted
+                guard isInStore ? countedStorePaths.insert(Data(path.utf8)).inserted : isNewPath else { continue }
                 guard counts[key] != .max, let info = try? fileStatus(path, followLinks: false) else {
                     counts[key] = .max
                     continue
@@ -392,7 +398,7 @@ public final class ProviderRegistry: Sendable {
                 // there.
                 let names = Int(info.st_nlink)
                 var holders = names
-                if model.isInSharedStore(file) {
+                if isInStore {
                     let url = URL(fileURLWithPath: path)
                     if model.providerId == .huggingFace {
                         let ofHub = storeHolders[model.rootPath]
@@ -402,6 +408,7 @@ public final class ProviderRegistry: Sendable {
                     } else {
                         holders = names - 1 + (ollamaRefCounts[model.rootPath].map { $0[url.lastPathComponent] ?? 0 } ?? 1)
                     }
+                    if holders != .max { counts[storeNameKey(Data(path.utf8), ofFile: key)] = holders - (names - 1) }
                 }
                 counts[key] = holders == .max ? .max : (counts[key] ?? names) + holders - names
             }
@@ -427,10 +434,21 @@ public final class ProviderRegistry: Sendable {
                 let isUsed = model.providerId == .ollama
                     ? ollamaBlobs.contains(url.lastPathComponent)
                     : storeHolders[model.rootPath]?.isUsed(url, byRepoAt: URL(fileURLWithPath: model.fullPath)) ?? true
-                if !isUsed { addGoneHolder(of: key) }
+                if !isUsed {
+                    addGoneHolder(of: key)
+                    addGoneHolder(of: storeNameKey(Data(path.utf8), ofFile: key))
+                }
             }
         }
         return counts
+    }
+
+    /// What `ScanResult.sharedBlobRefCounts` lists the models under that use a file by one name in a shared store. `name` is
+    /// its path in UTF-8, and `key` is the file's own key there.
+    static func storeNameKey(_ name: Data, ofFile key: String) -> String {
+        // Can't be the key of a file, which starts with "/" or a digit. In Base64, because names can be equal as strings but
+        // not as bytes.
+        "name:\(name.base64EncodedString()):\(key)"
     }
 
     /// Computes exact reclaimable bytes for a batch of selected models (crucial when several Ollama tags or
@@ -449,7 +467,7 @@ public final class ProviderRegistry: Sendable {
 
         // What holds each shared file in the selection (keyed like `ScanResult.sharedBlobRefCounts`), as paths in UTF-8.
         // Some volumes can hold two names that are equal as strings but not as bytes.
-        var selectedHolders: [String: Set<Data>] = [:]
+        var selectedHolders: [String: SelectedHolders] = [:]
         var blobAllocatedSize: [String: Int64] = [:]
         var keptBlobs = Set<String>()
 
@@ -473,23 +491,24 @@ public final class ProviderRegistry: Sendable {
                 if model.isInSharedStore(file) {
                     // The model, once for each name in the store, however many links it has to that name. The name goes with
                     // the last model that uses it.
-                    selectedHolders[key, default: []].insert(Data((model.fullPath + "/" + path).utf8))
+                    selectedHolders[key, default: SelectedHolders()].storeUsers[Data(path.utf8), default: []]
+                        .insert(Data(model.fullPath.utf8))
                 } else {
                     // By path, because folders that overlap can list one name in two models.
-                    selectedHolders[key, default: []].insert(Data(path.utf8))
+                    selectedHolders[key, default: SelectedHolders()].names.insert(Data(path.utf8))
                 }
             }
             for (key, names) in model.unlistedHardLinks {
-                selectedHolders[key, default: []].formUnion(names.map { Data($0.utf8) })
+                selectedHolders[key, default: SelectedHolders()].names.formUnion(names.map { Data($0.utf8) })
             }
         }
 
         reclaimable += removedFiles.values.reduce(0, +)
         // A file may be shared in one model, such as an Ollama blob, and be removed with the folder of another.
         for (key, holders) in selectedHolders where removedFiles[Data(key.utf8)] == nil {
-            let totalRefs = sharedBlobRefCounts[key] ?? holders.count
+            let totalRefs = sharedBlobRefCounts[key] ?? 0
             let size = blobAllocatedSize[key] ?? 0
-            if holders.count >= totalRefs && !keptBlobs.contains(key) {
+            if totalRefs != .max && holders.count(of: key, in: sharedBlobRefCounts) >= totalRefs && !keptBlobs.contains(key) {
                 reclaimable += size
             } else {
                 stillShared += size
@@ -497,5 +516,21 @@ public final class ProviderRegistry: Sendable {
         }
 
         return (reclaimable, stillShared)
+    }
+
+    /// What holds one file in a selection of models. Paths are in UTF-8.
+    private struct SelectedHolders {
+        /// Names of the file that go with the folder they are in, even if that is a shared store.
+        var names: Set<Data> = []
+        /// The models that use the file by a name in a shared store, by that name.
+        var storeUsers: [Data: Set<Data>] = [:]
+
+        /// How many of the holders that `refCounts` has for the file go with the selection.
+        func count(of key: String, in refCounts: [String: Int]) -> Int {
+            // A name in a shared store that goes with its folder is gone for every model that uses it, selected or not. Those
+            // models hold the file by that one name, so they don't count again.
+            let byName = names.reduce(0) { $0 + (refCounts[storeNameKey($1, ofFile: key)] ?? 1) }
+            return storeUsers.reduce(byName) { names.contains($1.key) ? $0 : $0 + $1.value.count }
+        }
     }
 }

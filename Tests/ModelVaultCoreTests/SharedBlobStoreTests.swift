@@ -209,6 +209,36 @@ struct SharedBlobStoreTests {
         #expect(batch(linked.models, linked).remainingSharedBytes == blobBytes)
     }
 
+    @Test("A stored file is reclaimable with a folder that holds the hub only if that folder has all its names (MM-38)",
+          arguments: [false, true])
+    func hubFolderSelectedWithRepos(isLinkedElsewhere: Bool) async throws {
+        let fixture = try Fixture(repos: ["A", "B"])
+        defer { fixture.sandbox.cleanup() }
+        // With weights directly in it, the whole hub is one model of the custom folder.
+        try Self.weights.write(to: fixture.hub.appendingPathComponent("extra.gguf"))
+        let otherName = isLinkedElsewhere
+            ? fixture.sandbox.homeURL.appendingPathComponent("elsewhere.gguf") : fixture.hub.appendingPathComponent("copy.gguf")
+        try FileManager.default.linkItem(at: fixture.storeBlob, to: otherName)
+        let bytes = PathHelpers.fileAttributes(at: fixture.storeBlob).allocated
+
+        let scan = await fixture.scan(customFolders: ["~/.cache/huggingface"])
+        let folder = try #require(scan.models.first { $0.providerId == .custom })
+        let repos = scan.models.filter { $0.providerId == .huggingFace }
+        try #require(repos.count == 2)
+        let storedPaths = Set(repos.flatMap { HuggingFaceSharedBlobStore.storeBlobs(of: $0).map(\.path) })
+        try #require(storedPaths.count == 1 && folder.files.contains { storedPaths.contains($0.absolutePath ?? "") })
+
+        let kept = isLinkedElsewhere ? bytes : 0
+        for selection in [[folder], [folder, repos[0]], [repos[0], folder], [folder] + repos, repos + [folder]] {
+            let batch = ProviderRegistry.computeBatchReclaimableBytes(selected: selection, sharedBlobRefCounts: scan.sharedBlobRefCounts)
+            #expect(batch == (scan.totalLocalAllocatedBytes - kept, kept))
+            let report = await fixture.engine.preflightArchive(models: selection, options: fixture.options, checkProcesses: false)
+            #expect((report.reclaimableLocalBytes, report.sharedLocalBytesRetained) == (scan.totalLocalAllocatedBytes - kept, kept))
+        }
+        let batch = ProviderRegistry.computeBatchReclaimableBytes(selected: repos, sharedBlobRefCounts: scan.sharedBlobRefCounts)
+        #expect(batch.remainingSharedBytes == bytes)
+    }
+
     @Test("Archive copies the real weights, frees the stored file, and restores without the store")
     func archiveAndRestoreRoundtrip() async throws {
         let fixture = try Fixture(repos: ["Solo"])
