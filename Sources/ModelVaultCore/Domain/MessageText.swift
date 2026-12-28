@@ -5,26 +5,29 @@ public enum MessageText {
     /// Escapes line breaks, text direction controls and other invisible characters, so that a name from the share
     /// can't change how a message reads. Backslashes are escaped too, so different names stay different.
     public static func singleLine(_ text: String) -> String {
-        escape(text) { scalar in
-            switch scalar.properties.generalCategory {
-            case .control, .format, .lineSeparator, .paragraphSeparator: true
-            // Some invisible characters are accents or letters to Unicode. This includes the variation selectors in emoji,
-            // which can't be seen after most other characters.
-            default: scalar.properties.isDefaultIgnorableCodePoint || scalar == "\\"
-            }
-        }
+        escape(text) { isInvisible($0) || $0 == "\\" }
+    }
+
+    /// Like `singleLine`, but for text that may already hold escaped names, so it leaves backslashes as they are.
+    static func singleLineKeepingBackslashes(_ text: String) -> String {
+        escape(text, where: isInvisible)
     }
 
     /// What an alert that lists several failures says about one of them. It's always one line, because a line break could
     /// look like the start of another model's failure.
     public static func failure(of modelName: String, error: any Error) -> String {
         // Names in the error may be escaped already, so its backslashes stay as they are.
-        "\(singleLine(modelName)): \(escapingLineBreaks(in: error.localizedDescription))"
+        let reason = escape(error.localizedDescription) { CharacterSet.newlines.contains($0) }
+        return "\(singleLine(modelName)): \(reason)"
     }
 
-    /// Puts text on one line that may already hold escaped names. Unlike `singleLine`, it leaves backslashes as they are.
-    static func escapingLineBreaks(in text: String) -> String {
-        escape(text) { CharacterSet.newlines.contains($0) }
+    private static func isInvisible(_ scalar: Unicode.Scalar) -> Bool {
+        switch scalar.properties.generalCategory {
+        case .control, .format, .lineSeparator, .paragraphSeparator: true
+        // Some invisible characters are accents or letters to Unicode. This includes the variation selectors in emoji,
+        // which can't be seen after most other characters.
+        default: scalar.properties.isDefaultIgnorableCodePoint
+        }
     }
 
     private static func escape(_ text: String, where needsEscape: (Unicode.Scalar) -> Bool) -> String {

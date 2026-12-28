@@ -157,6 +157,18 @@ struct MessageTextTests {
         #expect(makeAuditRecord(modelName: "Solo", detail: #"a\\b\n"#).shownDetail == #"a\\b\n"#)
     }
 
+    @Test("Text direction controls and other invisible characters in an audit log entry's detail are shown", arguments: [
+        (detail: "Removed archive a\u{202E}b from share", shown: #"Removed archive a\u{202E}b from share"#), // As older versions stored it
+        ("a\u{2067}b\u{2069}", #"a\u{2067}b\u{2069}"#),
+        ("a\0b\u{200B}c\u{3164}", #"a\0b\u{200B}c\u{3164}"#),
+        ("Freed 4.2 GB • café 🦙 “a”", "Freed 4.2 GB • café 🦙 “a”"),
+    ])
+    func auditDetailShowsInvisibleCharacters(detail: String, shown: String) {
+        let record = makeAuditRecord(modelName: "Solo", detail: detail)
+        #expect(record.shownDetail == shown)
+        #expect(makeAuditRecord(modelName: "Solo", detail: record.shownDetail).shownDetail == shown) // Escaping again changes nothing.
+    }
+
     private func makeEngine(in sandbox: SyntheticSandbox) throws -> (engine: TransferEngine, options: TransferOptions) {
         let vault = VaultStore(rootURL: sandbox.vaultURL)
         try vault.ensureInitialized()

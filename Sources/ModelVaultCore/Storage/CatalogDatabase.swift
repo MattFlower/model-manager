@@ -39,10 +39,11 @@ public struct AuditRecord: Codable, Sendable, Hashable, Identifiable {
     /// What the audit log shows above `shownDetail`. The name is stored as it is, so it's escaped here.
     public var heading: String { "\(action.uppercased()) • \(MessageText.singleLine(modelName))" }
 
-    /// `detail` on one line, because a line break could look like something the app wrote.
+    /// `detail` on one line and with invisible characters escaped, because either could make it look like the app wrote
+    /// something else. Entries from older versions can hold an archive's ID as it is.
     public var shownDetail: String {
         // Names in the detail may be escaped already, so its backslashes stay as they are.
-        MessageText.escapingLineBreaks(in: detail)
+        MessageText.singleLineKeepingBackslashes(detail)
     }
 }
 
