@@ -269,9 +269,9 @@ public struct VaultStore: Sendable {
         try exists(archiveDirectoryURL(for: manifest))
     }
 
-    private func exists(_ url: URL) throws -> Bool {
+    private func exists(_ url: URL, followLinks: Bool = true) throws -> Bool {
         do {
-            _ = try fileStatus(url.path, followLinks: true)
+            _ = try fileStatus(url.path, followLinks: followLinks)
             return true
         } catch POSIXError.ENOENT {
             return false
@@ -418,6 +418,29 @@ public struct VaultStore: Sendable {
             }
         }
         return counts
+    }
+
+    /// The files in `ollama-blobs/` that `deleted` uses and no archive in the vault does. `deleted` itself must be gone from
+    /// the vault already. Throws if any archive can't be read, because it might need any of them.
+    func unusedOllamaBlobs(of deleted: ArchiveManifest) throws -> [URL] {
+        let stillUsed = try ollamaArchiveBlobRefCounts().keys
+        guard try exists(ollamaBlobsRootURL) else { return [] }
+        let present = Set(try FileManager.default.contentsOfDirectory(atPath: ollamaBlobsRootURL.path))
+
+        // The share may ignore case, and a name then leads to a file that is spelled in another case. If the share respects
+        // case, it can have a file for each spelling, so a file with exactly the right name comes first.
+        func ignoringCase(_ name: String) -> String { name.folding(options: .caseInsensitive, locale: nil) }
+        let spellings = Dictionary(grouping: present, by: ignoringCase)
+        func files(named names: some Sequence<String>) throws -> Set<String> {
+            Set(try names.flatMap { name in
+                if present.contains(name) { return [name] }
+                guard let others = spellings[ignoringCase(name)], try exists(ollamaBlobURL(for: name), followLinks: false) else {
+                    return []
+                }
+                return others
+            })
+        }
+        return try files(named: deleted.ollamaBlobNames).subtracting(files(named: stillUsed)).map(ollamaBlobURL)
     }
 
     /// Lists unfinished `.staging/<jobId>` directories left over from interrupted transfers and deletions.

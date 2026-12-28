@@ -11,8 +11,8 @@ struct SyntheticSandbox {
     let binURL: URL
     let appsURL: URL
 
-    init() throws {
-        let root = FileManager.default.temporaryDirectory
+    init(in parent: URL = FileManager.default.temporaryDirectory) throws {
+        let root = parent
             .appendingPathComponent("ModelVaultTests-\(UUID().uuidString)", isDirectory: true)
         self.baseURL = root
         self.homeURL = root.appendingPathComponent("home", isDirectory: true)
@@ -202,6 +202,41 @@ final class FakeTrash: @unchecked Sendable {
             try FileManager.default.moveItem(at: folder.appendingPathComponent(name), to: original)
             originals[name] = nil
         }
+    }
+}
+
+/// A small volume that, unlike the Mac's own, tells names apart that differ only in case.
+struct CaseSensitiveVolume {
+    let url: URL
+    private let folder: URL
+
+    init() throws {
+        folder = FileManager.default.temporaryDirectory.appendingPathComponent("ModelVaultTests-\(UUID().uuidString)")
+        url = folder.appendingPathComponent("volume")
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        let image = folder.appendingPathComponent("volume.dmg").path
+        do {
+            try Self.hdiutil(["create", "-size", "20m", "-fs", "Case-sensitive HFS+", "-layout", "NONE", "-volname", "ModelVaultTests", image])
+            try Self.hdiutil(["attach", image, "-nobrowse", "-noautoopen", "-mountpoint", url.path])
+        } catch {
+            try? FileManager.default.removeItem(at: folder)
+            throw error
+        }
+    }
+
+    /// Leaves the image where it is if the volume can't be ejected, so that nothing on a mounted volume is deleted.
+    func cleanup() {
+        guard (try? Self.hdiutil(["detach", url.path, "-force"])) != nil else { return }
+        try? FileManager.default.removeItem(at: folder)
+    }
+
+    private static func hdiutil(_ arguments: [String]) throws {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/hdiutil")
+        process.arguments = arguments + ["-quiet"]
+        try process.run()
+        process.waitUntilExit()
+        try #require(process.terminationStatus == 0, "hdiutil \(arguments[0]) failed")
     }
 }
 

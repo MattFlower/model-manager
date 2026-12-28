@@ -128,8 +128,8 @@ struct TransferEngineTests {
         /// A file in `ollama-blobs/` that only `deleted` uses.
         let unsharedBlob: URL
 
-        init(options: (URL) -> TransferOptions) async throws {
-            sandbox = try SyntheticSandbox()
+        init(in parent: URL = FileManager.default.temporaryDirectory, options: (URL) -> TransferOptions) async throws {
+            sandbox = try SyntheticSandbox(in: parent)
             let blobs = try sandbox.createOllamaSharedBlobFixtures()
             vault = VaultStore(rootURL: sandbox.vaultURL)
             database = try CatalogDatabase(path: sandbox.dbURL.path)
@@ -146,6 +146,22 @@ struct TransferEngineTests {
         }
 
         func exists(_ url: URL) -> Bool { FileManager.default.fileExists(atPath: url.path) }
+
+        /// What is in `ollama-blobs/`.
+        func blobNames() throws -> [String] {
+            try FileManager.default.contentsOfDirectory(atPath: vault.ollamaBlobsRootURL.path)
+        }
+
+        /// Makes an archive's manifest name the shared file as `name`, in both of its lists.
+        func nameSharedBlob(_ name: String, in manifest: ArchiveManifest) throws -> ArchiveManifest {
+            let current = sharedBlob.lastPathComponent
+            return try edit(manifest) { json in
+                json["ollamaBlobDigests"] = try #require(json["ollamaBlobDigests"] as? [String]).map { $0 == current ? name : $0 }
+                json["files"] = try #require(json["files"] as? [[String: Any]]).map { file in
+                    file["relativePath"] as? String == "blobs/\(current)" ? file.merging(["relativePath": "blobs/\(name)"]) { $1 } : file
+                }
+            }
+        }
 
         /// Changes both copies of an archive's manifest, in `index/` and in its folder, and returns the result.
         func edit(_ manifest: ArchiveManifest, _ change: (inout [String: Any]) throws -> Void) throws -> ArchiveManifest {
@@ -231,27 +247,106 @@ struct TransferEngineTests {
 
         // Once no archive uses the file, it doesn't stay on the share.
         try await archives.engine.deleteArchive(manifest: kept)
-        #expect(try FileManager.default.contentsOfDirectory(atPath: vault.ollamaBlobsRootURL.path).isEmpty)
+        #expect(try archives.blobNames().isEmpty)
     }
 
     @Test("Deleting an Ollama archive keeps a shared file that the two archives name in different case", arguments: [false, true])
     func deletingOllamaArchiveKeepsBlobNamedInOtherCase(isDeletedOneInCapitals: Bool) async throws {
         let archives = try await OllamaArchives(options: testOptions)
         defer { archives.sandbox.cleanup() }
-        let sharedName = archives.sharedBlob.lastPathComponent
-        let edited = try archives.edit(isDeletedOneInCapitals ? archives.deleted : archives.kept) { manifest in
-            let digests = try #require(manifest["ollamaBlobDigests"] as? [String])
-            manifest["ollamaBlobDigests"] = digests.filter { $0 != sharedName }
-            manifest["files"] = try #require(manifest["files"] as? [[String: Any]]).map { file in
-                guard file["relativePath"] as? String == "blobs/\(sharedName)" else { return file }
-                return file.merging(["relativePath": "blobs/\(sharedName.uppercased())"]) { $1 }
-            }
-        }
-        #expect(edited.ollamaBlobNames.contains(sharedName.uppercased()))
+        let capitals = archives.sharedBlob.lastPathComponent.uppercased()
+        let deleted = isDeletedOneInCapitals ? try archives.nameSharedBlob(capitals, in: archives.deleted) : archives.deleted
+        let kept = isDeletedOneInCapitals ? archives.kept : try archives.nameSharedBlob(capitals, in: archives.kept)
 
-        try await archives.engine.deleteArchive(manifest: isDeletedOneInCapitals ? edited : archives.deleted)
+        try await archives.engine.deleteArchive(manifest: deleted)
         #expect(archives.exists(archives.sharedBlob))
         #expect(!archives.exists(archives.unsharedBlob))
+        try await archives.engine.deleteArchive(manifest: kept)
+        #expect(try archives.blobNames().isEmpty)
+    }
+
+    @Test("Deleting an Ollama archive keeps a shared file that another archive names with a roundabout path", arguments: ["./", "/", ".//./", "../ollama-blobs/"])
+    func deletingOllamaArchiveKeepsBlobWithRoundaboutPath(prefix: String) async throws {
+        let archives = try await OllamaArchives(options: testOptions)
+        defer { archives.sandbox.cleanup() }
+        let kept = try archives.nameSharedBlob(prefix + archives.sharedBlob.lastPathComponent, in: archives.kept)
+        #expect(try await archives.engine.verifyArchive(manifest: kept).isHealthy)
+
+        try await archives.engine.deleteArchive(manifest: archives.deleted)
+        #expect(!archives.exists(archives.unsharedBlob))
+        #expect(try await archives.engine.verifyArchive(manifest: kept).isHealthy)
+        try await archives.engine.deleteArchive(manifest: kept)
+        #expect(try archives.blobNames().isEmpty)
+    }
+
+    @Test("Deleting Ollama archives deletes each of two files whose names differ only in case", arguments: [false, true])
+    func deletingOllamaArchivesDeletesBlobsThatDifferInCase(isDeletedOneInCapitals: Bool) async throws {
+        let volume = try CaseSensitiveVolume()
+        defer { volume.cleanup() }
+        let archives = try await OllamaArchives(in: volume.url, options: testOptions)
+        let name = archives.sharedBlob.lastPathComponent
+        let capitals = archives.vault.ollamaBlobURL(for: name.uppercased())
+        try #require(!archives.exists(capitals))
+        try FileManager.default.copyItem(at: archives.sharedBlob, to: capitals)
+        let deleted = isDeletedOneInCapitals ? try archives.nameSharedBlob(name.uppercased(), in: archives.deleted) : archives.deleted
+        let kept = isDeletedOneInCapitals ? archives.kept : try archives.nameSharedBlob(name.uppercased(), in: archives.kept)
+
+        try await archives.engine.deleteArchive(manifest: deleted)
+        #expect(archives.exists(archives.sharedBlob) == isDeletedOneInCapitals)
+        #expect(archives.exists(capitals) == !isDeletedOneInCapitals)
+        #expect(try await archives.engine.verifyArchive(manifest: kept).isHealthy)
+        try await archives.engine.deleteArchive(manifest: kept)
+        #expect(try archives.blobNames().isEmpty)
+    }
+
+    @Test("An Ollama archive's file is recognized behind a roundabout path if its name starts with a combining accent")
+    func blobNameStartingWithAccentIsRecognized() async throws {
+        let archives = try await OllamaArchives(options: testOptions)
+        defer { archives.sandbox.cleanup() }
+        let edited = try archives.nameSharedBlob("./\u{301}weights", in: archives.kept)
+        #expect(edited.ollamaBlobNames.contains("\u{301}weights"))
+    }
+
+    @Test("Deleting an Ollama archive keeps files that differ in case from a name that leads to no file")
+    func deletingOllamaArchiveKeepsBlobsThatOnlyResembleItsName() async throws {
+        let volume = try CaseSensitiveVolume()
+        defer { volume.cleanup() }
+        let archives = try await OllamaArchives(in: volume.url, options: testOptions)
+        let name = archives.sharedBlob.lastPathComponent
+        try FileManager.default.copyItem(at: archives.sharedBlob, to: archives.vault.ollamaBlobURL(for: name.uppercased()))
+
+        for manifest in [archives.deleted, archives.kept] {
+            try await archives.engine.deleteArchive(manifest: archives.nameSharedBlob(name.capitalized, in: manifest))
+        }
+        #expect(try Set(archives.blobNames()) == [name, name.uppercased()])
+    }
+
+    @Test("Deleting Ollama archives deletes a broken link in ollama-blobs/ that they name in other case")
+    func deletingOllamaArchivesDeletesBrokenLinkNamedInOtherCase() async throws {
+        let archives = try await OllamaArchives(options: testOptions)
+        defer { archives.sandbox.cleanup() }
+        let fm = FileManager.default
+        try fm.removeItem(at: archives.sharedBlob)
+        try fm.createSymbolicLink(atPath: archives.sharedBlob.path, withDestinationPath: "missing")
+
+        let capitals = archives.sharedBlob.lastPathComponent.uppercased()
+        for manifest in [archives.deleted, archives.kept] {
+            try await archives.engine.deleteArchive(manifest: archives.nameSharedBlob(capitals, in: manifest))
+        }
+        #expect(try archives.blobNames().isEmpty)
+    }
+
+    @Test("Deleting an Ollama archive keeps a folder that has the name of one of its files")
+    func deletingOllamaArchiveKeepsFolderNamedLikeBlob() async throws {
+        let archives = try await OllamaArchives(options: testOptions)
+        defer { archives.sandbox.cleanup() }
+        let file = archives.unsharedBlob.appendingPathComponent("keep")
+        try FileManager.default.removeItem(at: archives.unsharedBlob)
+        try FileManager.default.createDirectory(at: archives.unsharedBlob, withIntermediateDirectories: true)
+        try Data("x".utf8).write(to: file)
+
+        try await archives.engine.deleteArchive(manifest: archives.deleted)
+        #expect(archives.exists(file))
     }
 
     @Test("Deleting an Ollama archive deletes only files in ollama-blobs/, whatever its manifest names", arguments: ["", ".", "..", "../index", "../vault.json"])
