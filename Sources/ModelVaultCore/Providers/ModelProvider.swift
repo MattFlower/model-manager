@@ -291,7 +291,6 @@ public final class ProviderRegistry: Sendable {
         // Scan each winning root
         var allModels: [LocalModel] = []
         var claimedCanonicalPaths = Set<String>()
-        var sharedBlobRefCounts: [String: Int] = [:]
 
         for entry in winningRoots.sorted(by: { $0.root.providerId.specificityRank < $1.root.providerId.specificityRank }) {
             let root = entry.root
@@ -314,13 +313,6 @@ public final class ProviderRegistry: Sendable {
                         scanned[idx].secondaryProviders = entry.secondaryProviders
                     }
                 }
-                if root.providerId == .ollama {
-                    for model in scanned {
-                        for digest in Set(model.ollamaBlobDigests) {
-                            sharedBlobRefCounts[digest, default: 0] += 1
-                        }
-                    }
-                }
                 allModels.append(contentsOf: scanned)
             } catch {
                 warnings.append(SafetyWarning(
@@ -330,11 +322,6 @@ public final class ProviderRegistry: Sendable {
                 ))
             }
         }
-
-        // Counted for all caches together, because one file can be hard-linked into several.
-        sharedBlobRefCounts.merge(
-            HuggingFaceSharedBlobStore.holderCounts(for: allModels.filter { $0.providerId == .huggingFace })
-        ) { $1 }
 
         // Optional stray model scan in requested directories, skipping already-claimed roots
         if !includeStrayScanIn.isEmpty {
@@ -355,17 +342,65 @@ public final class ProviderRegistry: Sendable {
             return $0.displayName.localizedCaseInsensitiveCompare($1.displayName) == .orderedAscending
         }
 
+        var ollamaRefCounts: [String: [String: Int]] = [:]
+        for model in allModels where model.providerId == .ollama {
+            for blobName in Set(model.ollamaBlobDigests) {
+                ollamaRefCounts[model.rootPath, default: [:]][blobName, default: 0] += 1
+            }
+        }
+
         return ScanResult(
             models: allModels,
             roots: winningRoots.map(\.root),
             installStatuses: installStatuses,
-            sharedBlobRefCounts: sharedBlobRefCounts,
+            sharedBlobRefCounts: Self.holderCounts(for: allModels, ollamaRefCounts: ollamaRefCounts),
             warnings: warnings
         )
     }
 
+    /// How many models and other hard links keep each shared file of `models` on disk, keyed like
+    /// `ScanResult.sharedBlobRefCounts`. `Int.max` when that can't be established.
+    ///
+    /// `ollamaRefCounts` says how many models use each Ollama blob, by models folder and then by blob name.
+    static func holderCounts(for models: [LocalModel], ollamaRefCounts: [String: [String: Int]]) -> [String: Int] {
+        var counts: [String: Int] = [:]
+        var countedPaths: Set<Data> = [] // In UTF-8, as in `computeBatchReclaimableBytes`.
+        for model in models {
+            for file in model.files where model.mayShare(file) {
+                guard let path = file.absolutePath, let key = file.sharedBlobKey,
+                      countedPaths.insert(Data(path.utf8)).inserted else { continue }
+                guard counts[key] != .max, let info = try? fileStatus(path, followLinks: false) else {
+                    counts[key] = .max
+                    continue
+                }
+                // Every name of the file holds it, except that a name in a shared store stands for the models that use it
+                // there.
+                let names = Int(info.st_nlink)
+                var holders = names
+                if model.isInSharedStore(file) {
+                    let url = URL(fileURLWithPath: path)
+                    holders = model.providerId == .huggingFace
+                        ? HuggingFaceSharedBlobStore.holderCount(of: url)
+                        : names - 1 + (ollamaRefCounts[model.rootPath]?[url.lastPathComponent] ?? 1)
+                }
+                counts[key] = holders == .max ? .max : (counts[key] ?? names) + holders - names
+            }
+        }
+
+        // `computeBatchReclaimableBytes` counts unlisted names as they were in the scan, so make up for those that are gone.
+        for (key, names) in models.flatMap(\.unlistedHardLinks) {
+            for name in names where countedPaths.insert(Data(name.utf8)).inserted {
+                guard let count = counts[key], count != .max,
+                      PathHelpers.hardLinkID(ofFileAt: URL(fileURLWithPath: name)) != key else { continue }
+                counts[key] = count + 1
+            }
+        }
+        return counts
+    }
+
     /// Computes exact reclaimable bytes for a batch of selected models (crucial when several Ollama tags or
-    /// Hugging Face repos share blobs). Hugging Face shared blobs in `keptBlobPaths` stay whatever their reference count.
+    /// Hugging Face repos share blobs, or when folders hold hard links to the same file). Files in `keptBlobPaths` stay
+    /// whatever their reference count.
     public static func computeBatchReclaimableBytes(
         selected: [LocalModel],
         sharedBlobRefCounts: [String: Int],
@@ -374,43 +409,40 @@ public final class ProviderRegistry: Sendable {
         var reclaimable: Int64 = 0
         var stillShared: Int64 = 0
 
-        // Count how many selected models reference each blob (keyed like `ScanResult.sharedBlobRefCounts`)
-        var selectedBlobUses: [String: Int] = [:]
+        // What holds each shared file in the selection (keyed like `ScanResult.sharedBlobRefCounts`), as paths in UTF-8.
+        // Some volumes can hold two names that are equal as strings but not as bytes.
+        var selectedHolders: [String: Set<Data>] = [:]
         var blobAllocatedSize: [String: Int64] = [:]
+        var ollamaBlobNames: [String: String] = [:]
         var keptBlobs = Set<String>()
 
         for model in selected {
-            if model.providerId == .ollama {
-                for file in model.files {
-                    if file.relativePath.hasPrefix("blobs/") {
-                        let digest = String(file.relativePath.dropFirst("blobs/".count))
-                        blobAllocatedSize[digest] = file.allocatedBytes
-                    } else {
-                        // Manifest file itself is always exclusively owned
-                        reclaimable += file.allocatedBytes
-                    }
+            reclaimable += model.allocatedBytes
+            for file in model.files {
+                guard let path = file.absolutePath, let key = file.sharedBlobKey else { continue }
+                let isKept = keptBlobPaths.contains(path)
+                guard model.mayShare(file) || isKept else { continue }
+                if isKept { keptBlobs.insert(key) }
+                reclaimable -= file.allocatedBytes
+                blobAllocatedSize[key] = max(blobAllocatedSize[key] ?? 0, file.allocatedBytes)
+                if model.isInSharedStore(file) {
+                    // The model's own link to the file. Its name in the store goes with the last model that uses it.
+                    selectedHolders[key, default: []].insert(Data((model.fullPath + "/" + file.relativePath).utf8))
+                    if model.providerId == .ollama { ollamaBlobNames[key] = URL(fileURLWithPath: path).lastPathComponent }
+                } else {
+                    // By path, because folders that overlap can list one name in two models.
+                    selectedHolders[key, default: []].insert(Data(path.utf8))
                 }
-                for digest in Set(model.ollamaBlobDigests) {
-                    selectedBlobUses[digest, default: 0] += 1
-                }
-            } else {
-                reclaimable += model.allocatedBytes
-                for file in model.files {
-                    guard let path = file.absolutePath, let key = file.sharedBlobKey else { continue }
-                    let isKept = keptBlobPaths.contains(path)
-                    guard file.isSharedBlob || isKept else { continue }
-                    if isKept { keptBlobs.insert(key) }
-                    reclaimable -= file.allocatedBytes
-                    blobAllocatedSize[key] = max(blobAllocatedSize[key] ?? 0, file.allocatedBytes)
-                    selectedBlobUses[key, default: 0] += 1
-                }
+            }
+            for (key, names) in model.unlistedHardLinks {
+                selectedHolders[key, default: []].formUnion(names.map { Data($0.utf8) })
             }
         }
 
-        for (digest, usedBySelection) in selectedBlobUses {
-            let totalRefs = sharedBlobRefCounts[digest] ?? usedBySelection
-            let size = blobAllocatedSize[digest] ?? 0
-            if usedBySelection >= totalRefs && !keptBlobs.contains(digest) {
+        for (key, holders) in selectedHolders {
+            let totalRefs = sharedBlobRefCounts[key] ?? ollamaBlobNames[key].flatMap { sharedBlobRefCounts[$0] } ?? holders.count
+            let size = blobAllocatedSize[key] ?? 0
+            if holders.count >= totalRefs && !keptBlobs.contains(key) {
                 reclaimable += size
             } else {
                 stillShared += size

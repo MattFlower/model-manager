@@ -69,7 +69,9 @@ struct SharedBlobStoreTests {
 
         var storeBlobExists: Bool { FileManager.default.fileExists(atPath: storeBlob.path) }
 
-        func scan() async -> ScanResult { await registry.scanAll(env: sandbox.environment()) }
+        func scan(customFolders: [String] = []) async -> ScanResult {
+            await registry.scanAll(env: sandbox.environment(), customFolders: customFolders)
+        }
 
         /// Adds a repo blob link and lists it in the stored file's `.refs`, as `huggingface_hub` does.
         func addLink(_ path: String, to target: String) throws {
@@ -430,6 +432,37 @@ struct SharedBlobStoreTests {
         #expect(remaining("org/A", "org/B") == blobBytes)
         #expect(remaining("org/A", "org/B", "org/C") == blobBytes)
         #expect(remaining("org/A", "org/B", "org/C", "org/D") == 0)
+    }
+
+    @Test("Weights hard-linked into a custom folder are counted once, and reclaimable only with both models", arguments: [false, true])
+    func batchWithHardLinkInCustomFolder(removeCustomFirst: Bool) async throws {
+        let fixture = try Fixture(repos: ["Solo"])
+        defer { fixture.sandbox.cleanup() }
+        let blobBytes = PathHelpers.fileAttributes(at: fixture.storeBlob).allocated
+        let before = await fixture.scan()
+        let folder = fixture.sandbox.homeURL.appendingPathComponent("my-models")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try FileManager.default.linkItem(at: fixture.storeBlob, to: folder.appendingPathComponent("weights.gguf"))
+
+        let scan = await fixture.scan(customFolders: [folder.path])
+        try #require(scan.models.count == 2)
+        #expect(scan.totalLocalAllocatedBytes == before.totalLocalAllocatedBytes)
+        for model in scan.models {
+            let one = ProviderRegistry.computeBatchReclaimableBytes(selected: [model], sharedBlobRefCounts: scan.sharedBlobRefCounts)
+            #expect(one.remainingSharedBytes == blobBytes)
+            #expect(one.reclaimableBytes == model.reclaimableBytes)
+            #expect(model.sharedBytes == blobBytes)
+        }
+        let both = ProviderRegistry.computeBatchReclaimableBytes(selected: scan.models, sharedBlobRefCounts: scan.sharedBlobRefCounts)
+        #expect(both.remainingSharedBytes == 0)
+        #expect(both.reclaimableBytes == scan.totalLocalAllocatedBytes)
+
+        // Whichever goes last frees the weights, although the scan was made while both were there.
+        let custom = try #require(scan.models.first { $0.providerId == .custom })
+        let repo = try #require(scan.models.first { $0.providerId == .huggingFace })
+        let inOrder = removeCustomFirst ? [custom, repo] : [repo, custom]
+        #expect(try await fixture.freeLocalCopy(of: inOrder[0]) == inOrder[0].reclaimableBytes)
+        #expect(try await fixture.freeLocalCopy(of: inOrder[1]) == inOrder[1].reclaimableBytes + blobBytes)
     }
 
     @Test("A second name that scans leave out doesn't make a repo's own file shared")

@@ -95,29 +95,17 @@ public struct OllamaProvider: ModelProvider {
             var files: [ModelFileRecord] = []
             var totalBytes: Int64 = 0
             var allocatedBytes: Int64 = 0
-            var reclaimableBytes: Int64 = 0
-            var sharedBytes: Int64 = 0
             var latestMod: Date?
             var latestAcc: Date?
             var missingBlob = false
 
             // Manifest file itself
-            let mAttrs = PathHelpers.fileAttributes(at: item.manifestURL)
-            files.append(ModelFileRecord(
-                relativePath: item.manifestRelToRoot,
-                absolutePath: item.manifestURL.path,
-                sizeBytes: mAttrs.size,
-                allocatedBytes: mAttrs.allocated,
-                sha256: nil,
-                modifiedAt: mAttrs.modified,
-                accessedAt: mAttrs.accessed,
-                isSharedBlob: false
-            ))
-            totalBytes += mAttrs.size
-            allocatedBytes += mAttrs.allocated
-            reclaimableBytes += mAttrs.allocated
-            latestMod = mAttrs.modified
-            latestAcc = mAttrs.accessed
+            let manifest = PathHelpers.fileRecord(at: item.manifestURL, relativePath: item.manifestRelToRoot)
+            files.append(manifest)
+            totalBytes += manifest.sizeBytes
+            allocatedBytes += manifest.allocatedBytes
+            latestMod = manifest.modifiedAt
+            latestAcc = manifest.accessedAt
 
             // Referenced blobs
             for blobName in item.digests {
@@ -128,7 +116,7 @@ public struct OllamaProvider: ModelProvider {
                 }
                 let bAttrs = PathHelpers.fileAttributes(at: blobURL)
                 let refCount = globalBlobRefCounts[blobName] ?? 1
-                let isShared = refCount > 1
+                let hardLinkID = PathHelpers.hardLinkID(ofFileAt: blobURL)
                 let expectedSHA = blobName.hasPrefix("sha256-") ? String(blobName.dropFirst("sha256-".count)) : nil
 
                 files.append(ModelFileRecord(
@@ -139,16 +127,12 @@ public struct OllamaProvider: ModelProvider {
                     sha256: expectedSHA,
                     modifiedAt: bAttrs.modified,
                     accessedAt: bAttrs.accessed,
-                    isSharedBlob: isShared
+                    isSharedBlob: refCount > 1 || hardLinkID != nil,
+                    hardLinkID: hardLinkID
                 ))
 
                 totalBytes += bAttrs.size
                 allocatedBytes += bAttrs.allocated
-                if isShared {
-                    sharedBytes += bAttrs.allocated
-                } else {
-                    reclaimableBytes += bAttrs.allocated
-                }
                 if let m = bAttrs.modified, (latestMod == nil || m > latestMod!) { latestMod = m }
                 if let a = bAttrs.accessed, (latestAcc == nil || a > latestAcc!) { latestAcc = a }
             }
@@ -170,8 +154,6 @@ public struct OllamaProvider: ModelProvider {
                 fullPath: item.manifestURL.path,
                 totalBytes: totalBytes,
                 allocatedBytes: allocatedBytes,
-                reclaimableBytes: reclaimableBytes,
-                sharedBytes: sharedBytes,
                 fileCount: files.count,
                 files: files,
                 symlinks: [],
