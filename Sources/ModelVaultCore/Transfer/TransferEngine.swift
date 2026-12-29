@@ -852,13 +852,17 @@ public actor TransferEngine {
         let walk = try PathHelpers.walkDirectory(rootURL: url)
         let files = walk.files.filter { $0.sizeBytes > 0 }.map(\.relativePath)
         let links = walk.symlinks.map(\.linkPath).filter { FileManager.default.fileExists(atPath: url.path + "/" + $0) }
-        let archivedPaths = archive.files.map(\.relativePath) + archive.symlinks.map(\.linkPath)
+        // An edited manifest can have paths such as `./<name>`.
+        let archivedPaths = (archive.files.map(\.relativePath) + archive.symlinks.map(\.linkPath))
+            .map { PathHelpers.componentsResolvedByName($0).joined(separator: "/") }
         let unarchived = Set(files + links).subtracting(archivedPaths)
             // An unfinished download can also be a folder, such as Safari's `.download`.
             .filter { path in !PathHelpers.components(path).contains { PathHelpers.isIncompleteFile(name: String($0)) } }
         guard !unarchived.isEmpty else { return [] }
-        // On a volume that ignores case, an archived path that differs only in case is the same file.
-        let spellings = Dictionary(grouping: archivedPaths, by: VaultStore.ignoringCase)
+        // On a volume that ignores case, an archived path that differs only in case is the same file. If the folder lists both
+        // paths, they are two names, even if those are hard links to one file.
+        let listedPaths = Set(walk.files.map(\.relativePath) + walk.symlinks.map(\.linkPath))
+        let spellings = Dictionary(grouping: archivedPaths.filter { !listedPaths.contains($0) }, by: VaultStore.ignoringCase)
         return unarchived.filter { path in
             itemIdentities(of: spellings[VaultStore.ignoringCase(path)] ?? [], in: url)
                 .isDisjoint(with: itemIdentities(of: [path], in: url))

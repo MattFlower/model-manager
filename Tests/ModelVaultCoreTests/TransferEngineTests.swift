@@ -2274,7 +2274,26 @@ struct TransferEngineTests {
         if ignoresCase {
             _ = try await engine.restore(manifest: archive, options: options)
             #expect(try fm.contentsOfDirectory(atPath: folder.path) == ["model.safetensors"])
+        } else {
+            // Two names of one file, and the archive has only one of them.
+            try fm.linkItem(atPath: folder.path + "/Model.safetensors", toPath: folder.path + "/model.safetensors")
+            #expect(await engine.preflightRestore(manifests: [archive], options: options).hasBlockingIssues)
         }
+    }
+
+    @Test("Restoring isn't blocked if the archive's manifest spells a path in a roundabout way (MM-80)", arguments: ["./", ".//", "sub/../"])
+    func restoreWithRoundaboutPath(prefix: String) async throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        let (engine, saved, _) = try await archivedModelWithLocalCopy(in: sandbox, weights: Data(repeating: 0x35, count: 4096))
+        let archive = ArchiveManifest(
+            archiveId: saved.archiveId, providerId: saved.providerId, displayName: saved.displayName, metadata: saved.metadata,
+            originalRoot: saved.originalRoot, originalRelativePath: saved.originalRelativePath,
+            archiveFolderRelativePath: saved.archiveFolderRelativePath, archivedAt: saved.archivedAt, totalBytes: saved.totalBytes,
+            files: saved.files.map { ModelFileRecord(relativePath: prefix + $0.relativePath, sizeBytes: $0.sizeBytes, sha256: $0.sha256) }
+        )
+        let report = await engine.preflightRestore(manifests: [archive], options: testOptions(home: sandbox.homeURL))
+        #expect(report.warnings.map(\.title) == ["Local copy already exists for A"])
     }
 
     @Test("Restoring keeps the local copy if a file that the archive lacks appears in it meanwhile (MM-80)")
