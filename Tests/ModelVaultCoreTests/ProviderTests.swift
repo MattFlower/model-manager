@@ -192,6 +192,224 @@ struct ProviderTests {
         #expect(scan.models.map(\.relativePath) == ["org/A"])
     }
 
+    @Test("Moving folders or files inside a scan location and leaving links doesn't change their models (MM-58)")
+    func linkedItemsInsideLocations() async throws {
+        let sandbox = try SyntheticSandbox(in: PathHelpers.canonicalFolder(FileManager.default.temporaryDirectory))
+        defer { sandbox.cleanup() }
+        let weights = Data(repeating: 0x21, count: 16 * 1024)
+
+        try sandbox.createHuggingFaceModel(org: "meta-llama", repo: "Llama-3.3-8B-Instruct")
+        // Metadata-only HF stub behind a link (should still be listed when stubs are included).
+        try sandbox.writeFile(".cache/huggingface/hub/models--mlx-community--Linked-Stub/refs/main", data: Data("rev1\n".utf8))
+        try sandbox.writeFile(".cache/huggingface/hub/models--mlx-community--Linked-Stub/blobs/cfg", data: Data("{\"model_type\":\"qwen\"}".utf8))
+
+        // ComfyUI: linked category with file + folder, linked single file in another category, linked model folder in another.
+        try sandbox.writeFile("Documents/ComfyUI/models/checkpoints/flux.safetensors", data: weights)
+        try sandbox.writeFile("Documents/ComfyUI/models/checkpoints/Florence2/model.safetensors", data: weights)
+        try sandbox.writeFile("Documents/ComfyUI/models/loras/style.safetensors", data: weights)
+        try sandbox.writeFile("Documents/ComfyUI/models/vae/LinkedVAE/vae.safetensors", data: weights)
+
+        // Custom folder: linked model folder, linked org folder (with real model + linked model), linked single .gguf file.
+        try sandbox.writeFile("my-models/LinkedModel/model.safetensors", data: weights)
+        try sandbox.writeFile("my-models/org/RealInsideLinkedOrg/model.safetensors", data: weights)
+        try sandbox.writeFile("my-models/org/LinkedInsideLinkedOrg/model.safetensors", data: weights)
+        try sandbox.writeFile("my-models/single.gguf", data: weights)
+
+        func scan() async -> [String: LocalModel] {
+            let result = await ProviderRegistry().scanAll(env: sandbox.environment(), customFolders: ["~/my-models"])
+            return Dictionary(uniqueKeysWithValues: result.models.map { ($0.id, $0) })
+        }
+        let before = await scan()
+        try #require(before.count == 10)
+
+        // Move org first, then move a model inside the linked org elsewhere so we test a linked model inside a linked org.
+        let movedOrg = try sandbox.moveAndLink("my-models/org")
+        let nestedLink = movedOrg.appendingPathComponent("LinkedInsideLinkedOrg")
+        let nestedTarget = sandbox.homeURL.appendingPathComponent("elsewhere2/LinkedInsideLinkedOrg")
+        try FileManager.default.createDirectory(at: nestedTarget.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try FileManager.default.moveItem(at: nestedLink, to: nestedTarget)
+        try FileManager.default.createSymbolicLink(at: nestedLink, withDestinationURL: nestedTarget)
+        for item in [
+            ".cache/huggingface/hub/models--meta-llama--Llama-3.3-8B-Instruct",
+            ".cache/huggingface/hub/models--mlx-community--Linked-Stub",
+            "Documents/ComfyUI/models/checkpoints",
+            "Documents/ComfyUI/models/loras/style.safetensors",
+            "Documents/ComfyUI/models/vae/LinkedVAE",
+            "my-models/LinkedModel",
+            "my-models/single.gguf",
+        ] {
+            try sandbox.moveAndLink(item)
+        }
+
+        let after = await scan()
+        #expect(Set(after.keys) == Set(before.keys))
+        for (id, model) in after {
+            let original = try #require(before[id])
+            #expect(model.displayName == original.displayName)
+            #expect(model.relativePath == original.relativePath)
+            #expect(model.files.map(\.relativePath) == original.files.map(\.relativePath))
+            #expect(model.symlinks == original.symlinks)
+            #expect(model.totalBytes == original.totalBytes)
+            #expect(model.allocatedBytes == original.allocatedBytes)
+            #expect(model.isMetadataStub == original.isMetadataStub)
+            #expect(model.totalBytes > 0)
+        }
+        #expect(after.values.first { $0.displayName == "mlx-community/Linked-Stub" }?.isMetadataStub == true)
+        #expect(after.values.first { $0.displayName == "meta-llama/Llama-3.3-8B-Instruct" }?.isMetadataStub == false)
+    }
+
+    @Test("Relative links, broken links, and link loops inside a scan location are handled cleanly (MM-58)")
+    func relativeBrokenAndLoopLinksInsideLocations() async throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        let fm = FileManager.default
+        let weights = Data(repeating: 0x21, count: 8 * 1024)
+
+        try sandbox.writeFile("targets/RelModel/model.safetensors", data: weights)
+        try sandbox.writeFile("targets/rel-single.gguf", data: weights)
+        try sandbox.writeFile("targets/checkpoints/rel.safetensors", data: weights)
+        try sandbox.writeFile("my-models/org/Good/model.safetensors", data: weights)
+        try fm.createDirectory(at: sandbox.homeURL.appendingPathComponent("Documents/ComfyUI/models"), withIntermediateDirectories: true)
+        try fm.createDirectory(at: sandbox.homeURL.appendingPathComponent(".cache/huggingface/hub"), withIntermediateDirectories: true)
+
+        // Relative working links
+        try fm.createSymbolicLink(
+            atPath: sandbox.homeURL.appendingPathComponent("my-models/RelModel").path,
+            withDestinationPath: "../targets/RelModel"
+        )
+        try fm.createSymbolicLink(
+            atPath: sandbox.homeURL.appendingPathComponent("my-models/rel-single.gguf").path,
+            withDestinationPath: "../targets/rel-single.gguf"
+        )
+        try fm.createSymbolicLink(
+            atPath: sandbox.homeURL.appendingPathComponent("Documents/ComfyUI/models/checkpoints").path,
+            withDestinationPath: "../../../targets/checkpoints"
+        )
+
+        // Broken links (missing folder, missing file, and broken file inside an org folder)
+        try fm.createSymbolicLink(
+            atPath: sandbox.homeURL.appendingPathComponent("my-models/BrokenFolder").path,
+            withDestinationPath: "../targets/does-not-exist"
+        )
+        try fm.createSymbolicLink(
+            atPath: sandbox.homeURL.appendingPathComponent("my-models/broken.gguf").path,
+            withDestinationPath: "../targets/does-not-exist.gguf"
+        )
+        try fm.createSymbolicLink(
+            atPath: sandbox.homeURL.appendingPathComponent("my-models/org/broken.gguf").path,
+            withDestinationPath: "../../targets/does-not-exist.gguf"
+        )
+        try fm.createSymbolicLink(
+            atPath: sandbox.homeURL.appendingPathComponent("Documents/ComfyUI/models/loras").path,
+            withDestinationPath: "../../../targets/missing-loras"
+        )
+        try fm.createSymbolicLink(
+            atPath: sandbox.homeURL.appendingPathComponent(".cache/huggingface/hub/models--org--Broken").path,
+            withDestinationPath: "../../../targets/missing-hf"
+        )
+
+        // Loops back to ancestor folders
+        try fm.createSymbolicLink(
+            atPath: sandbox.homeURL.appendingPathComponent("my-models/loop-self").path,
+            withDestinationPath: "."
+        )
+        try fm.createSymbolicLink(
+            atPath: sandbox.homeURL.appendingPathComponent("my-models/org/loop-up").path,
+            withDestinationPath: ".."
+        )
+        try fm.createSymbolicLink(
+            atPath: sandbox.homeURL.appendingPathComponent("Documents/ComfyUI/models/loop").path,
+            withDestinationPath: "."
+        )
+        try fm.createSymbolicLink(
+            atPath: sandbox.homeURL.appendingPathComponent(".cache/huggingface/hub/models--org--loop").path,
+            withDestinationPath: "."
+        )
+
+        let scan = await ProviderRegistry().scanAll(env: sandbox.environment(), customFolders: ["~/my-models"])
+        #expect(Set(scan.models.map(\.relativePath)) == ["RelModel", "rel-single.gguf", "org/Good", "checkpoints/rel.safetensors"])
+        for model in scan.models {
+            #expect(model.totalBytes == Int64(weights.count))
+        }
+    }
+
+    @Test("A linked single file accounts for hard links and overlapping locations (MM-58)")
+    func linkedSingleFileHardLinksAndOverlap() async throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        let weights = Data(repeating: 0x33, count: 16 * 1024)
+        let real = try sandbox.writeFile("elsewhere/model.gguf", data: weights)
+        let extraHardLink = sandbox.homeURL.appendingPathComponent("elsewhere/hardlink.gguf")
+        try FileManager.default.linkItem(at: real, to: extraHardLink)
+        try FileManager.default.createDirectory(at: sandbox.homeURL.appendingPathComponent("custom-a"), withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: sandbox.homeURL.appendingPathComponent("custom-b"), withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(
+            at: sandbox.homeURL.appendingPathComponent("custom-a/model.gguf"), withDestinationURL: real
+        )
+        try FileManager.default.createSymbolicLink(
+            at: sandbox.homeURL.appendingPathComponent("custom-b/model.gguf"), withDestinationURL: real
+        )
+
+        let scan = await ProviderRegistry().scanAll(env: sandbox.environment(), customFolders: ["~/custom-a", "~/custom-b"])
+        try #require(scan.models.count == 2)
+        let allocated = PathHelpers.fileAttributes(at: real).allocated
+        // Disk usage counts the target file once across both links.
+        #expect(scan.totalLocalAllocatedBytes == allocated)
+        // Because `extraHardLink` exists outside both locations, neither link alone (nor both) reclaims the space.
+        let batch = ProviderRegistry.computeBatchReclaimableBytes(selected: scan.models, sharedBlobRefCounts: scan.sharedBlobRefCounts)
+        #expect(batch.reclaimableBytes == 0)
+        #expect(batch.remainingSharedBytes == allocated)
+    }
+
+    @Test("walkDirectory lists files when given a symlinked folder directly (MM-58)")
+    func walkDirectoryFollowsRootSymlink() throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        let weights = Data(repeating: 0x44, count: 4096)
+        try sandbox.writeFile("Model/weights.safetensors", data: weights)
+        try sandbox.moveAndLink("Model")
+
+        let walk = try PathHelpers.walkDirectory(rootURL: sandbox.homeURL.appendingPathComponent("Model"))
+        #expect(walk.files.map(\.relativePath) == ["weights.safetensors"])
+        #expect(walk.totalBytes == Int64(weights.count))
+    }
+
+    @Test("A model folder with a working symlinked config.json stays one model instead of splitting on a weights subfolder (MM-58)")
+    func linkedConfigKeepsModelWhole() async throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        let sharedConfig = try sandbox.writeFile("shared/config.json", data: Data("{\"model_type\":\"qwen\"}".utf8))
+        try sandbox.writeFile("my-models/Qwen/weights/model.safetensors", data: Data(repeating: 0x11, count: 8 * 1024))
+        try FileManager.default.createSymbolicLink(
+            at: sandbox.homeURL.appendingPathComponent("my-models/Qwen/config.json"),
+            withDestinationURL: sharedConfig
+        )
+
+        let scan = await ProviderRegistry().scanAll(env: sandbox.environment(), customFolders: ["~/my-models"])
+        #expect(scan.models.map(\.relativePath) == ["Qwen"])
+        #expect(scan.models.first?.symlinks.map(\.linkPath) == ["config.json"])
+    }
+
+    @Test("A linked config.json alongside a linked weights subfolder falls back to listing the linked subfolder (MM-58)")
+    func linkedConfigWithLinkedWeightsSubfolder() async throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        let sharedConfig = try sandbox.writeFile("shared/config.json", data: Data("{\"model_type\":\"qwen\"}".utf8))
+        let targetWeights = try sandbox.writeFile("data/qwen-weights/model.safetensors", data: Data(repeating: 0x22, count: 8 * 1024))
+        let qwenDir = sandbox.homeURL.appendingPathComponent("my-models/Qwen")
+        try FileManager.default.createDirectory(at: qwenDir, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: qwenDir.appendingPathComponent("config.json"), withDestinationURL: sharedConfig)
+        try FileManager.default.createSymbolicLink(
+            at: qwenDir.appendingPathComponent("weights"),
+            withDestinationURL: targetWeights.deletingLastPathComponent()
+        )
+
+        let scan = await ProviderRegistry().scanAll(env: sandbox.environment(), customFolders: ["~/my-models"])
+        #expect(scan.models.map(\.relativePath) == ["Qwen/weights"])
+        let model = try #require(scan.models.first)
+        #expect(model.totalBytes == Int64(8 * 1024))
+    }
+
     @Test("A stray scan of a link to a folder finds what is in the folder")
     func linkedStrayFolder() async throws {
         let sandbox = try SyntheticSandbox()

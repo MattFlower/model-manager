@@ -451,16 +451,37 @@ public actor TransferEngine {
         for manifest in manifests {
             let name = MessageText.singleLine(manifest.displayName)
             let destRoot = PathHelpers.expandTilde(manifest.originalRoot, home: options.restoreHomeDirectory)
-            let destPath = URL(fileURLWithPath: destRoot).appendingPathComponent(manifest.originalRelativePath).path
+            let destURL = URL(fileURLWithPath: destRoot, isDirectory: true).appendingPathComponent(manifest.originalRelativePath)
+            let destPath = destURL.path
+            var resolvedDestURL = destURL
+            var throughLeafLink = false
+            if manifest.providerId != .ollama {
+                switch Self.resolveRestoreDestination(for: destURL, isSingleFile: manifest.isSingleFile) {
+                case .resolved(let resolved, let leafLink):
+                    resolvedDestURL = resolved
+                    throughLeafLink = leafLink
+                case .unusableLink(let link, let target, let detail):
+                    warnings.append(Self.unusableRestoreLinkWarning(modelName: manifest.displayName, link: link, target: target, detail: detail))
+                    continue
+                }
+            }
             // An Ollama model's local copy may have its manifest in another place.
-            var localCopyPath = FileManager.default.fileExists(atPath: destPath) ? destPath : nil
+            var localCopyPath = FileManager.default.fileExists(atPath: resolvedDestURL.path) ? destPath : nil
             if manifest.providerId == .ollama, localCopyPath == nil || PathHelpers.isDirectory(at: URL(fileURLWithPath: destPath)) {
                 localCopyPath = OllamaProvider.manifestPaths(ofModelAt: manifest.originalRelativePath, in: destRoot)
                     .map { destRoot + "/" + $0 }.first(where: FileManager.default.fileExists)
             }
             let hasLocalCopy = localCopyPath != nil
-            let unarchived = manifest.unarchivedFiles(inRoot: destRoot)
-            let missingCount = Self.missingFiles(among: unarchived, of: manifest, afterReplacing: destPath).count
+            let aliasPaths = throughLeafLink ? [
+                destPath,
+                PathHelpers.canonicalFolder(destURL.deletingLastPathComponent()).appendingPathComponent(destURL.lastPathComponent).path
+            ] : []
+            let unarchived = throughLeafLink
+                ? manifest.unarchivedFiles(atRepoPath: resolvedDestURL.path, aliasPaths: aliasPaths)
+                : manifest.unarchivedFiles(inRoot: destRoot)
+            let missingCount = Self.missingFiles(
+                among: unarchived, of: manifest, afterReplacing: [destPath, resolvedDestURL.path]
+            ).count
             let wouldReplaceWithIncomplete = hasLocalCopy && missingCount > 0
             if missingCount > 0 {
                 warnings.append(SafetyWarning(
@@ -521,8 +542,9 @@ public actor TransferEngine {
 
             totalTransferBytes += manifestBytesToRestore
 
-            // Resolve nearest existing ancestor of destRoot so space is checked on the ACTUAL destination volume (F7)
-            let probePath = Self.nearestExistingAncestor(of: destRoot) ?? options.restoreHomeDirectory
+            // Resolve nearest existing ancestor of the destination so space is checked on the ACTUAL destination volume (F7)
+            let spaceTarget = manifest.providerId == .ollama ? destRoot : resolvedDestURL.path
+            let probePath = Self.nearestExistingAncestor(of: spaceTarget) ?? options.restoreHomeDirectory
             let volumeKey = VolumeInspector.inspect(path: probePath)?.mountPath ?? probePath
             let existingEntry = bytesRequiredByVolume[volumeKey]
             bytesRequiredByVolume[volumeKey] = (probePath, (existingEntry?.bytes ?? 0) + manifestBytesToRestore)
@@ -530,7 +552,7 @@ public actor TransferEngine {
             dryRun.append(DryRunOperation(
                 verb: "RESTORE+VERIFY",
                 source: manifest.archiveFolderRelativePath,
-                destination: destPath,
+                destination: manifest.providerId == .ollama ? destPath : resolvedDestURL.path,
                 bytes: manifestBytesToRestore,
                 note: "\(manifest.files.count) files, \(manifest.symlinks.count) symlinks to reconstruct"
             ))
@@ -570,25 +592,173 @@ public actor TransferEngine {
         )
     }
 
-    /// The paths of the `unarchived` files of `archive` that won't be there once the local copy at `repoPath` has been
+    private enum RestoreDestination {
+        /// The concrete path where the model will be placed, and whether the final path component itself was a symlink.
+        case resolved(url: URL, throughLeafLink: Bool)
+        /// A symlink along the path (or at the leaf) cannot be restored through.
+        case unusableLink(link: String, target: String, detail: String)
+    }
+
+    private static func unusableRestoreLinkWarning(modelName: String, link: String, target: String, detail: String) -> SafetyWarning {
+        SafetyWarning(
+            severity: .blocking,
+            title: "Can't restore \(MessageText.singleLine(modelName)) through link",
+            detail: "\(MessageText.singleLine(link)) is a link to \(MessageText.singleLine(target)) (\(detail)). Connect the disk or remove the link, then try again."
+        )
+    }
+
+    /// Resolves symlinks along a non-Ollama restore destination so a model whose folder, parent folder, or file is a symlink
+    /// (working or broken after cleanup) is restored where the link leads. Blocks if an intermediate link is broken, if a
+    /// leaf link's target folder can't be found, if links loop or lead to an ancestor folder, or if a single-file model's link
+    /// requires a folder.
+    private static func resolveRestoreDestination(for url: URL, isSingleFile: Bool) -> RestoreDestination {
+        let fm = FileManager.default
+        let allComponents = PathHelpers.components(url.path)
+        guard !allComponents.isEmpty else {
+            return .unusableLink(link: url.path, target: url.path, detail: "cannot restore to the root folder")
+        }
+
+        let parentComponents = Array(allComponents.dropLast())
+        let leafName = String(allComponents.last!)
+        var location = URL(fileURLWithPath: "/")
+
+        for (index, part) in parentComponents.enumerated() {
+            if part == "." { continue }
+            if part == ".." {
+                location.deleteLastPathComponent()
+                continue
+            }
+            let next = location.appendingPathComponent(String(part))
+            let entry: stat
+            do {
+                entry = try fileStatus(next.path, followLinks: false)
+            } catch let error as POSIXError where error.code == .ENOENT {
+                var remaining = location
+                for rest in parentComponents[index...] {
+                    remaining.appendPathComponent(String(rest))
+                }
+                remaining.appendPathComponent(leafName)
+                return .resolved(url: remaining, throughLeafLink: false)
+            } catch {
+                var remaining = location
+                for rest in parentComponents[index...] {
+                    remaining.appendPathComponent(String(rest))
+                }
+                remaining.appendPathComponent(leafName)
+                return .resolved(url: remaining, throughLeafLink: false)
+            }
+
+            if entry.st_mode & S_IFMT == S_IFLNK {
+                let target = (try? fm.destinationOfSymbolicLink(atPath: next.path)) ?? ""
+                if let resolved = try? fileStatus(next.path, followLinks: true), resolved.st_mode & S_IFMT == S_IFDIR {
+                    location = PathHelpers.canonicalFolder(next)
+                } else {
+                    return .unusableLink(link: next.path, target: target, detail: "the folder it leads to can't be found")
+                }
+            } else if entry.st_mode & S_IFMT == S_IFDIR {
+                location = next
+            } else {
+                var remaining = location
+                for rest in parentComponents[index...] {
+                    remaining.appendPathComponent(String(rest))
+                }
+                remaining.appendPathComponent(leafName)
+                return .resolved(url: remaining, throughLeafLink: false)
+            }
+        }
+
+        var currentParent = location
+        var current = currentParent.appendingPathComponent(leafName)
+        guard let leafStat = try? fileStatus(current.path, followLinks: false), leafStat.st_mode & S_IFMT == S_IFLNK else {
+            return .resolved(url: current, throughLeafLink: false)
+        }
+
+        // Collect all ancestor directories so a link can never point to a folder above itself (e.g. `..` or `/`).
+        var ancestorIdentities: Set<FileIdentity> = []
+        var ancestor = currentParent
+        while let info = try? fileStatus(ancestor.path, followLinks: true) {
+            guard ancestorIdentities.insert(FileIdentity(info)).inserted else { break }
+            ancestor.deleteLastPathComponent()
+        }
+
+        let firstLinkPath = current.path
+        let firstTarget = (try? fm.destinationOfSymbolicLink(atPath: current.path)) ?? ""
+        var requiresDirectory = false
+        var linksFollowed = 0
+
+        while let info = try? fileStatus(current.path, followLinks: false), info.st_mode & S_IFMT == S_IFLNK {
+            linksFollowed += 1
+            if linksFollowed > Int(MAXSYMLINKS) {
+                return .unusableLink(link: firstLinkPath, target: firstTarget, detail: "too many links")
+            }
+            guard let target = try? fm.destinationOfSymbolicLink(atPath: current.path) else {
+                return .unusableLink(link: firstLinkPath, target: firstTarget, detail: "the link can't be read")
+            }
+            if target.unicodeScalars.last == "/" {
+                requiresDirectory = true
+            }
+            if isSingleFile && requiresDirectory {
+                return .unusableLink(link: firstLinkPath, target: firstTarget, detail: "the link ends with a slash, so it can only lead to a folder")
+            }
+
+            var trimmedScalars = target.unicodeScalars[...]
+            while trimmedScalars.last == "/" {
+                trimmedScalars = trimmedScalars.dropLast()
+            }
+            let trimmedTarget = String(trimmedScalars)
+            let targetParts = PathHelpers.components(trimmedTarget)
+            guard !trimmedTarget.isEmpty, let targetLeaf = targetParts.last, targetLeaf != ".", targetLeaf != ".." else {
+                return .unusableLink(link: firstLinkPath, target: firstTarget, detail: "the link doesn't name a file or folder that can be replaced")
+            }
+
+            let targetParentParts = targetParts.dropLast()
+            let parentBase = PathHelpers.isAbsolute(target) ? URL(fileURLWithPath: "/") : currentParent
+            let parentPath: String
+            if targetParentParts.isEmpty {
+                parentPath = parentBase.path
+            } else {
+                let prefix = parentBase.path == "/" ? "" : parentBase.path
+                parentPath = prefix + "/" + targetParentParts.joined(separator: "/")
+            }
+
+            guard let parentInfo = try? fileStatus(parentPath, followLinks: true),
+                  parentInfo.st_mode & S_IFMT == S_IFDIR else {
+                return .unusableLink(link: firstLinkPath, target: firstTarget, detail: "its folder can't be found")
+            }
+            currentParent = PathHelpers.canonicalFolder(URL(fileURLWithPath: parentPath))
+            current = currentParent.appendingPathComponent(String(targetLeaf))
+        }
+
+        if let resolvedInfo = try? fileStatus(current.path, followLinks: false) {
+            if ancestorIdentities.contains(FileIdentity(resolvedInfo)) {
+                return .unusableLink(link: firstLinkPath, target: firstTarget, detail: "it leads to a folder above the link")
+            }
+            if isSingleFile && resolvedInfo.st_mode & S_IFMT == S_IFDIR {
+                return .unusableLink(link: firstLinkPath, target: firstTarget, detail: "it leads to a folder instead of a file")
+            }
+        }
+        return .resolved(url: current, throughLeafLink: true)
+    }
+
+    /// The paths of the `unarchived` files of `archive` that won't be there once the local copy at `repoPaths` has been
     /// replaced.
     private static func missingFiles(
-        among unarchived: [(link: SymlinkRecord, path: String)], of archive: ArchiveManifest, afterReplacing repoPath: String
+        among unarchived: [(link: SymlinkRecord, path: String)], of archive: ArchiveManifest, afterReplacing repoPaths: [String]
     ) -> [String] {
         unarchived.filter { link, path in
             // A link that ends in a slash or "/." works only if it leads to a folder, but `path` leaves that ending out. If the
             // link may lead somewhere else than `path`, what is at `path` doesn't matter.
             let endsLikeFolder = link.target.unicodeScalars.last == "/" || PathHelpers.components(link.target).last == "."
             let needsFolder = endsLikeFolder && archive.leadsWhereItsNameSays(link)
-            return !willWork(link, leadingTo: needsFolder ? path + "/" : path, afterReplacing: repoPath)
+            return !willWork(link, leadingTo: needsFolder ? path + "/" : path, afterReplacing: repoPaths)
         }.map(\.path)
     }
 
-    /// Whether an archived link will work once the local copy at `repoPath` has been replaced. It must lead to a file
+    /// Whether an archived link will work once the local copy at `repoPaths` has been replaced. It must lead to a file
     /// without going through that copy. A link that isn't in `blobs/` may also lead to a folder, such as a whole
     /// snapshot, if every entry in it leads to such a file.
-    private static func willWork(_ link: SymlinkRecord, leadingTo path: String, afterReplacing repoPath: String) -> Bool {
-        guard let target = resolve(path, avoiding: repoPath) else { return false }
+    private static func willWork(_ link: SymlinkRecord, leadingTo path: String, afterReplacing repoPaths: [String]) -> Bool {
+        guard let target = resolve(path, avoiding: repoPaths) else { return false }
         guard PathHelpers.isDirectory(at: target) else { return true }
         let isBlobLink = URL(fileURLWithPath: "/" + link.linkPath).standardizedFileURL.path.hasPrefix("/blobs/")
         guard !isBlobLink,
@@ -598,22 +768,25 @@ public actor TransferEngine {
         // Entries of real folders are listed too. A linked folder's are not, so that counts as not working.
         let leaves = entries.filter { PathHelpers.isSymlink(at: $0) || !PathHelpers.isDirectory(at: $0) }
         return !leaves.isEmpty && leaves.allSatisfy { leaf in
-            guard let file = resolve(leaf.path, avoiding: repoPath) else { return false }
+            guard let file = resolve(leaf.path, avoiding: repoPaths) else { return false }
             return !PathHelpers.isDirectory(at: file)
         }
     }
 
-    /// Where `path` leads after following every link, or nil if that's nowhere or the way there goes through `avoided`.
-    private static func resolve(_ path: String, avoiding avoided: String) -> URL? {
+    /// Where `path` leads after following every link, or nil if that's nowhere or the way there goes through any of `avoidedPaths`.
+    private static func resolve(_ path: String, avoiding avoidedPaths: [String]) -> URL? {
         let fm = FileManager.default
         func identity(_ url: URL) -> [Int]? {
             guard let attributes = try? fm.attributesOfItem(atPath: url.path) else { return nil }
             return [attributes[.systemNumber] as? Int ?? 0, attributes[.systemFileNumber] as? Int ?? 0]
         }
         // A link can have hard links elsewhere, which are the same item, so the folder it's in counts too.
-        let avoidedURL = URL(fileURLWithPath: avoided)
-        let avoidedItem = identity(avoidedURL)
-        let avoidedParent = identity(avoidedURL.deletingLastPathComponent().resolvingSymlinksInPath())
+        let avoidedEntries: [(item: [Int], parent: [Int])] = avoidedPaths.compactMap { avoided in
+            let avoidedURL = URL(fileURLWithPath: avoided)
+            guard let item = identity(avoidedURL),
+                  let parent = identity(avoidedURL.deletingLastPathComponent().resolvingSymlinksInPath()) else { return nil }
+            return (item, parent)
+        }
         // The parts of a path, last one first. A slash at the end means the same as "/.": only a folder can be there.
         func parts(_ path: String) -> [Substring] {
             PathHelpers.components(path.unicodeScalars.last == "/" ? path + "." : path).reversed()
@@ -627,7 +800,9 @@ public actor TransferEngine {
             if part == "." { continue }
             if part == ".." { location.deleteLastPathComponent(); continue }
             let next = location.appendingPathComponent(String(part))
-            guard let item = identity(next), item != avoidedItem || identity(location) != avoidedParent else { return nil }
+            guard let item = identity(next),
+                  let locationId = identity(location),
+                  !avoidedEntries.contains(where: { $0.item == item && $0.parent == locationId }) else { return nil }
             guard PathHelpers.isSymlink(at: next) else {
                 location = next
                 continue
@@ -1319,10 +1494,28 @@ public actor TransferEngine {
             let expandedRoot = PathHelpers.expandTilde(manifest.originalRoot, home: options.restoreHomeDirectory)
             let destRootURL = URL(fileURLWithPath: expandedRoot, isDirectory: true)
             let finalDestURL = destRootURL.appendingPathComponent(manifest.originalRelativePath)
-            try fm.createDirectory(at: destRootURL, withIntermediateDirectories: true)
+            var resolvedDestURL = finalDestURL
+            var throughLeafLink = false
+            let stageParentURL: URL
+            if manifest.providerId == .ollama {
+                try fm.createDirectory(at: destRootURL, withIntermediateDirectories: true)
+                stageParentURL = destRootURL
+            } else {
+                switch Self.resolveRestoreDestination(for: finalDestURL, isSingleFile: manifest.isSingleFile) {
+                case .resolved(let resolved, let leafLink):
+                    resolvedDestURL = resolved
+                    throughLeafLink = leafLink
+                case .unusableLink(let link, let target, let detail):
+                    throw TransferError.preFlightBlocked([
+                        Self.unusableRestoreLinkWarning(modelName: manifest.displayName, link: link, target: target, detail: detail)
+                    ])
+                }
+                stageParentURL = resolvedDestURL.deletingLastPathComponent()
+                try fm.createDirectory(at: stageParentURL, withIntermediateDirectories: true)
+            }
 
-            // Stage on the SAME local APFS volume so final rename is atomic and instant
-            let localStageDir = destRootURL.appendingPathComponent(".modelvault-restore-\(jobId)", isDirectory: true)
+            // Stage on the SAME local volume as the final target so final rename is atomic and instant
+            let localStageDir = stageParentURL.appendingPathComponent(".modelvault-restore-\(jobId)", isDirectory: true)
             try fm.createDirectory(at: localStageDir, withIntermediateDirectories: true)
             defer { try? fm.removeItem(at: localStageDir) }
 
@@ -1459,35 +1652,44 @@ public actor TransferEngine {
 
                 // Atomic move into final destination
                 emit(phase: .committing, completedFiles: manifest.files.count, bytesProcessed: bytesSoFar, message: "Placing restored model into original location")
-                try fm.createDirectory(at: finalDestURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try fm.createDirectory(at: resolvedDestURL.deletingLastPathComponent(), withIntermediateDirectories: true)
 
                 if manifest.isSingleFile, let singleFile = manifest.files.first {
                     let stagedSingle = localStageDir.appendingPathComponent(singleFile.relativePath)
-                    if fm.fileExists(atPath: finalDestURL.path) {
-                        _ = try fm.replaceItemAt(finalDestURL, withItemAt: stagedSingle)
+                    if fm.fileExists(atPath: resolvedDestURL.path) {
+                        _ = try fm.replaceItemAt(resolvedDestURL, withItemAt: stagedSingle)
                     } else {
-                        try fm.moveItem(at: stagedSingle, to: finalDestURL)
+                        try fm.moveItem(at: stagedSingle, to: resolvedDestURL)
                     }
                 } else {
+                    let repoEntryURL = PathHelpers.canonicalFolder(destRootURL).appendingPathComponent(manifest.originalRelativePath)
                     var displacedBlobs: Set<URL> = []
-                    if fm.fileExists(atPath: finalDestURL.path) {
+                    if fm.fileExists(atPath: resolvedDestURL.path) {
                         if manifest.providerId == .huggingFace {
-                            let replaced = try HuggingFaceSharedBlobStore.walkRepo(at: finalDestURL)
+                            let replaced = try HuggingFaceSharedBlobStore.walkRepo(at: repoEntryURL, targetURL: resolvedDestURL)
                             displacedBlobs = HuggingFaceSharedBlobStore.storeBlobsUsedOnly(
-                                byRepoAt: finalDestURL, files: replaced.files, archives: vault.loadEveryManifest
+                                byRepoAt: repoEntryURL, files: replaced.files, archives: vault.loadEveryManifest
                             )
                         }
                         // Pre-flight checked this too, but a linked file may have been deleted since. Keep this check right
                         // before the removal, after anything slow.
-                        let unarchived = manifest.unarchivedFiles(inRoot: expandedRoot)
-                        if let missing = Self.missingFiles(among: unarchived, of: manifest, afterReplacing: finalDestURL.path).first {
+                        let aliasPaths = throughLeafLink ? [
+                            finalDestURL.path,
+                            PathHelpers.canonicalFolder(finalDestURL.deletingLastPathComponent()).appendingPathComponent(finalDestURL.lastPathComponent).path
+                        ] : []
+                        let unarchived = throughLeafLink
+                            ? manifest.unarchivedFiles(atRepoPath: resolvedDestURL.path, aliasPaths: aliasPaths)
+                            : manifest.unarchivedFiles(inRoot: expandedRoot)
+                        if let missing = Self.missingFiles(
+                            among: unarchived, of: manifest, afterReplacing: [finalDestURL.path, resolvedDestURL.path]
+                        ).first {
                             throw TransferError.linkedFileMissing(model: manifest.displayName, path: missing)
                         }
-                        try fm.removeItem(at: finalDestURL)
+                        try fm.removeItem(at: resolvedDestURL)
                     }
-                    try fm.moveItem(at: localStageDir, to: finalDestURL)
+                    try fm.moveItem(at: localStageDir, to: resolvedDestURL)
                     // The restored repo holds its own blobs, so shared ones the old copy linked to may now be unused.
-                    _ = removeUnreferencedSharedBlobs(displacedBlobs, ofRepoAt: finalDestURL, mode: .deleteImmediatelyAfterVerify)
+                    _ = removeUnreferencedSharedBlobs(displacedBlobs, ofRepoAt: repoEntryURL, mode: .deleteImmediatelyAfterVerify)
                 }
             }
 
@@ -2116,6 +2318,17 @@ public actor TransferEngine {
         guard fm.fileExists(atPath: targetURL.path) else {
             throw TransferError.localContentChanged(model: model.displayName, detail: "local path no longer exists")
         }
+        if PathHelpers.isSymlink(at: targetURL) {
+            throw TransferError.localContentChanged(model: model.displayName, detail: "local path was replaced by a symlink")
+        }
+        if model.providerId == .huggingFace {
+            let repoEntryURL = model.huggingFaceRepoEntryURL
+            guard let targetStat = try? fileStatus(targetURL.path, followLinks: false),
+                  let entryStat = try? fileStatus(repoEntryURL.path, followLinks: true),
+                  FileIdentity(targetStat) == FileIdentity(entryStat) else {
+                throw TransferError.localContentChanged(model: model.displayName, detail: "local link target changed")
+            }
+        }
 
         if !PathHelpers.isDirectory(at: targetURL) {
             guard expectedFiles.count == 1, let expected = expectedFiles.first else {
@@ -2343,10 +2556,11 @@ public actor TransferEngine {
         if fm.fileExists(atPath: targetURL.path) {
             // Hugging Face weights can live outside the repo folder, in the shared store: remove the repo's links
             // first, then only the shared files that nothing links to any more, in the cache or from an archive.
+            let repoEntryURL = model.huggingFaceRepoEntryURL
             let storeBlobs = HuggingFaceSharedBlobStore.storeBlobs(of: model)
             var removableBlobs = storeBlobs.isEmpty
                 ? [] : HuggingFaceSharedBlobStore.storeBlobsUsedOnly(
-                    byRepoAt: targetURL, files: model.files, archives: vault.loadEveryManifest
+                    byRepoAt: repoEntryURL, files: model.files, archives: vault.loadEveryManifest
                 )
             if freesSpaceImmediately {
                 // Files outside the repo folder are counted when they are removed. A file that is also hard-linked from
@@ -2365,9 +2579,11 @@ public actor TransferEngine {
                 // model. That includes files other repos use too: those repos may be gone by the time it is put back.
                 // The stored files are then only second names for data the folder holds. Remove those before the folder
                 // goes, so that nothing is left behind if it can't be moved to the Trash.
-                let heldByRepo = HuggingFaceSharedBlobStore.replaceStoreLinks(inRepoAt: targetURL, files: model.files)
+                let heldByRepo = HuggingFaceSharedBlobStore.replaceStoreLinks(
+                    inRepoAt: repoEntryURL, targetURL: targetURL, files: model.files
+                )
                 _ = removeUnreferencedSharedBlobs(
-                    removableBlobs.intersection(heldByRepo), ofRepoAt: targetURL, mode: .deleteImmediatelyAfterVerify
+                    removableBlobs.intersection(heldByRepo), ofRepoAt: repoEntryURL, mode: .deleteImmediatelyAfterVerify
                 )
                 removableBlobs.subtract(heldByRepo)
             }
@@ -2386,7 +2602,7 @@ public actor TransferEngine {
                 }
                 throw error
             }
-            let removed = removeUnreferencedSharedBlobs(removableBlobs, ofRepoAt: targetURL, mode: mode)
+            let removed = removeUnreferencedSharedBlobs(removableBlobs, ofRepoAt: repoEntryURL, mode: mode)
             result.reclaimedBytes = reclaimed + removed.freedBytes
             result.separatelyTrashed = removed.trashed
         }
@@ -2397,7 +2613,7 @@ public actor TransferEngine {
     private static func walkFolder(of model: LocalModel) throws -> ModelFolderWalk {
         let folderURL = URL(fileURLWithPath: model.fullPath)
         return model.providerId == .huggingFace
-            ? try HuggingFaceSharedBlobStore.walkRepo(at: folderURL)
+            ? try HuggingFaceSharedBlobStore.walkRepo(at: model.huggingFaceRepoEntryURL, targetURL: folderURL)
             : try PathHelpers.walkModelFolder(rootURL: folderURL)
     }
 
@@ -2426,7 +2642,8 @@ public actor TransferEngine {
             fileCount: files.count,
             files: files,
             symlinks: model.symlinks,
-            unlistedHardLinks: unlistedHardLinks ?? [:]
+            unlistedHardLinks: unlistedHardLinks ?? [:],
+            huggingFaceHubPath: model.huggingFaceHubPath
         )
     }
 

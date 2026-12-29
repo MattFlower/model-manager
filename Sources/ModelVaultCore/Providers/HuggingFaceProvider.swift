@@ -50,10 +50,15 @@ public struct HuggingFaceProvider: ModelProvider {
             return []
         }
 
+        let rootIdentity = (try? fileStatus(rootURL.path, followLinks: true)).map(FileIdentity.init)
         var models: [LocalModel] = []
         for entryURL in entries {
             let folderName = entryURL.lastPathComponent
             guard folderName.hasPrefix("models--"), PathHelpers.isDirectory(at: entryURL) else {
+                continue
+            }
+            let targetURL = PathHelpers.listableFolder(entryURL)
+            if let rootIdentity, (try? fileStatus(targetURL.path, followLinks: true)).map(FileIdentity.init) == rootIdentity {
                 continue
             }
 
@@ -64,7 +69,7 @@ public struct HuggingFaceProvider: ModelProvider {
             var meta = MetadataSniffer.sniff(
                 name: displayName,
                 files: walk.files,
-                directoryURL: entryURL,
+                directoryURL: targetURL,
                 defaultCategory: "Hub Model",
                 hostName: env.hostName
             )
@@ -74,7 +79,7 @@ public struct HuggingFaceProvider: ModelProvider {
                 let symlinkMeta = MetadataSniffer.sniff(
                     name: displayName,
                     files: synthFiles,
-                    directoryURL: Self.firstSnapshotDirectory(in: entryURL),
+                    directoryURL: Self.firstSnapshotDirectory(in: targetURL),
                     defaultCategory: "Hub Model",
                     hostName: env.hostName
                 )
@@ -86,7 +91,7 @@ public struct HuggingFaceProvider: ModelProvider {
             }
 
             let isStub = Self.isMetadataOnlyStub(
-                modelURL: entryURL,
+                modelURL: targetURL,
                 files: walk.files,
                 symlinks: walk.symlinks,
                 totalBytes: walk.totalBytes
@@ -97,7 +102,7 @@ public struct HuggingFaceProvider: ModelProvider {
                 displayName: displayName,
                 rootPath: root.path,
                 relativePath: folderName,
-                fullPath: entryURL.path,
+                fullPath: targetURL.path,
                 totalBytes: walk.totalBytes,
                 allocatedBytes: walk.allocatedBytes,
                 fileCount: walk.files.count,
@@ -109,7 +114,8 @@ public struct HuggingFaceProvider: ModelProvider {
                 metadata: meta,
                 installStatus: installStatus,
                 hasIncompleteFiles: walk.hasIncomplete,
-                isMetadataStub: isStub
+                isMetadataStub: isStub,
+                huggingFaceHubPath: entryURL.deletingLastPathComponent().path
             ))
         }
 
@@ -171,7 +177,7 @@ public struct HuggingFaceProvider: ModelProvider {
     }
 
     private static func firstSnapshotDirectory(in modelURL: URL) -> URL? {
-        let snapshots = modelURL.appendingPathComponent("snapshots")
+        let snapshots = PathHelpers.listableFolder(modelURL.appendingPathComponent("snapshots"))
         guard let entries = try? FileManager.default.contentsOfDirectory(
             at: snapshots,
             includingPropertiesForKeys: [.isDirectoryKey],

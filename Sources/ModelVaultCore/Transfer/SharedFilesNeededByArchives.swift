@@ -112,7 +112,7 @@ public struct SharedFilesNeededByArchives: Sendable {
                 var paths: Set<String> = []
                 for manifest in archive.allManifests where manifest.isIncomplete {
                     for model in sources {
-                        let repoURL = URL(fileURLWithPath: model.fullPath)
+                        let repoURL = model.huggingFaceRepoEntryURL
                         let blobs = HuggingFaceSharedBlobStore.storeBlobs(in: model.files, ofRepoAt: repoURL, neededBy: manifest)
                         paths.formUnion(blobs.map(\.path))
                     }
@@ -131,7 +131,7 @@ public struct SharedFilesNeededByArchives: Sendable {
     private static func needs(ofLinksInto sources: [LocalModel], among models: [LocalModel]) -> [Need] {
         var holders: [URL: HuggingFaceSharedBlobStore.StoreHolders] = [:] // By hub folder.
         return sources.flatMap { model -> [Need] in
-            let repoURL = URL(fileURLWithPath: model.fullPath)
+            let repoURL = model.huggingFaceRepoEntryURL
             // Reading the whole hub takes a while, and most stored files have no hard links.
             let blobs = HuggingFaceSharedBlobStore.storeBlobs(in: model.files.filter { $0.hardLinkID != nil }, ofRepoAt: repoURL)
             guard !blobs.isEmpty else { return [] }
@@ -144,7 +144,10 @@ public struct SharedFilesNeededByArchives: Sendable {
             }
             return pathsByItem.map { item, paths in
                 // Cleanup of a model takes its links with it.
-                let owner = models.first { (try? fileStatus($0.fullPath, followLinks: false)).map(FileIdentity.init) == item }
+                let owner = models.first {
+                    $0.providerId == .huggingFace
+                        && (try? fileStatus($0.huggingFaceRepoEntryURL.path, followLinks: false)).map(FileIdentity.init) == item
+                }
                 return Need(linkedModel: model.id, endsWithModel: owner?.id, paths: paths)
             }
         }

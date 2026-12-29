@@ -74,6 +74,7 @@ extension PathHelpers {
     /// Walks the folder of a model like `walkDirectory`, but counts the disk space of each file in it once, however many
     /// names it has there, and marks files that also have a name outside the folder as shared.
     static func walkModelFolder(rootURL: URL) throws -> ModelFolderWalk {
+        let rootURL = listableFolder(rootURL)
         let walk = try walkDirectory(rootURL: rootURL)
         var files = walk.files
         var allocatedBytes = walk.allocatedBytes
@@ -107,6 +108,7 @@ extension PathHelpers {
     /// The names that each file with several hard links has in `folder`, relative to it, including names that a walk leaves
     /// out. Doesn't use `FileManager`, which leaves out `._` files.
     static func hardLinkNames(in folder: URL) -> [FileIdentity: [String]] {
+        let folder = listableFolder(folder)
         var names: [FileIdentity: [String]] = [:]
         folder.path.withCString { path in
             var roots: [UnsafeMutablePointer<CChar>?] = [UnsafeMutablePointer(mutating: path), nil]

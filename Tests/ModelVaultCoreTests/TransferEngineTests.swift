@@ -375,6 +375,244 @@ struct TransferEngineTests {
         #expect(try Data(contentsOf: link.appendingPathComponent("model-00001-of-00001.safetensors")) == weights)
     }
 
+    @Test("Linked models and folders inside a scan location can be archived, freed, trashed, and restored through their links (MM-58)")
+    func linkedItemsInsideLocationsRoundtrip() async throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        let fm = FileManager.default
+        let weights = Data(repeating: 0x29, count: 16 * 1024)
+        let trash = FakeTrash(folder: sandbox.baseURL.appendingPathComponent("Trash", isDirectory: true))
+        let engine = TransferEngine(
+            vault: VaultStore(rootURL: sandbox.vaultURL),
+            database: try CatalogDatabase(path: sandbox.dbURL.path),
+            moveToTrash: trash.moveIn
+        )
+        var options = testOptions(home: sandbox.homeURL)
+        func scan() async -> [String: LocalModel] {
+            let result = await ProviderRegistry().scanAll(env: sandbox.environment(), customFolders: ["~/my-models"])
+            return Dictionary(uniqueKeysWithValues: result.models.map { ($0.id, $0) })
+        }
+
+        try sandbox.writeFile("my-models/BigModel/model.safetensors", data: weights)
+        try sandbox.writeFile("my-models/org/SubModel/model.safetensors", data: weights)
+        try sandbox.writeFile("my-models/single.gguf", data: weights)
+        try sandbox.writeFile("Documents/ComfyUI/models/checkpoints/flux.safetensors", data: weights)
+        try sandbox.createHuggingFaceModel(org: "meta-llama", repo: "Llama-3.3-8B-Instruct")
+
+        // Archive everything BEFORE moving & linking so we verify IDs still match afterwards.
+        options.keepLocalCopyOnArchive = true
+        let before = await scan()
+        try #require(before.count == 5)
+        var olderByID: [String: ArchiveManifest] = [:]
+        for (id, model) in before {
+            olderByID[id] = try await engine.archive(model: model, options: options)
+        }
+
+        let movedModel = try sandbox.moveAndLink("my-models/BigModel")
+        let movedOrg = try sandbox.moveAndLink("my-models/org")
+        let movedSingle = try sandbox.moveAndLink("my-models/single.gguf")
+        let movedCheckpoints = try sandbox.moveAndLink("Documents/ComfyUI/models/checkpoints")
+        let movedHF = try sandbox.moveAndLink(".cache/huggingface/hub/models--meta-llama--Llama-3.3-8B-Instruct")
+
+        let afterMove = await scan()
+        #expect(Set(afterMove.keys) == Set(before.keys))
+
+        // Free space using the archives made before moving.
+        for (id, model) in afterMove {
+            let manifest = try #require(olderByID[id])
+            let freed = try await engine.freeLocalSpaceIfArchived(
+                model: model, manifest: manifest, cleanupMode: .deleteImmediatelyAfterVerify
+            )
+            #expect(freed == model.allocatedBytes)
+            #expect(freed > 0)
+            #expect(!fm.fileExists(atPath: model.fullPath))
+        }
+        // Broken links are not listed while archived.
+        #expect(await scan().isEmpty)
+        // Links stay in place.
+        #expect(PathHelpers.isSymlink(at: sandbox.homeURL.appendingPathComponent("my-models/BigModel")))
+        #expect(PathHelpers.isSymlink(at: sandbox.homeURL.appendingPathComponent("my-models/single.gguf")))
+        #expect(PathHelpers.isSymlink(at: sandbox.homeURL.appendingPathComponent(".cache/huggingface/hub/models--meta-llama--Llama-3.3-8B-Instruct")))
+        #expect(PathHelpers.isSymlink(at: sandbox.homeURL.appendingPathComponent("my-models/org")))
+        #expect(PathHelpers.isSymlink(at: sandbox.homeURL.appendingPathComponent("Documents/ComfyUI/models/checkpoints")))
+
+        // Pre-flight restore sees no blocking issues and no false "Local copy already exists" warning for broken links.
+        let preflightBroken = await engine.preflightRestore(manifests: Array(olderByID.values), options: options)
+        #expect(!preflightBroken.hasBlockingIssues)
+        #expect(!preflightBroken.warnings.contains { $0.title.hasPrefix("Local copy already exists") })
+
+        // Restoring places every model back at its link target and keeps all symlinks working.
+        for manifest in olderByID.values {
+            _ = try await engine.restore(manifest: manifest, options: options)
+        }
+        #expect(try Data(contentsOf: movedModel.appendingPathComponent("model.safetensors")) == weights)
+        #expect(try Data(contentsOf: movedOrg.appendingPathComponent("SubModel/model.safetensors")) == weights)
+        #expect(try Data(contentsOf: movedSingle) == weights)
+        #expect(try Data(contentsOf: movedCheckpoints.appendingPathComponent("flux.safetensors")) == weights)
+        #expect(fm.fileExists(atPath: movedHF.appendingPathComponent("snapshots/abc123def/model.safetensors").path))
+        #expect(Set(await scan().keys) == Set(before.keys))
+
+        // Restoring over a working symlink warns about the existing local copy and replaces the target, keeping the link.
+        let singleModel = try #require(await scan().values.first { $0.relativePath == "single.gguf" })
+        let singleManifest = try #require(olderByID[singleModel.id])
+        let preflightWorking = await engine.preflightRestore(manifests: [singleManifest], options: options)
+        #expect(!preflightWorking.hasBlockingIssues)
+        #expect(preflightWorking.warnings.contains { $0.title.hasPrefix("Local copy already exists") })
+        _ = try await engine.restore(manifest: singleManifest, options: options)
+        #expect(PathHelpers.isSymlink(at: sandbox.homeURL.appendingPathComponent("my-models/single.gguf")))
+        #expect(try Data(contentsOf: movedSingle) == weights)
+
+        // Trash mode moves the target folder/file to Trash, and Put Back reconnects the link.
+        var trashOptions = options
+        trashOptions.keepLocalCopyOnArchive = false
+        trashOptions.cleanupMode = .moveToTrash
+        let bigModel = try #require(await scan().values.first { $0.relativePath == "BigModel" })
+        _ = try await engine.archive(model: bigModel, options: trashOptions)
+        #expect(!fm.fileExists(atPath: movedModel.path))
+        #expect(trash.items == ["BigModel"])
+        try trash.putBack("BigModel")
+        #expect(try Data(contentsOf: sandbox.homeURL.appendingPathComponent("my-models/BigModel/model.safetensors")) == weights)
+    }
+
+    @Test("Restoring works through relative, chained, and trailing-slash directory links (MM-58)")
+    func restoreThroughRelativeChainedAndTrailingSlashLinks() async throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        let fm = FileManager.default
+        let weights = Data(repeating: 0x37, count: 8 * 1024)
+        let engine = TransferEngine(vault: VaultStore(rootURL: sandbox.vaultURL), database: try CatalogDatabase(path: sandbox.dbURL.path))
+        let options = testOptions(home: sandbox.homeURL)
+
+        let target = sandbox.homeURL.appendingPathComponent("elsewhere/ChainModel")
+        try sandbox.writeFile("elsewhere/ChainModel/model.safetensors", data: weights)
+        try fm.createDirectory(at: sandbox.homeURL.appendingPathComponent("my-models"), withIntermediateDirectories: true)
+        try fm.createDirectory(at: sandbox.homeURL.appendingPathComponent("mid"), withIntermediateDirectories: true)
+        // Chain with relative path and trailing slash (as produced by shell tab-completion)
+        try fm.createSymbolicLink(
+            atPath: sandbox.homeURL.appendingPathComponent("mid/link2").path,
+            withDestinationPath: "../elsewhere/ChainModel/"
+        )
+        try fm.createSymbolicLink(
+            atPath: sandbox.homeURL.appendingPathComponent("my-models/ChainModel").path,
+            withDestinationPath: "../mid/link2"
+        )
+
+        let scan = await ProviderRegistry().scanAll(env: sandbox.environment(), customFolders: ["~/my-models"])
+        let model = try #require(scan.models.first)
+        let archive = try await engine.archive(model: model, options: options)
+        #expect(!fm.fileExists(atPath: target.path))
+
+        _ = try await engine.restore(manifest: archive, options: options)
+        #expect(PathHelpers.isSymlink(at: sandbox.homeURL.appendingPathComponent("my-models/ChainModel")))
+        #expect(PathHelpers.isSymlink(at: sandbox.homeURL.appendingPathComponent("mid/link2")))
+        #expect(try Data(contentsOf: target.appendingPathComponent("model.safetensors")) == weights)
+    }
+
+    @Test("Restoring blocks when a link along the destination is broken, loops, points to an ancestor, or conflicts with a file (MM-58)")
+    func restoreBlocksUnusableLinks() async throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        let fm = FileManager.default
+        let weights = Data(repeating: 0x41, count: 8 * 1024)
+        let engine = TransferEngine(vault: VaultStore(rootURL: sandbox.vaultURL), database: try CatalogDatabase(path: sandbox.dbURL.path))
+        let options = testOptions(home: sandbox.homeURL)
+
+        try sandbox.writeFile("my-models/DirModel/model.safetensors", data: weights)
+        try sandbox.writeFile("my-models/single.gguf", data: weights)
+        try sandbox.writeFile("Documents/ComfyUI/models/checkpoints/flux.safetensors", data: weights)
+        let scan = await ProviderRegistry().scanAll(env: sandbox.environment(), customFolders: ["~/my-models"])
+        let byRel = Dictionary(uniqueKeysWithValues: scan.models.map { ($0.relativePath, $0) })
+        let dirArchive = try await engine.archive(model: try #require(byRel["DirModel"]), options: options)
+        let fileArchive = try await engine.archive(model: try #require(byRel["single.gguf"]), options: options)
+        let comfyArchive = try await engine.archive(model: try #require(byRel["checkpoints/flux.safetensors"]), options: options)
+
+        let dirLink = sandbox.homeURL.appendingPathComponent("my-models/DirModel")
+        let fileLink = sandbox.homeURL.appendingPathComponent("my-models/single.gguf")
+        let checkpointsDir = sandbox.homeURL.appendingPathComponent("Documents/ComfyUI/models/checkpoints")
+
+        func expectBlocked(_ manifest: ArchiveManifest) async {
+            let report = await engine.preflightRestore(manifests: [manifest], options: options)
+            #expect(report.hasBlockingIssues)
+            await #expect(throws: TransferError.self) {
+                _ = try await engine.restore(manifest: manifest, options: options)
+            }
+        }
+
+        // 1. Leaf broken link whose parent doesn't exist (e.g. external drive disconnected)
+        try fm.createSymbolicLink(atPath: dirLink.path, withDestinationPath: sandbox.homeURL.appendingPathComponent("unmounted/DirModel").path)
+        await expectBlocked(dirArchive)
+        try fm.removeItem(at: dirLink)
+
+        // 2. Broken intermediate link (ComfyUI checkpoints -> missing)
+        try fm.removeItem(at: checkpointsDir)
+        try fm.createSymbolicLink(atPath: checkpointsDir.path, withDestinationPath: sandbox.homeURL.appendingPathComponent("unmounted/checkpoints").path)
+        await expectBlocked(comfyArchive)
+
+        // 3. Symlink loop at leaf
+        try fm.createSymbolicLink(atPath: dirLink.path, withDestinationPath: "DirModel")
+        await expectBlocked(dirArchive)
+        try fm.removeItem(at: dirLink)
+
+        // 4. Symlink pointing to parent/ancestor folder (`..`)
+        try fm.createSymbolicLink(atPath: dirLink.path, withDestinationPath: "..")
+        await expectBlocked(dirArchive)
+        try fm.removeItem(at: dirLink)
+
+        // 5. Single-file model behind a symlink with a trailing slash
+        try fm.createDirectory(at: sandbox.homeURL.appendingPathComponent("elsewhere"), withIntermediateDirectories: true)
+        try fm.createSymbolicLink(atPath: fileLink.path, withDestinationPath: "../elsewhere/single.gguf/")
+        await expectBlocked(fileArchive)
+        try fm.removeItem(at: fileLink)
+
+        // 6. Single-file model behind a symlink pointing to an existing directory
+        let existingDir = sandbox.homeURL.appendingPathComponent("elsewhere/actually-a-dir")
+        try fm.createDirectory(at: existingDir, withIntermediateDirectories: true)
+        try fm.createSymbolicLink(at: fileLink, withDestinationURL: existingDir)
+        await expectBlocked(fileArchive)
+
+        // 7. Unusable-link warning escapes special characters in the model name only once
+        try fm.createSymbolicLink(atPath: dirLink.path, withDestinationPath: sandbox.homeURL.appendingPathComponent("unmounted/DirModel").path)
+        let newlineArchive = ArchiveManifest(
+            archiveId: dirArchive.archiveId,
+            providerId: dirArchive.providerId,
+            displayName: "Solo\nBeta",
+            metadata: dirArchive.metadata,
+            originalRoot: dirArchive.originalRoot,
+            originalRelativePath: dirArchive.originalRelativePath,
+            archiveFolderRelativePath: dirArchive.archiveFolderRelativePath,
+            archivedAt: dirArchive.archivedAt,
+            totalBytes: dirArchive.totalBytes,
+            files: dirArchive.files,
+            symlinks: dirArchive.symlinks,
+            isSingleFile: dirArchive.isSingleFile
+        )
+        let report = await engine.preflightRestore(manifests: [newlineArchive], options: options)
+        let warning = try #require(report.blockingWarnings.first)
+        #expect(warning.title == "Can't restore Solo\\nBeta through link")
+    }
+
+    @Test("Cleanup refuses to delete if a scanned model path was replaced by a symlink (MM-58)")
+    func cleanupRefusesModelReplacedBySymlink() async throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        let weights = Data(repeating: 0x51, count: 8 * 1024)
+        try sandbox.writeFile("my-models/single.gguf", data: weights)
+
+        let engine = TransferEngine(vault: VaultStore(rootURL: sandbox.vaultURL), database: try CatalogDatabase(path: sandbox.dbURL.path))
+        var options = testOptions(home: sandbox.homeURL)
+        options.keepLocalCopyOnArchive = true
+        let model = try #require(await ProviderRegistry().scanAll(env: sandbox.environment(), customFolders: ["~/my-models"]).models.first)
+        let archive = try await engine.archive(model: model, options: options)
+
+        // Replace the regular file with a symlink after scanning.
+        let moved = try sandbox.moveAndLink("my-models/single.gguf")
+        await #expect(throws: TransferError.self) {
+            _ = try await engine.freeLocalSpaceIfArchived(model: model, manifest: archive, cleanupMode: .deleteImmediatelyAfterVerify)
+        }
+        #expect(FileManager.default.fileExists(atPath: moved.path))
+        #expect(PathHelpers.isSymlink(at: sandbox.homeURL.appendingPathComponent("my-models/single.gguf")))
+    }
+
     @Test("Archiving what a stray scan finds in a folder keeps another location's models that are inside it")
     func strayModelAroundClaimedLocation() async throws {
         let sandbox = try SyntheticSandbox()

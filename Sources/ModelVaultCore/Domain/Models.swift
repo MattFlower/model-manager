@@ -272,6 +272,17 @@ public struct LocalModel: Encodable, Sendable, Hashable, Identifiable {
     /// True for tiny cache entries (e.g. Hugging Face metadata/config/.no_exist stubs) that contain no actual model weights.
     public var isMetadataStub: Bool
 
+    /// For a Hugging Face model, the hub folder as `FileManager` spelled it during the scan (following any link on `rootPath`),
+    /// kept so `isInSharedStore` and `huggingFaceRepoEntryURL` don't depend on the disk after the scan.
+    let huggingFaceHubPath: String?
+
+    private enum CodingKeys: String, CodingKey {
+        case id, providerId, displayName, rootPath, relativePath, fullPath, totalBytes, allocatedBytes
+        case reclaimableBytes, sharedBytes, fileCount, files, symlinks, unlistedHardLinks
+        case ollamaBlobDigests, otherOllamaFolders, modifiedAt, accessedAt, metadata, installStatus
+        case secondaryProviders, hasIncompleteFiles, isMetadataStub
+    }
+
     public var isOrphaned: Bool {
         installStatus == .notInstalled || providerId == .stray
     }
@@ -298,7 +309,8 @@ public struct LocalModel: Encodable, Sendable, Hashable, Identifiable {
         installStatus: AppInstallStatus = .unknown,
         secondaryProviders: [ProviderID] = [],
         hasIncompleteFiles: Bool = false,
-        isMetadataStub: Bool = false
+        isMetadataStub: Bool = false,
+        huggingFaceHubPath: String? = nil
     ) {
         self.id = Self.makeID(
             providerId: providerId, abbreviatedRoot: PathHelpers.abbreviateHome(rootPath), relativePath: relativePath
@@ -326,6 +338,7 @@ public struct LocalModel: Encodable, Sendable, Hashable, Identifiable {
         self.secondaryProviders = secondaryProviders
         self.hasIncompleteFiles = hasIncompleteFiles
         self.isMetadataStub = isMetadataStub
+        self.huggingFaceHubPath = huggingFaceHubPath
     }
 
     /// "<providerId>:<abbreviatedRoot>:<relativePath>", with the root escaped, so that the first colon after the provider is
@@ -360,6 +373,20 @@ public struct LocalModel: Encodable, Sendable, Hashable, Identifiable {
         file.isSharedBlob || file.hardLinkID != nil || providerId == .ollama
     }
 
+    /// For a Hugging Face model, the hub folder spelled as `FileManager` spelled it in the scan. Looks only at the path, not
+    /// at the disk.
+    var huggingFaceHubURL: URL {
+        if let huggingFaceHubPath {
+            return URL(fileURLWithPath: huggingFaceHubPath, isDirectory: true)
+        }
+        return URL(fileURLWithPath: fullPath).deletingLastPathComponent()
+    }
+
+    /// For a Hugging Face model, the repo's entry in the hub folder (which may be a link to `fullPath`).
+    var huggingFaceRepoEntryURL: URL {
+        huggingFaceHubURL.appendingPathComponent(relativePath)
+    }
+
     /// Whether any of the model's files is in Hugging Face's shared store, where other repos and archives may need it.
     public var usesHuggingFaceSharedStore: Bool { !HuggingFaceSharedBlobStore.storeBlobs(of: self).isEmpty }
 
@@ -370,8 +397,7 @@ public struct LocalModel: Encodable, Sendable, Hashable, Identifiable {
         case .ollama:
             return file.relativePath.hasPrefix("blobs/")
         case .huggingFace:
-            let hubURL = URL(fileURLWithPath: fullPath).deletingLastPathComponent()
-            return file.absolutePath.map { HuggingFaceSharedBlobStore.isStoreFile($0, hubPath: hubURL.path) } ?? false
+            return file.absolutePath.map { HuggingFaceSharedBlobStore.isStoreFile($0, hubPath: huggingFaceHubURL.path) } ?? false
         default:
             return false
         }
@@ -528,6 +554,38 @@ public struct ArchiveManifest: Codable, Sendable, Hashable, Identifiable {
                 PathHelpers.isAbsolute(link.target) ? link.target : "\(repoPath)/\(link.linkPath)/../\(link.target)"
             )
             return target.starts(with: repo) ? nil : (link, "/" + target.joined(separator: "/"))
+        }
+    }
+
+    /// `unarchivedFiles(inRoot:)` when restoring through a leaf symlink to `repoPath` (whose hub link stays at `aliasPaths`).
+    /// An absolute link (or a relative link that leaves `repoPath`) pointing into `repoPath` or any of `aliasPaths` counts as
+    /// internal only if this archive actually recreates that path; otherwise it depends on what is currently on disk and must
+    /// be checked before replacing the local copy.
+    func unarchivedFiles(atRepoPath repoPath: String, aliasPaths: [String]) -> [(link: SymlinkRecord, path: String)] {
+        guard providerId == .huggingFace else { return [] }
+        let repo = PathHelpers.componentsResolvedByName(repoPath)
+        let repoPrefixes = [repo] + aliasPaths.map(PathHelpers.componentsResolvedByName)
+        let archivedFilePaths = Set(files.map { PathHelpers.componentsResolvedByName($0.relativePath) })
+        let archivedDirPaths: Set<[Substring]> = Set(archivedFilePaths.flatMap { parts in
+            (1..<parts.count).map { Array(parts.prefix($0)) }
+        })
+        return symlinks.compactMap { link in
+            let isAbsolute = PathHelpers.isAbsolute(link.target)
+            let target = PathHelpers.componentsResolvedByName(
+                isAbsolute ? link.target : "\(repoPath)/\(link.linkPath)/../\(link.target)"
+            )
+            if !isAbsolute && target.starts(with: repo) {
+                return nil
+            }
+            for prefix in repoPrefixes where target.count > prefix.count && target.starts(with: prefix) {
+                let rel = Array(target.dropFirst(prefix.count))
+                let isBlobLink = URL(fileURLWithPath: "/" + link.linkPath).standardizedFileURL.path.hasPrefix("/blobs/")
+                let endsLikeFolder = link.target.unicodeScalars.last == "/" || PathHelpers.components(link.target).last == "."
+                if (!endsLikeFolder && archivedFilePaths.contains(rel)) || (!isBlobLink && archivedDirPaths.contains(rel)) {
+                    return nil
+                }
+            }
+            return (link, "/" + target.joined(separator: "/"))
         }
     }
 
