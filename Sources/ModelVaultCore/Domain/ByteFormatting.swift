@@ -288,7 +288,9 @@ public enum PathHelpers {
 
         for case let itemURL as URL in enumerator {
             let name = itemURL.lastPathComponent
-            if isIgnoredSystemFile(name: name) {
+            // What macOS saves as `._<name>` is always a file, so a folder with such a name is the user's.
+            let isUsersFolder = name.hasPrefix("._") && !isSymlink(at: itemURL) && isDirectory(at: itemURL)
+            if isIgnoredSystemFile(name: name), !isUsersFolder {
                 if isDirectory(at: itemURL) {
                     enumerator.skipDescendants()
                 }
