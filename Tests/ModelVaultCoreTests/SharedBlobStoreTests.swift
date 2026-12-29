@@ -1804,6 +1804,45 @@ struct SharedBlobStoreTests {
         }
     }
 
+    @Test("Pre-flight finds an archive in the index if its entry has the folder path in another case", arguments: [false, true])
+    func listedArchiveInAnotherCase(isListedLater: Bool) async throws {
+        let fixture = try Fixture(repos: ["A", "B"])
+        defer { fixture.sandbox.cleanup() }
+        let scan = await fixture.scan()
+        let model = try #require(select(["A"], from: scan).first)
+        let manifest = try fixture.archiveLinksOnly(model)
+        let indexFile = fixture.vault.indexFileURL(for: manifest.archiveId)
+        try setJSONField("archiveFolderRelativePath", to: manifest.archiveFolderRelativePath.uppercased(), in: indexFile)
+        let entries = try fixture.vault.loadAllManifests()
+        let ignoresCase = FileManager.default.fileExists(atPath: fixture.vault.rootURL.path + "/INDEX")
+        if isListedLater { try FileManager.default.removeItem(at: indexFile) }
+
+        var known = fixture.knownArchives()
+        if isListedLater {
+            #expect(try known.archives.get().map { $0.unlistedFolder != nil } == [true])
+            known = known.updated(withIndex: entries, of: fixture.vault)
+        }
+        guard ignoresCase else { return }
+        #expect(try known.archives.get().map(\.unlistedFolder) == [nil])
+        #expect(try known.archives.get().map(\.differentManifests.count) == [0])
+        // Archiving both models again replaces the archive, so nothing needs the stored file any more.
+        #expect(reclaimable(scan.models, in: scan, by: known) == scan.totalLocalAllocatedBytes)
+    }
+
+    @Test("A link target whose accents are spelled differently in the archive's folder isn't overlooked", arguments: [false, true])
+    func otherAccentsInLinkTarget(isInOtherCase: Bool) async throws {
+        let fixture = try Fixture(repos: ["A"])
+        defer { fixture.sandbox.cleanup() }
+        let model = try #require(await fixture.scan().models.first)
+        let manifest = try fixture.archiveLinksOnly(model, links: [SymlinkRecord(linkPath: "blobs/\(Self.etag)", target: "/caf\u{E9}")])
+        let indexFile = fixture.vault.indexFileURL(for: manifest.archiveId)
+        try setJSONField("symlinks", to: [["linkPath": "blobs/\(Self.etag)", "target": "/cafe\u{301}"]], in: indexFile)
+        if isInOtherCase, FileManager.default.fileExists(atPath: fixture.vault.rootURL.path + "/INDEX") {
+            try setJSONField("archiveFolderRelativePath", to: manifest.archiveFolderRelativePath.uppercased(), in: indexFile)
+        }
+        #expect(try fixture.knownArchives().archives.get().map(\.differentManifests.count) == [1])
+    }
+
     @Test("An index entry whose path doesn't lead into the vault any more isn't matched in another case")
     func unreachableIndexEntryInAnotherCase() async throws {
         let fixture = try Fixture(repos: ["A"])

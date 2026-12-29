@@ -36,7 +36,7 @@ public struct KnownArchives: Sendable {
             // The manifest in the archive's folder may be another one.
             let others = (knownById[manifest.archiveId] ?? []).filter { vault.isEntry(manifest, for: $0) }.flatMap {
                 $0.unlistedFolder == nil ? $0.differentManifests : [$0.manifest]
-            }
+            }.filter { !vault.isCopy($0, of: manifest) }
             return VaultArchive(manifest: manifest, differentManifests: Self.differing(others, from: manifest), unlistedFolder: nil)
         }
         let unlisted = known.filter { archive in
