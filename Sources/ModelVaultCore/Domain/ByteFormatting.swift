@@ -254,7 +254,9 @@ public enum PathHelpers {
         return path(of: resolvedParent + [Substring(itemURL.lastPathComponent)], under: resolvedRoot) ?? itemURL.lastPathComponent
     }
 
-    /// Recursively collects regular files and symlinks inside a directory without following symlinks.
+    /// Recursively collects regular files and symlinks inside a directory without following symlinks. Archives hold only what
+    /// this lists, and cleanup then removes the whole folder, so don't skip the contents of folders that macOS treats as
+    /// packages, such as `.mlpackage` and `.mlmodelc`.
     public static func walkDirectory(
         rootURL: URL
     ) throws -> (files: [ModelFileRecord], symlinks: [SymlinkRecord], totalBytes: Int64, allocatedBytes: Int64, latestModified: Date?, latestAccessed: Date?, hasIncomplete: Bool) {
@@ -279,8 +281,7 @@ public enum PathHelpers {
                 .totalFileAllocatedSizeKey,
                 .contentModificationDateKey,
                 .contentAccessDateKey
-            ],
-            options: [.skipsPackageDescendants]
+            ]
         ) else {
             return ([], [], 0, 0, nil, nil, false)
         }
@@ -314,10 +315,7 @@ public enum PathHelpers {
                 continue
             }
 
-            if values?.isDirectory == true {
-                // Treat .mlmodelc directories as bundles (walk inside them cleanly)
-                continue
-            }
+            if values?.isDirectory == true { continue }
 
             if values?.isRegularFile == true {
                 let logical = Int64(values?.fileSize ?? 0)
