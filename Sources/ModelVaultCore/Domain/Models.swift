@@ -217,6 +217,8 @@ public struct SafetyWarning: Codable, Sendable, Hashable, Identifiable {
     public enum Severity: String, Codable, Sendable, Hashable {
         case info
         case warning
+        /// The model that the warning names can't be transferred, but others in the same selection can.
+        case blockingModel
         case blocking
     }
 

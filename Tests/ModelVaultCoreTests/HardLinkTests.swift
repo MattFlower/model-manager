@@ -576,12 +576,13 @@ struct HardLinkTests {
             try #require(text.contains(digest))
             try Data(text.replacingOccurrences(of: digest, with: "sha256:" + String(repeating: "a", count: 64)).utf8).write(to: manifest)
         }
-        try replaceBlob(blobs.uniqueBlob1) // No model uses it now, so cleanup deletes it.
-        #expect(await preview([updated], by: engine) == before.updated)
+        try replaceBlob(blobs.uniqueBlob1)
+        #expect(await preview([updated], by: engine) == (0, 0)) // It can't be archived before the next scan (MM-50).
+        #expect(await preview(scan.models, by: engine) == before.other)
         try replaceBlob(blobs.sharedBlobName)
-        #expect(await preview([updated], by: engine) == before.updated)
+        #expect(await preview([updated], by: engine) == (0, 0))
         #expect(await preview([other], by: engine) == (before.other.freed + bytes, 0))
-        #expect(await preview(scan.models, by: engine) == (scan.totalLocalAllocatedBytes, 0))
+        #expect(await preview(scan.models, by: engine) == (before.other.freed + bytes, 0))
     }
 
     @Test("An Ollama manifest that was replaced with a named pipe isn't read", .timeLimit(.minutes(1)))

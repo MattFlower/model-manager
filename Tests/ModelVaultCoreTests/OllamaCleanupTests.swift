@@ -118,6 +118,15 @@ struct OllamaCleanupTests {
         let warning = try #require(report.warnings.first { $0.title == "Ollama files will stay on Mac" })
         #expect(warning.detail.contains("manifests/registry.ollama.ai/library/llama3-coder"))
 
+        // If the other model is selected too, the check says that only that one can't be archived (MM-50).
+        let both = await fixture.preview([fixture.other, fixture.removed])
+        #expect(!both.hasBlockingIssues && both.archiveOrder == [1])
+        #expect(both.blockingWarnings.map(\.title) == ["llama3-coder:8b can't be archived"])
+        #expect(both.warnings.count == report.warnings.count + 1)
+        #expect(both.totalTransferBytes == report.totalTransferBytes)
+        #expect(both.reclaimableLocalBytes == manifestBytes && both.sharedLocalBytesRetained == blobBytes)
+        #expect(await fixture.preview([fixture.other]).hasBlockingIssues)
+
         _ = try await fixture.engine.archive(model: fixture.removed, options: fixture.options())
         try repair()
         #expect(!fixture.exists(URL(fileURLWithPath: fixture.removed.fullPath)))
@@ -265,12 +274,11 @@ struct OllamaCleanupTests {
 
         try fixture.setPermissions(0o000, of: fixture.otherManifest)
         let report = await fixture.preview(models)
-        let blobs = fixture.root.appendingPathComponent("blobs")
-        let kept = try FileManager.default.contentsOfDirectory(atPath: blobs.path).reduce(0) {
-            $0 + PathHelpers.fileAttributes(at: blobs.appendingPathComponent($1)).allocated
-        }
-        #expect(report.sharedLocalBytesRetained == kept)
-        #expect(report.reclaimableLocalBytes == all - kept)
+        // The model whose manifest it is can't be archived, so its own files don't count (MM-50).
+        let unsharedBytes = PathHelpers.fileAttributes(at: fixture.unsharedBlob).allocated
+        #expect(report.sharedLocalBytesRetained == fixture.blobBytes)
+        #expect(report.reclaimableLocalBytes == all - fixture.other.allocatedBytes - unsharedBytes)
+        #expect(report.blockingWarnings.count == 1 && report.archiveOrder.count == 3)
         #expect(report.warnings.filter { $0.title == "Ollama files will stay on Mac" }.count == 1)
 
         let scan = await ProviderRegistry().scanAll(env: environment)

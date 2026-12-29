@@ -115,9 +115,11 @@ public struct DryRunOperation: Sendable, Hashable, Identifiable {
 
 public struct PreFlightReport: Sendable {
     public let direction: TransferDirection
+    /// Of every model that was checked, including those that can't be archived.
     public let modelNames: [String]
     /// The order to archive the models in, so that this frees `reclaimableLocalBytes`: their positions in the models that
-    /// were checked. Empty for a restore.
+    /// were checked. Leaves out those that can't be archived, and the sizes and operations here don't include them either.
+    /// Empty for a restore.
     public let archiveOrder: [Int]
     public let totalTransferBytes: Int64
     public let reclaimableLocalBytes: Int64
@@ -128,8 +130,15 @@ public struct PreFlightReport: Sendable {
     public let warnings: [SafetyWarning]
     public let dryRunOperations: [DryRunOperation]
 
+    /// Whether nothing can be transferred.
     public var hasBlockingIssues: Bool {
         warnings.contains { $0.severity == .blocking }
+            || (archiveOrder.isEmpty && warnings.contains { $0.severity == .blockingModel })
+    }
+
+    /// The warnings that say why something can't be transferred.
+    public var blockingWarnings: [SafetyWarning] {
+        warnings.filter { $0.severity == .blocking || $0.severity == .blockingModel }
     }
 
     public init(

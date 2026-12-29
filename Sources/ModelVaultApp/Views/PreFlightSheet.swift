@@ -11,6 +11,12 @@ struct PreFlightSheet: View {
 
     private var isArchive: Bool { request.direction == .archive }
 
+    private var selectionSummary: String {
+        let selected = request.report.modelNames.count
+        guard !request.report.hasBlockingIssues, request.entries.count < selected else { return "\(selected) model(s) selected" }
+        return "\(request.entries.count) of \(selected) selected model(s) can be archived"
+    }
+
     private var displayedDryRunOperations: [DryRunOperation] {
         if isArchive && keepLocalCopy {
             return request.report.dryRunOperations.filter { $0.verb != "DELETE_LOCAL" && $0.verb != "TRASH_LOCAL" }
@@ -27,7 +33,7 @@ struct PreFlightSheet: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(isArchive ? "Confirm Archive to Network Share" : "Confirm Restore to Mac")
                         .font(.title3.weight(.semibold))
-                    Text("\(request.entries.count) model(s) selected")
+                    Text(selectionSummary)
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -152,7 +158,7 @@ struct PreFlightSheet: View {
         switch severity {
         case .info: return "info.circle.fill"
         case .warning: return "exclamationmark.triangle.fill"
-        case .blocking: return "xmark.octagon.fill"
+        case .blockingModel, .blocking: return "xmark.octagon.fill"
         }
     }
 
@@ -160,7 +166,7 @@ struct PreFlightSheet: View {
         switch severity {
         case .info: return .blue
         case .warning: return .orange
-        case .blocking: return .red
+        case .blockingModel, .blocking: return .red
         }
     }
 }

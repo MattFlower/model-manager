@@ -109,9 +109,10 @@ public actor TransferEngine {
 
     // MARK: - Pre-Flight & Dry Run
 
-    /// Looks at the disk again to tell what cleanup would free, because the scan that `models` are from may be old.
+    /// Looks at the disk again to tell what cleanup would free, because the scan that `selection` is from may be old. An
+    /// Ollama model that can't be archived for that reason gets a warning, and the rest of the report is about the others.
     public func preflightArchive(
-        models: [LocalModel],
+        models selection: [LocalModel],
         options: TransferOptions = TransferOptions(),
         checkProcesses: Bool = true
     ) async -> PreFlightReport {
@@ -131,6 +132,20 @@ public actor TransferEngine {
                 detail: "You do not have write permission to \(vault.rootURL.path)."
             ))
         }
+
+        var positions: [Int] = [] // In `selection`, of the models that can be archived.
+        for (position, model) in selection.enumerated() {
+            guard let mismatch = Self.ollamaScanMismatch(of: model, files: model.files) else {
+                positions.append(position)
+                continue
+            }
+            warnings.append(SafetyWarning(
+                severity: .blockingModel,
+                title: "\(MessageText.singleLine(model.displayName)) can't be archived",
+                detail: "Its files on this Mac don't match the last scan (\(MessageText.singleLine(mismatch))). Rescan and try again. If a manifest can't be read, first repair or delete it."
+            ))
+        }
+        let models = positions.map { selection[$0] }
 
         // Load existing vault manifests for duplicate detection (F4)
         let index = Result { try vault.loadManifestIndex() }
@@ -340,8 +355,8 @@ public actor TransferEngine {
 
         return PreFlightReport(
             direction: .archive,
-            modelNames: models.map(\.displayName),
-            archiveOrder: archiveOrder,
+            modelNames: selection.map(\.displayName),
+            archiveOrder: archiveOrder.map { positions[$0] },
             totalTransferBytes: totalTransferBytes,
             reclaimableLocalBytes: options.keepLocalCopyOnArchive ? 0 : batch.reclaimableBytes,
             sharedLocalBytesRetained: batch.remainingSharedBytes,
@@ -730,12 +745,10 @@ public actor TransferEngine {
                 options: options,
                 checkProcesses: false
             )
+            // First, because the error of the pre-flight check wouldn't say what is wrong with the model.
+            try Self.checkOllamaBlobs(of: model, files: model.files)
             if preflight.hasBlockingIssues {
-                let blocking = preflight.warnings.filter { $0.severity == .blocking }
-                throw TransferError.preFlightBlocked(blocking)
-            }
-            if model.providerId == .ollama {
-                try Self.checkOllamaBlobs(of: model, files: model.files)
+                throw TransferError.preFlightBlocked(preflight.blockingWarnings)
             }
 
             guard !vault.isReservedForDeletions(jobId: jobId) else {
@@ -1293,7 +1306,7 @@ public actor TransferEngine {
             emit(phase: .preFlight, message: "Checking local free space and archive availability")
             let preflight = await preflightRestore(manifests: [manifest], options: options)
             if preflight.hasBlockingIssues {
-                throw TransferError.preFlightBlocked(preflight.warnings.filter { $0.severity == .blocking })
+                throw TransferError.preFlightBlocked(preflight.blockingWarnings)
             }
 
             let fm = FileManager.default
@@ -2085,31 +2098,35 @@ public actor TransferEngine {
         }
     }
 
-    /// Throws if an Ollama model changed since the scan that `model` is from, for example because of `ollama pull`: its
-    /// manifests name other blobs, it has a manifest that the scan didn't find or couldn't read, or `files`, which are the
-    /// files in the archive, lack one of its manifests or a blob that is on this Mac. If `copiesFolder` is given, checks the
-    /// copies of the manifests there.
+    /// Throws if an Ollama model isn't as in the scan that `model` is from: see `ollamaScanMismatch`.
     private static func checkOllamaBlobs(of model: LocalModel, copiesFolder: URL? = nil, files: [ModelFileRecord]) throws {
+        if let mismatch = ollamaScanMismatch(of: model, copiesFolder: copiesFolder, files: files) {
+            throw TransferError.localContentChanged(model: model.displayName, detail: mismatch)
+        }
+    }
+
+    /// How an Ollama model differs from the scan that `model` is from, for example because of `ollama pull`: its manifests
+    /// can't be read or name other blobs, it has a manifest that the scan didn't find or couldn't read, or `files`, which are
+    /// the files in the archive, lack one of its manifests or a blob that is on this Mac. If `copiesFolder` is given, checks
+    /// the copies of the manifests there. Nil if it doesn't differ, and for models that aren't Ollama's.
+    private static func ollamaScanMismatch(
+        of model: LocalModel, copiesFolder: URL? = nil, files: [ModelFileRecord]
+    ) -> String? {
+        guard model.providerId == .ollama else { return nil }
         guard let blobNames = OllamaProvider.blobNames(usedBy: model, copiesFolder: copiesFolder) else {
-            throw TransferError.localContentChanged(model: model.displayName, detail: "manifest can't be read")
+            return "manifest can't be read"
         }
-        guard blobNames == Set(model.ollamaBlobDigests) else {
-            throw TransferError.localContentChanged(model: model.displayName, detail: "manifest names different files")
-        }
+        guard blobNames == Set(model.ollamaBlobDigests) else { return "manifest names different files" }
         let rootURL = URL(fileURLWithPath: model.rootPath, isDirectory: true)
         let scanned = itemIdentities(of: model.ollamaManifestFiles + model.symlinks.map(\.linkPath), in: rootURL)
         for path in OllamaProvider.manifestPaths(ofModelAt: model.relativePath, in: model.rootPath)
         where scanned.isDisjoint(with: itemIdentities(of: [path], in: rootURL)) {
-            throw TransferError.localContentChanged(model: model.displayName, detail: "\(path) is new or can't be read")
+            return "\(path) is new or can't be read"
         }
         // The scan leaves out blobs that are missing, but they may have been downloaded since.
         let added = Set(blobNames.map { "blobs/\($0)" } + model.ollamaManifestFiles).subtracting(files.map(\.relativePath))
             .filter { FileManager.default.fileExists(atPath: rootURL.appendingPathComponent($0).path) }.sorted()
-        guard added.isEmpty else {
-            throw TransferError.localContentChanged(
-                model: model.displayName, detail: "new local file(s): \(added.prefix(3).joined(separator: ", "))"
-            )
-        }
+        return added.isEmpty ? nil : "new local file(s): \(added.prefix(3).joined(separator: ", "))"
     }
 
     private struct LocalCleanupResult {
