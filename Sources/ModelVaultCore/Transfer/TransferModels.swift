@@ -115,12 +115,15 @@ public struct DryRunOperation: Sendable, Hashable, Identifiable {
 
 public struct PreFlightReport: Sendable {
     public let direction: TransferDirection
-    /// Of every model that was checked, including those that can't be archived.
+    /// Of every model that was checked, including those that won't be archived.
     public let modelNames: [String]
     /// The order to archive the models in, so that this frees `reclaimableLocalBytes`: their positions in the models that
-    /// were checked. Leaves out those that can't be archived, and the sizes and operations here don't include them either.
-    /// Empty for a restore.
+    /// were checked. Leaves out those that can't be archived, or that another one has all files of. The sizes and operations
+    /// here don't include them either. Empty for a restore.
     public let archiveOrder: [Int]
+    /// Whether models were left out only because removing one takes files of another. With `keepLocalCopyOnArchive`, they can
+    /// be archived too.
+    public let leavesOutOverlappingModels: Bool
     public let totalTransferBytes: Int64
     public let reclaimableLocalBytes: Int64
     public let sharedLocalBytesRetained: Int64
@@ -145,6 +148,7 @@ public struct PreFlightReport: Sendable {
         direction: TransferDirection,
         modelNames: [String],
         archiveOrder: [Int] = [],
+        leavesOutOverlappingModels: Bool = false,
         totalTransferBytes: Int64,
         reclaimableLocalBytes: Int64,
         sharedLocalBytesRetained: Int64 = 0,
@@ -157,6 +161,7 @@ public struct PreFlightReport: Sendable {
         self.direction = direction
         self.modelNames = modelNames
         self.archiveOrder = archiveOrder
+        self.leavesOutOverlappingModels = leavesOutOverlappingModels
         self.totalTransferBytes = totalTransferBytes
         self.reclaimableLocalBytes = reclaimableLocalBytes
         self.sharedLocalBytesRetained = sharedLocalBytesRetained

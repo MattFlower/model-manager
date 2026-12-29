@@ -10,18 +10,20 @@ struct PreFlightSheet: View {
     @State private var keepLocalCopy = false
 
     private var isArchive: Bool { request.direction == .archive }
+    private var plan: PendingTransferRequest.Plan { request.plan(keepingLocalCopies: keepLocalCopy) }
+    private var report: PreFlightReport { plan.report }
 
     private var selectionSummary: String {
-        let selected = request.report.modelNames.count
-        guard !request.report.hasBlockingIssues, request.entries.count < selected else { return "\(selected) model(s) selected" }
-        return "\(request.entries.count) of \(selected) selected model(s) can be archived"
+        let selected = report.modelNames.count
+        guard !report.hasBlockingIssues, plan.entries.count < selected else { return "\(selected) model(s) selected" }
+        return "\(plan.entries.count) of \(selected) selected model(s) will be archived"
     }
 
     private var displayedDryRunOperations: [DryRunOperation] {
         if isArchive && keepLocalCopy {
-            return request.report.dryRunOperations.filter { $0.verb != "DELETE_LOCAL" && $0.verb != "TRASH_LOCAL" }
+            return report.dryRunOperations.filter { $0.verb != "DELETE_LOCAL" && $0.verb != "TRASH_LOCAL" }
         }
-        return request.report.dryRunOperations
+        return report.dryRunOperations
     }
 
     var body: some View {
@@ -41,21 +43,21 @@ struct PreFlightSheet: View {
 
             GroupBox("Summary") {
                 VStack(alignment: .leading, spacing: 6) {
-                    LabeledContent("Data to Transfer", value: ByteFormatting.format(request.report.totalTransferBytes))
+                    LabeledContent("Data to Transfer", value: ByteFormatting.format(report.totalTransferBytes))
                     if isArchive {
                         LabeledContent(
                             "Local Space Reclaimed",
-                            value: keepLocalCopy ? "0 B (Copy-Only Backup)" : ByteFormatting.format(request.report.reclaimableLocalBytes)
+                            value: keepLocalCopy ? "0 B (Copy-Only Backup)" : ByteFormatting.format(report.reclaimableLocalBytes)
                         )
-                        if request.report.sharedLocalBytesRetained > 0 {
-                            LabeledContent("Shared Blobs Kept on Mac", value: ByteFormatting.format(request.report.sharedLocalBytesRetained))
+                        if report.sharedLocalBytesRetained > 0 {
+                            LabeledContent("Shared Blobs Kept on Mac", value: ByteFormatting.format(report.sharedLocalBytesRetained))
                         }
                         LabeledContent("Verification", value: state.config.verificationMode.displayName)
                         LabeledContent("Local Cleanup", value: keepLocalCopy ? "Keep Local Copy" : state.config.cleanupMode.displayName)
                     } else {
                         LabeledContent("After Restore", value: state.config.restoreBehavior.displayName)
                     }
-                    if let freeAfter = request.report.targetFreeAfterBytes {
+                    if let freeAfter = report.targetFreeAfterBytes {
                         LabeledContent(
                             isArchive ? "Share Free Space After Move" : "Mac Free Space After Restore",
                             value: ByteFormatting.format(max(0, freeAfter))
@@ -71,11 +73,11 @@ struct PreFlightSheet: View {
                     .font(.callout)
             }
 
-            if !request.report.warnings.isEmpty {
+            if !report.warnings.isEmpty {
                 GroupBox("Safety Checks") {
                     ScrollView {
                         VStack(alignment: .leading, spacing: 8) {
-                            ForEach(request.report.warnings) { w in
+                            ForEach(report.warnings) { w in
                                 HStack(alignment: .top, spacing: 8) {
                                     Image(systemName: icon(for: w.severity))
                                         .foregroundStyle(color(for: w.severity))
@@ -147,7 +149,7 @@ struct PreFlightSheet: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .keyboardShortcut(.defaultAction)
-                .disabled(request.report.hasBlockingIssues)
+                .disabled(report.hasBlockingIssues)
             }
         }
         .padding(20)
