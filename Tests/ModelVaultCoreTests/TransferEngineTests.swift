@@ -2086,6 +2086,23 @@ struct TransferEngineTests {
         }
     }
 
+    @Test("Files in a folder named like a file that macOS makes, such as `._a`, are archived and restored, but such files aren't (MM-80)")
+    func filesInFolderNamedLikeSystemFile() async throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        let names = ["model.safetensors", "._backup/weights.bin", "._backup/._older/weights.bin", ".DS_Store/weights.bin"]
+        let data = Data(repeating: 0x35, count: 4096)
+        for name in names + ["._model.safetensors", "._backup/._weights.bin", "._backup/.DS_Store"] { try sandbox.writeFile("my-models/A/\(name)", data: data) }
+
+        let model = try #require(await ProviderRegistry().scanAll(env: sandbox.environment(), customFolders: ["~/my-models"]).models.first)
+        #expect(Set(model.files.map(\.relativePath)) == Set(names))
+        let engine = TransferEngine(vault: VaultStore(rootURL: sandbox.vaultURL), database: try CatalogDatabase(path: sandbox.dbURL.path))
+        let archive = try await engine.archive(model: model, options: testOptions(home: sandbox.homeURL))
+        #expect(!FileManager.default.fileExists(atPath: model.fullPath))
+        _ = try await engine.restore(manifest: archive, options: testOptions(home: sandbox.homeURL))
+        for name in names { #expect((try? Data(contentsOf: URL(fileURLWithPath: model.fullPath + "/" + name))) == data) }
+    }
+
     @Test("A Hugging Face snapshot's links in a package are archived and restored (MM-80)")
     func huggingFaceLinksInPackage() async throws {
         let sandbox = try SyntheticSandbox()
@@ -2199,7 +2216,9 @@ struct TransferEngineTests {
     }
 
     @Test("Restoring is blocked if it would delete a local file or link that the archive lacks (MM-80)", arguments: [
-        ("encoder.mlpackage/Data/weights.bin", false), ("line\nbreak.txt", false), ("linked.safetensors", true)
+        ("encoder.mlpackage/Data/weights.bin", false), ("line\nbreak.txt", false), ("linked.safetensors", true),
+        ("experiments.tmp/final.safetensors", false), ("old.part/final.safetensors", false), ("._backup/weights.bin", false),
+        (".DS_Store/weights.bin", false)
     ])
     func restoreKeepsUnarchivedLocalFiles(path: String, isLink: Bool) async throws {
         let sandbox = try SyntheticSandbox()
@@ -2231,6 +2250,54 @@ struct TransferEngineTests {
         try FileManager.default.moveItem(at: folder, to: sandbox.homeURL.appendingPathComponent("moved"))
         _ = try await engine.restore(manifest: archive, options: options)
         #expect(try Data(contentsOf: folder.appendingPathComponent("model.safetensors")) == weights)
+    }
+
+    @Test("Restoring a model's folder is blocked if a file is in its place, unless that is empty (MM-80)", arguments: [false, true])
+    func restoreKeepsFileInPlaceOfFolder(isLinked: Bool) async throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        let fm = FileManager.default
+        let weights = Data(repeating: 0x35, count: 4096), notes = Data("notes".utf8)
+        let (engine, archive, folder) = try await archivedModelWithLocalCopy(in: sandbox, weights: weights)
+        let options = testOptions(home: sandbox.homeURL)
+        try fm.removeItem(at: folder)
+        let file = try sandbox.writeFile(isLinked ? "elsewhere/notes" : "my-models/A", data: notes)
+        if isLinked { try fm.createSymbolicLink(at: folder, withDestinationURL: file) }
+
+        let report = await engine.preflightRestore(manifests: [archive], options: options)
+        let warning = try #require(report.warnings.first)
+        #expect(report.warnings.count == 1)
+        #expect(warning.severity == .blocking)
+        #expect(warning.title == "Restoring A would delete a file that is in the place of its folder")
+        #expect(warning.detail.contains(isLinked ? "/elsewhere/notes is a file" : "/my-models/A is a file"))
+        do {
+            _ = try await engine.restore(manifest: archive, options: options)
+            Issue.record("Deleted a file that isn't the model's")
+        } catch TransferError.preFlightBlocked {}
+        #expect(try Data(contentsOf: file) == notes)
+
+        try Data().write(to: file)
+        _ = try await engine.restore(manifest: archive, options: options)
+        #expect(try Data(contentsOf: folder.appendingPathComponent("model.safetensors")) == weights)
+    }
+
+    @Test("Restoring keeps a file that appears in the place of the model's folder meanwhile (MM-80)")
+    func restoreKeepsFileAddedInPlaceOfFolder() async throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        let (engine, archive, folder) = try await archivedModelWithLocalCopy(in: sandbox, weights: Data(repeating: 0x35, count: 4096))
+        try FileManager.default.removeItem(at: folder)
+        let notes = Data("notes".utf8)
+        do {
+            _ = try await engine.restore(manifest: archive, options: testOptions(home: sandbox.homeURL), onProgress: { progress in
+                if progress.phase == .committing { try? notes.write(to: folder) }
+            })
+            Issue.record("Deleted a file that isn't the model's")
+        } catch TransferError.localContentChanged(_, let detail) {
+            #expect(detail == "a file is now in the place of the model's folder")
+        }
+        #expect(try Data(contentsOf: folder) == notes)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: folder.deletingLastPathComponent().path) == ["A"])
     }
 
     @Test("Restoring replaces a damaged local copy whose other files hold nothing to lose (MM-80)")
@@ -2278,6 +2345,36 @@ struct TransferEngineTests {
             // Two names of one file, and the archive has only one of them.
             try fm.linkItem(atPath: folder.path + "/Model.safetensors", toPath: folder.path + "/model.safetensors")
             #expect(await engine.preflightRestore(manifests: [archive], options: options).hasBlockingIssues)
+        }
+    }
+
+    @Test("Restoring isn't blocked if an archived name encodes an accent in another way than the local file's name does (MM-80)", arguments: [false, true])
+    func restoreOverNameWithOtherAccentEncoding(isCaseSensitive: Bool) async throws {
+        let volume = isCaseSensitive ? try CaseSensitiveVolume() : nil
+        defer { volume?.cleanup() }
+        let sandbox = if let volume { try SyntheticSandbox(in: volume.url) } else { try SyntheticSandbox() }
+        defer { sandbox.cleanup() }
+        let data = Data(repeating: 0x35, count: 4096)
+        let (engine, saved, folder) = try await archivedModelWithLocalCopy(in: sandbox, weights: data)
+        let local = try sandbox.writeFile("my-models/A/Cafe\u{301}.safetensors", data: data)
+        let archivedName = "Caf\u{e9}.safetensors"
+        let localNames = try FileManager.default.contentsOfDirectory(atPath: folder.path).map { Array($0.utf8) }
+        try #require(localNames.count == 2 && !localNames.contains(Array(archivedName.utf8)))
+
+        let archive = ArchiveManifest(
+            archiveId: saved.archiveId, providerId: saved.providerId, displayName: saved.displayName, metadata: saved.metadata,
+            originalRoot: saved.originalRoot, originalRelativePath: saved.originalRelativePath,
+            archiveFolderRelativePath: saved.archiveFolderRelativePath, archivedAt: saved.archivedAt, totalBytes: 2 * saved.totalBytes,
+            files: saved.files + [ModelFileRecord(relativePath: archivedName, sizeBytes: 4096, sha256: saved.files[0].sha256)]
+        )
+        let options = testOptions(home: sandbox.homeURL)
+        #expect(await engine.preflightRestore(manifests: [archive], options: options).warnings.map(\.title) == ["Local copy already exists for A"])
+
+        if isCaseSensitive {
+            // A second name of the same file, which the archive lacks.
+            try FileManager.default.linkItem(at: local, to: folder.appendingPathComponent("cafe\u{301}.safetensors"))
+            let warning = try #require(await engine.preflightRestore(manifests: [archive], options: options).blockingWarnings.first)
+            #expect(warning.detail.contains("has 1 file(s) or link(s) that aren't in the archive, such as cafe\u{301}.safetensors. "))
         }
     }
 

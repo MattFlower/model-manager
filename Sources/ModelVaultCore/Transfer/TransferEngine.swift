@@ -582,7 +582,15 @@ public actor TransferEngine {
                     detail: "The local copy has \(unarchivedLocalPaths.count) file(s) or link(s) that aren't in the archive, such as \(examples). To restore this archive and keep them, first move the local copy somewhere else. Archiving the model again would save them on the share, but replaces this archive, along with any files that only it has."
                 ))
             }
-            if let localCopyPath, !wouldReplaceWithIncomplete, unarchivedLocalPaths.isEmpty {
+            let isFileInPlaceOfFolder = Self.isFileInPlaceOfFolder(at: resolvedDestURL, for: manifest)
+            if isFileInPlaceOfFolder {
+                warnings.append(SafetyWarning(
+                    severity: .blocking,
+                    title: "Restoring \(name) would delete a file that is in the place of its folder",
+                    detail: "\(MessageText.singleLine(resolvedDestURL.path)) is a file, not the model's folder. To restore this archive, first move that file somewhere else."
+                ))
+            }
+            if let localCopyPath, !wouldReplaceWithIncomplete, unarchivedLocalPaths.isEmpty, !isFileInPlaceOfFolder {
                 warnings.append(SafetyWarning(
                     severity: .warning,
                     title: "Local copy already exists for \(name)",
@@ -856,18 +864,33 @@ public actor TransferEngine {
         // folder or, after a link, to another place than its name says.
         let archivedPaths = (archive.files.map(\.relativePath) + archive.symlinks.map(\.linkPath))
             .map { PathHelpers.components($0).filter { $0 != "." }.joined(separator: "/") }
-        let unarchived = Set(files + links).subtracting(archivedPaths)
-            // An unfinished download can also be a folder, such as Safari's `.download`.
-            .filter { path in !PathHelpers.components(path).contains { PathHelpers.isIncompleteFile(name: String($0)) } }
+        // Compared by their bytes, because some file systems, unlike a Mac's own, tell two encodings of an accent apart.
+        let archivedBytes = Set(archivedPaths.map { Array($0.utf8) })
+        let unarchived = (files + links).filter { !archivedBytes.contains(Array($0.utf8)) }
+            .filter { path in
+                // Safari's unfinished downloads are folders. A folder such as `experiments.tmp` can hold finished files.
+                let names = PathHelpers.components(path).map { $0.lowercased() }
+                return !PathHelpers.isIncompleteFile(name: names.last ?? "") && !names.dropLast().contains { $0.hasSuffix(".download") }
+            }
         guard !unarchived.isEmpty else { return [] }
-        // On a volume that ignores case, an archived path that differs only in case is the same file. If the folder lists both
-        // paths, they are two names, even if those are hard links to one file.
-        let listedPaths = Set(walk.files.map(\.relativePath) + walk.symlinks.map(\.linkPath))
-        let spellings = Dictionary(grouping: archivedPaths.filter { !listedPaths.contains($0) }, by: VaultStore.ignoringCase)
+        // An archived path that differs only in case or in how it encodes an accent is the same file if the volume ignores that.
+        // If the folder lists both paths, they are two names, even if those are hard links to one file.
+        let listedBytes = Set((walk.files.map(\.relativePath) + walk.symlinks.map(\.linkPath)).map { Array($0.utf8) })
+        let volume = try? url.resourceValues(forKeys: [.volumeSupportsCaseSensitiveNamesKey])
+        let comparable = volume?.volumeSupportsCaseSensitiveNames == true ? { $0 } : VaultStore.ignoringCase
+        let spellings = Dictionary(grouping: archivedPaths.filter { !listedBytes.contains(Array($0.utf8)) }, by: comparable)
         return unarchived.filter { path in
-            itemIdentities(of: spellings[VaultStore.ignoringCase(path)] ?? [], in: url)
+            itemIdentities(of: spellings[comparable(path)] ?? [], in: url)
                 .isDisjoint(with: itemIdentities(of: [path], in: url))
         }.sorted()
+    }
+
+    /// Whether there is a file at `url`, where the folder of the model in `archive` goes. It isn't the model's, so restoring
+    /// must not delete it, unless it is empty.
+    private static func isFileInPlaceOfFolder(at url: URL, for archive: ArchiveManifest) -> Bool {
+        archive.providerId != .ollama && !archive.isSingleFile
+            && FileManager.default.fileExists(atPath: url.path) && !PathHelpers.isDirectory(at: url)
+            && PathHelpers.fileAttributes(at: url).size > 0
     }
 
     /// Whether an archived link will work once the local copy at `repoPaths` has been replaced. It must lead to a file
@@ -1818,6 +1841,11 @@ public actor TransferEngine {
                         guard added.isEmpty else {
                             throw TransferError.localContentChanged(
                                 model: manifest.displayName, detail: "new local file(s): \(added.prefix(3).joined(separator: ", "))"
+                            )
+                        }
+                        guard !Self.isFileInPlaceOfFolder(at: resolvedDestURL, for: manifest) else {
+                            throw TransferError.localContentChanged(
+                                model: manifest.displayName, detail: "a file is now in the place of the model's folder"
                             )
                         }
                         try fm.removeItem(at: resolvedDestURL)
