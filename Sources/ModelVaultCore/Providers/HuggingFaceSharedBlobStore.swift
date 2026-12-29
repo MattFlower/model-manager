@@ -202,11 +202,10 @@ enum HuggingFaceSharedBlobStore {
         let removed = try storeAndRepo(repoURL)
         var needed: Set<FileIdentity> = []
         for archive in archives {
-            for (link, path) in archive.unarchivedFiles(inRoot: hubPath) {
+            for entry in archive.cleanupTargetPaths(inRoot: hubPath) {
                 // If the restored link may lead to another name of the file, the file counts as needed by whatever name.
-                let isCertain = archive.leadsWhereItsNameSays(link)
-                try followLinks(from: [], linkTargets: [path]) { path, file in
-                    if !isCertain || file.st_nlink == 1 || mayLead(path, into: removed) {
+                try followLinks(from: [], linkTargets: entry.paths) { path, file in
+                    if !entry.isCertain || file.st_nlink == 1 || mayLead(path, into: removed) {
                         needed.insert(FileIdentity(file))
                     }
                 }

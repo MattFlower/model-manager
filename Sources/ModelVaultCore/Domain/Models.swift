@@ -593,13 +593,214 @@ public struct ArchiveManifest: Codable, Sendable, Hashable, Identifiable {
     /// ".." leads to the parent of the folder that the link leads to, which can't be told by name. So this is true only if
     /// each ".." is at the start of the target, where it leaves folders that restoring creates.
     func leadsWhereItsNameSays(_ link: SymlinkRecord) -> Bool {
+        leadsWhereItsNameSays(link, exactSymlinkFolders: Self.exactSymlinkFolderKeys(of: symlinks), foldedSymlinkFolders: nil)
+    }
+
+    private static func ignoringCase(_ part: Substring) -> String {
+        String(part).folding(options: .caseInsensitive, locale: nil)
+    }
+
+    private static func exactSymlinkFolderKeys(of symlinks: [SymlinkRecord]) -> Set<[Substring]> {
+        Set(symlinks.compactMap { symlink in
+            let parts = PathHelpers.componentsResolvedByName(symlink.linkPath)
+            return parts.isEmpty ? nil : parts
+        })
+    }
+
+    private static func foldedSymlinkFolderKeys(of symlinks: [SymlinkRecord]) -> Set<[String]> {
+        Set(symlinks.compactMap { symlink in
+            let parts = PathHelpers.componentsResolvedByName(symlink.linkPath)
+            return parts.isEmpty ? nil : parts.map(ignoringCase)
+        })
+    }
+
+    private func leadsWhereItsNameSays(
+        _ link: SymlinkRecord,
+        exactSymlinkFolders: Set<[Substring]>,
+        foldedSymlinkFolders: Set<[String]>?
+    ) -> Bool {
         let target = PathHelpers.components(link.target)
         if PathHelpers.isAbsolute(link.target) { return !target.contains("..") }
         let folders = PathHelpers.components("\(originalRelativePath)/\(link.linkPath)").dropLast()
-        guard PathHelpers.components(originalRelativePath).count == 1, !folders.contains(".."),
-              !symlinks.contains(where: { link.linkPath.hasPrefix($0.linkPath + "/") }) else { return false }
+        guard PathHelpers.components(originalRelativePath).count == 1, !folders.contains("..") else { return false }
+        let linkParents = PathHelpers.components(link.linkPath).dropLast().filter { $0 != "." }
+        if !linkParents.isEmpty {
+            let foldedParents = foldedSymlinkFolders == nil ? nil : linkParents.map(Self.ignoringCase)
+            for depth in 1...linkParents.count {
+                if exactSymlinkFolders.contains(Array(linkParents.prefix(depth))) { return false }
+                if let foldedSymlinkFolders, let foldedParents,
+                   foldedSymlinkFolders.contains(Array(foldedParents.prefix(depth))) {
+                    return false
+                }
+            }
+        }
         let start = target.prefix { $0 == "." || $0 == ".." }
         return start.count { $0 == ".." } <= folders.count { $0 != "." } && !target.dropFirst(start.count).contains("..")
+    }
+
+    /// Whether this Hugging Face archive has any link that may lead outside the repo folder, either by name or because its
+    /// path has `..` after a folder that may be a link.
+    var mayLinkOutsideRepo: Bool {
+        guard providerId == .huggingFace, !symlinks.isEmpty else { return false }
+        let repoPath = PathHelpers.expandTilde(originalRoot) + "/" + originalRelativePath
+        let repo = PathHelpers.componentsResolvedByName(repoPath)
+        let exactFolders = Self.exactSymlinkFolderKeys(of: symlinks)
+        let foldedFolders = Self.foldedSymlinkFolderKeys(of: symlinks)
+        return symlinks.contains { link in
+            let target = PathHelpers.componentsResolvedByName(
+                PathHelpers.isAbsolute(link.target) ? link.target : "\(repoPath)/\(link.linkPath)/../\(link.target)"
+            )
+            return !target.starts(with: repo)
+                || !leadsWhereItsNameSays(link, exactSymlinkFolders: exactFolders, foldedSymlinkFolders: foldedFolders)
+        }
+    }
+
+    /// The paths on disk that this Hugging Face archive's links may lead to outside the repo when restored in `root`, with
+    /// whether the path by name is certain to be where the link leads.
+    ///
+    /// When `leadsWhereItsNameSays` is false, `..` after a link to a folder can lead somewhere other than what resolving by
+    /// name says. In that case this also includes the path as written once it leaves the restored repo, so cleanup follows
+    /// folder links on disk before going up.
+    func cleanupTargetPaths(inRoot root: String) -> [(paths: [String], isCertain: Bool)] {
+        guard providerId == .huggingFace, !symlinks.isEmpty else { return [] }
+        let repoPath = root + "/" + originalRelativePath
+        let repo = PathHelpers.componentsResolvedByName(repoPath)
+        let exactFolders = Self.exactSymlinkFolderKeys(of: symlinks)
+        let foldedFolders = Self.foldedSymlinkFolderKeys(of: symlinks)
+
+        lazy var repoPrefixes: [[Substring]] = {
+            let repoParts = PathHelpers.components(originalRelativePath).filter { $0 != "." }
+            guard !repoParts.isEmpty, !repoParts.contains("..") else { return [] }
+            let rootParts = PathHelpers.componentsResolvedByName(root)
+            var prefixes: [[Substring]] = [rootParts + repoParts]
+            if rootParts.count > 1, rootParts[0] == "private", ["var", "tmp", "etc"].contains(rootParts[1]) {
+                prefixes.append(Array(rootParts.dropFirst()) + repoParts)
+            }
+            let expandedOriginalRoot = PathHelpers.expandTilde(originalRoot)
+            if PathHelpers.isAbsolute(expandedOriginalRoot) {
+                let originalRepo = PathHelpers.componentsResolvedByName(expandedOriginalRoot) + repoParts
+                if !prefixes.contains(originalRepo) { prefixes.append(originalRepo) }
+            }
+            return prefixes
+        }()
+        lazy var symlinkMaps: (exact: [[Substring]: String], folded: [[String]: String]) = {
+            var exact: [[Substring]: String] = [:]
+            var folded: [[String]: String] = [:]
+            // Restore creates links in manifest order, replacing earlier ones at the same path, so the last record wins.
+            for symlink in symlinks {
+                let parts = PathHelpers.components(symlink.linkPath).filter { $0 != "." }
+                guard !parts.isEmpty, !parts.contains("..") else { continue }
+                exact[parts] = symlink.target
+                folded[parts.map(Self.ignoringCase)] = symlink.target
+            }
+            return (exact, folded)
+        }()
+
+        return symlinks.compactMap { link in
+            let byNameComponents = PathHelpers.componentsResolvedByName(
+                PathHelpers.isAbsolute(link.target) ? link.target : "\(repoPath)/\(link.linkPath)/../\(link.target)"
+            )
+            let byNamePath = byNameComponents.starts(with: repo) ? nil : "/" + byNameComponents.joined(separator: "/")
+            let isCertain = leadsWhereItsNameSays(
+                link, exactSymlinkFolders: exactFolders, foldedSymlinkFolders: foldedFolders
+            )
+            if isCertain {
+                return byNamePath.map { ([$0], true) }
+            }
+            var paths = byNamePath.map { [$0] } ?? []
+            func append(_ path: String?) {
+                if let path, !paths.contains(path) { paths.append(path) }
+            }
+            let primaryPrefix = repoPrefixes.first ?? []
+            append(walkDiskPath(
+                of: link, repoPrefix: primaryPrefix, symlinksExact: symlinkMaps.exact, symlinksFolded: nil, requireRepoMatch: false
+            ))
+            append(walkDiskPath(
+                of: link, repoPrefix: primaryPrefix, symlinksExact: nil, symlinksFolded: symlinkMaps.folded, requireRepoMatch: false
+            ))
+            if PathHelpers.isAbsolute(link.target) {
+                for aliasPrefix in repoPrefixes.dropFirst() {
+                    append(walkDiskPath(
+                        of: link, repoPrefix: aliasPrefix, symlinksExact: symlinkMaps.exact, symlinksFolded: nil, requireRepoMatch: true
+                    ))
+                    append(walkDiskPath(
+                        of: link, repoPrefix: aliasPrefix, symlinksExact: nil, symlinksFolded: symlinkMaps.folded, requireRepoMatch: true
+                    ))
+                }
+            }
+            return paths.isEmpty ? nil : (paths, false)
+        }
+    }
+
+    /// Single deterministic walk of `link` assuming the restored repo sits at `repoPrefix`, using either exact-case or
+    /// case-folded matching consistently throughout. Keeping the two modes separate avoids exponential branching and ensures
+    /// a folded match can never shadow an exact-case folder or distinct sibling repo on a case-sensitive volume.
+    private func walkDiskPath(
+        of link: SymlinkRecord,
+        repoPrefix: [Substring],
+        symlinksExact: [[Substring]: String]?,
+        symlinksFolded: [[String]: String]?,
+        requireRepoMatch: Bool
+    ) -> String? {
+        guard !link.target.isEmpty else { return nil }
+        let targetParts = PathHelpers.components(link.target).filter { $0 != "." }
+        var current: [Substring]
+        var remaining: [Substring]
+        if PathHelpers.isAbsolute(link.target) {
+            current = []
+            remaining = Array(targetParts.reversed())
+        } else {
+            guard !repoPrefix.isEmpty else { return nil }
+            let linkParentParts = Array(PathHelpers.components(link.linkPath).filter { $0 != "." }.dropLast())
+            current = repoPrefix
+            remaining = Array((linkParentParts + targetParts).reversed())
+        }
+
+        let foldedPrefix = symlinksFolded == nil ? nil : repoPrefix.map(Self.ignoringCase)
+        func isInRepo(_ path: [Substring]) -> Bool {
+            guard !repoPrefix.isEmpty, path.count >= repoPrefix.count else { return false }
+            if let foldedPrefix {
+                return path.prefix(repoPrefix.count).map(Self.ignoringCase) == foldedPrefix
+            }
+            return path.starts(with: repoPrefix)
+        }
+
+        var enteredRepo = !PathHelpers.isAbsolute(link.target)
+        var linksFollowed = 0
+
+        while let part = remaining.popLast() {
+            let inRepo = isInRepo(current)
+            if inRepo { enteredRepo = true }
+            if part == ".." {
+                if inRepo {
+                    current.removeLast()
+                } else {
+                    current.append("..")
+                }
+                continue
+            }
+            current.append(part)
+            guard isInRepo(current) else { continue }
+            enteredRepo = true
+            guard current.count > repoPrefix.count else { continue }
+            let relInRepo = Array(current.dropFirst(repoPrefix.count))
+            let nextTarget = symlinksFolded != nil
+                ? symlinksFolded?[relInRepo.map(Self.ignoringCase)]
+                : symlinksExact?[relInRepo]
+            guard let nextTarget else { continue }
+            linksFollowed += 1
+            guard linksFollowed <= Int(MAXSYMLINKS), !nextTarget.isEmpty else { return nil }
+            let nextParts = PathHelpers.components(nextTarget).filter { $0 != "." }
+            if PathHelpers.isAbsolute(nextTarget) {
+                current = []
+            } else {
+                current.removeLast()
+            }
+            remaining += nextParts.reversed()
+        }
+
+        guard !isInRepo(current), !requireRepoMatch || enteredRepo else { return nil }
+        return "/" + current.joined(separator: "/")
     }
 }
 
