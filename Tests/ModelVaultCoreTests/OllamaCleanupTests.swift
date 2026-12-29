@@ -331,6 +331,54 @@ struct OllamaCleanupTests {
         #expect(batch(repaired.models, in: repaired) == (repaired.totalLocalAllocatedBytes, 0))
     }
 
+    enum ChangeDuringScan: CaseIterable { case none, modelsSwapFiles, modelIsRenamed, modelGetsFilesOfOther }
+
+    @Test("A scan counts a file as shared if an Ollama model starts to use it after the models were listed (MM-69)",
+          arguments: ChangeDuringScan.allCases)
+    func modelsChangeDuringScan(change: ChangeDuringScan) async throws {
+        let fixture = try await Fixture()
+        defer { fixture.sandbox.cleanup() }
+        let root = DiscoveredRoot(providerId: .ollama, path: fixture.root.path, label: "Ollama", source: "test")
+        let manifest = URL(fileURLWithPath: fixture.removed.fullPath)
+        let contents = try Data(contentsOf: manifest)
+        let otherContents = try Data(contentsOf: fixture.otherManifest)
+
+        let result = OllamaProvider().scanCountingBlobs(
+            root: root, env: fixture.sandbox.environment(), installStatus: .installed
+        ) { path, otherFolders in
+            switch change {
+            case .none: break
+            case .modelsSwapFiles:
+                try otherContents.write(to: manifest)
+                try contents.write(to: fixture.otherManifest)
+            case .modelIsRenamed:
+                try FileManager.default.moveItem(at: manifest, to: manifest.deletingLastPathComponent().appendingPathComponent("new"))
+            case .modelGetsFilesOfOther: try otherContents.write(to: manifest)
+            }
+            return try OllamaProvider.liveLocalBlobs(in: path, otherFolders: otherFolders)
+        }
+
+        // They are listed as they were before the change.
+        #expect(Set(result.models.map(\.id)) == [fixture.removed.id, fixture.other.id])
+        let blob = "blobs/\(fixture.unsharedBlob.lastPathComponent)"
+        let otherBlob = try #require(fixture.other.files.first { $0.relativePath.hasPrefix("blobs/") && !$0.isSharedBlob }).relativePath
+        let unshared = result.models.flatMap(\.files).filter { $0.relativePath.hasPrefix("blobs/") && !$0.isSharedBlob }
+        let expected: Set<String> = switch change {
+        case .none: [blob, otherBlob]
+        case .modelsSwapFiles: []
+        case .modelIsRenamed: [otherBlob]
+        case .modelGetsFilesOfOther: [blob] // No model needs it any more.
+        }
+        #expect(Set(unshared.map(\.relativePath)) == expected)
+
+        // A selection of one model shows the same sizes as the model itself.
+        let counts = ProviderRegistry.holderCounts(for: result.models, ollamaRefCounts: [root.path: try result.blobRefCounts.get()])
+        for model in result.models {
+            let batch = ProviderRegistry.computeBatchReclaimableBytes(selected: [model], sharedBlobRefCounts: counts)
+            #expect(batch == (model.reclaimableBytes, model.sharedBytes))
+        }
+    }
+
     @Test("A scan says so if the only Ollama manifest can't be read, although it lists no model")
     func onlyManifestIsUnreadable() async throws {
         let sandbox = try SyntheticSandbox()
