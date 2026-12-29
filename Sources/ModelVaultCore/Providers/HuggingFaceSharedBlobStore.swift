@@ -81,10 +81,11 @@ enum HuggingFaceSharedBlobStore {
         while true {
             // A new URL each time, because a URL can keep the attributes it has read.
             let attrs = PathHelpers.fileAttributes(at: URL(fileURLWithPath: url.path))
-            let after = try? fileStatus(url.path, followLinks: false)
+            // If the file is gone by now, reading again would lose what was just read.
+            guard let after = try? fileStatus(url.path, followLinks: false) else { return (attrs, nil) }
             attemptsLeft -= 1
-            if before.map(FileIdentity.init) == after.map(FileIdentity.init) || attemptsLeft == 0 {
-                return (attrs, after.flatMap { $0.st_nlink > 1 ? FileIdentity($0).text : nil })
+            if before.map(FileIdentity.init) == FileIdentity(after) || attemptsLeft == 0 {
+                return (attrs, after.st_nlink > 1 ? FileIdentity(after).text : nil)
             }
             before = after
         }
