@@ -77,7 +77,9 @@ struct OllamaSharedBlobsFolderTests {
         }
 
         var blobs: Set<String> {
-            Set((try? fm.contentsOfDirectory(atPath: root.resolvingSymlinksInPath().path + "/blobs/")) ?? [])
+            // One of the folders may be missing.
+            let names = [root, otherRoot].lazy.compactMap { try? fm.contentsOfDirectory(atPath: $0.path + "/blobs/") }.first
+            return Set(names ?? [])
         }
     }
 
@@ -220,6 +222,80 @@ struct OllamaSharedBlobsFolderTests {
 
         _ = try await fixture.engine.archive(model: removed, options: fixture.options())
         #expect(fixture.blobs == [fixture.sharedBlob, fixture.unsharedBlob, fixture.otherUnsharedBlob])
+    }
+
+    enum PlaceInScan: CaseIterable { case otherIsMissing, defaultIsMissing, defaultIsLinkToOther }
+
+    @Test("Removing an Ollama model keeps the files that a folder which appeared after the scan uses", arguments: PlaceInScan.allCases)
+    func otherFolderAppearsAfterScan(place: PlaceInScan) async throws {
+        let isDefault = place != .otherIsMissing
+        let fixture = try Fixture(linkIsInOther: !isDefault)
+        defer { fixture.sandbox.cleanup() }
+        let fm = FileManager.default
+        let folder = isDefault ? fixture.root : fixture.otherRoot
+        let elsewhere = fixture.sandbox.homeURL.appendingPathComponent("disconnected")
+        try fm.moveItem(at: folder, to: elsewhere)
+        if place == .defaultIsLinkToOther { try fm.createSymbolicLink(at: folder, withDestinationURL: fixture.otherRoot) }
+        let scan = await fixture.scan()
+        try #require(scan.models.count == 1)
+        let removed = scan.models[0]
+        // As if its disk was connected.
+        if place == .defaultIsLinkToOther { try fm.removeItem(at: folder) }
+        try fm.moveItem(at: elsewhere, to: folder)
+
+        let shared = fixture.bytes(fixture.sharedBlob)
+        let report = await fixture.preview([removed])
+        #expect(report.sharedLocalBytesRetained == shared)
+        #expect(report.reclaimableLocalBytes == removed.allocatedBytes - shared)
+        _ = try await fixture.engine.archive(model: removed, options: fixture.options())
+        #expect(fixture.blobs == [fixture.sharedBlob, isDefault ? fixture.unsharedBlob : fixture.otherUnsharedBlob])
+        #expect(await fixture.scan().models.map(\.hasIncompleteFiles) == [false])
+    }
+
+    @Test("A place for an Ollama folder that has none after the scan doesn't keep files", arguments: PlaceInScan.allCases)
+    func otherFolderStaysMissing(place: PlaceInScan) async throws {
+        let isDefault = place != .otherIsMissing
+        let fixture = try Fixture(linkIsInOther: !isDefault)
+        defer { fixture.sandbox.cleanup() }
+        let fm = FileManager.default
+        let folder = isDefault ? fixture.root : fixture.otherRoot
+        try fm.removeItem(at: folder)
+        if place == .defaultIsLinkToOther { try fm.createSymbolicLink(at: folder, withDestinationURL: fixture.otherRoot) }
+        let scan = await fixture.scan()
+        try #require(scan.models.count == 1)
+        let removed = scan.models[0]
+        #expect(scan.warnings.isEmpty)
+        #expect(removed.sharedBytes == 0)
+        if place == .defaultIsLinkToOther {
+            #expect(await fixture.preview([removed]).reclaimableLocalBytes == removed.allocatedBytes)
+            try fm.removeItem(at: folder)
+        }
+
+        let report = await fixture.preview([removed])
+        #expect(report.reclaimableLocalBytes == removed.allocatedBytes)
+        #expect(!report.warnings.contains { $0.title == "Ollama files will stay on Mac" })
+        _ = try await fixture.engine.archive(model: removed, options: fixture.options())
+        #expect(fixture.blobs == [isDefault ? fixture.unsharedBlob : fixture.otherUnsharedBlob])
+    }
+
+    @Test("A scan records another place for an Ollama folder whose path differs only in how it writes an accent")
+    func otherPlaceInAnotherUnicodeForm() async throws {
+        let fixture = try Fixture()
+        defer { fixture.sandbox.cleanup() }
+        let base = fixture.sandbox.homeURL.path
+        let home = base + "/Jos\u{e9}"
+        try FileManager.default.createDirectory(atPath: home + "/.ollama", withIntermediateDirectories: true)
+        try FileManager.default.moveItem(atPath: fixture.root.path, toPath: home + "/.ollama/models")
+        func paths(environmentPath: String) async -> [[Data]] {
+            let environment = ProviderEnvironment(
+                homeDirectory: home, envVars: ["OLLAMA_MODELS": environmentPath], searchPaths: [], applicationDirectories: []
+            )
+            return await ProviderRegistry().scanAll(env: environment).models.map { $0.otherOllamaFolders.map { Data($0.path.utf8) } }
+        }
+
+        #expect(await paths(environmentPath: home + "/.ollama/models") == [[]])
+        let otherForm = base + "/Jose\u{301}/.ollama/models"
+        #expect(await paths(environmentPath: otherForm).map(\.count) == [1])
     }
 
     @Test("Removing an Ollama model looks again whether another folder has the same blobs", arguments: [false, true])

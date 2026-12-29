@@ -258,7 +258,8 @@ public struct LocalModel: Codable, Sendable, Hashable, Identifiable {
     /// `files` of this or another model. By `ModelFileRecord.hardLinkID`.
     public let unlistedHardLinks: [String: [String]]
     public let ollamaBlobDigests: [String]
-    /// For an Ollama model, the other models folders that the scan found. Models there may use the same files.
+    /// For an Ollama model, the other places where Ollama may keep models, even if there was nothing in the scan. Models there
+    /// may use the same files.
     public let otherOllamaFolders: [OtherOllamaFolder]
     public let modifiedAt: Date?
     public let accessedAt: Date?
