@@ -33,18 +33,21 @@ enum HuggingFaceSharedBlobStore {
 
         lazy var holdersInHub = holders ?? StoreHolders(hubURL: hubURL)
         let filesInFolder = walk.files.indices
-        for (blobURL, links) in linksByBlob {
-            let attrs = PathHelpers.fileAttributes(at: blobURL)
-            let hardLinkID = PathHelpers.hardLinkID(ofFileAt: blobURL)
+        // Two names in the store can be hard links to one file, whose disk space counts once.
+        let blobsByFile = Dictionary(grouping: linksByBlob.keys) { PathHelpers.hardLinkID(ofFileAt: $0) ?? $0.path }
+        for blobURLs in blobsByFile.values {
+            let attrs = PathHelpers.fileAttributes(at: blobURLs[0])
+            let hardLinkID = PathHelpers.hardLinkID(ofFileAt: blobURLs[0])
             // The repo folder can also hold hard links to the stored file, such as when `replaceStoreLinks` could replace
             // only some of the links. They are names of the same file, so its disk space is counted for the links below.
             let hardLinks = hardLinkID == nil ? [] : filesInFolder.filter { walk.files[$0].hardLinkID == hardLinkID }
-            let isShared = holdersInHub.isHeld(blobURL, outsideRepoAt: repoURL)
+            let isShared = holdersInHub.isHeld(blobURLs, outsideRepoAt: repoURL)
             for index in hardLinks {
                 walk.allocatedBytes -= walk.files[index].allocatedBytes
                 walk.files[index] = walk.files[index].hardLink(hardLinkID, allocatedBytes: 0, isShared: isShared)
             }
-            for (index, link) in links.enumerated() {
+            let links = blobURLs.flatMap { blobURL in (linksByBlob[blobURL] ?? []).map { (blobURL, $0) } }
+            for (index, (blobURL, link)) in links.enumerated() {
                 walk.files.append(ModelFileRecord(
                     relativePath: link.linkPath,
                     absolutePath: blobURL.path,
@@ -301,16 +304,20 @@ enum HuggingFaceSharedBlobStore {
             return users.count + Int(file.st_nlink) - 1
         }
 
-        /// Whether another repo, or a hard link that isn't in this repo's folder, keeps this file's data on disk. True when
-        /// that can't be established.
-        func isHeld(_ blobURL: URL, outsideRepoAt repoURL: URL) -> Bool {
+        /// Whether another repo, or a hard link that isn't in this repo's folder or `blobURLs`, keeps this file's data on disk.
+        /// True when that can't be established. `blobURLs` are the names in the store by which this repo uses the file.
+        func isHeld(_ blobURLs: [URL], outsideRepoAt repoURL: URL) -> Bool {
             // Read from the folder again, because the walk can list a file that is renamed meanwhile under both names. Read
             // before the file's link count, so that a link made in between can only make the file look shared.
-            let namesInRepo = PathHelpers.hardLinkID(ofFileAt: blobURL) == nil ? [:] : PathHelpers.hardLinkNames(in: repoURL)
-            guard let users = users(of: blobURL), let file = try? fileStatus(blobURL.path, followLinks: false),
-                  let repo = try? fileStatus(repoURL.path, followLinks: false),
-                  Int(file.st_nlink) - 1 <= namesInRepo[FileIdentity(file)]?.count ?? 0 else { return true }
-            return users.contains { $0 != FileIdentity(repo) } || !items(linkingTo: blobURL, throughRepoAt: repoURL).isEmpty
+            let hasHardLinks = blobURLs.contains { PathHelpers.hardLinkID(ofFileAt: $0) != nil }
+            let namesInRepo = hasHardLinks ? PathHelpers.hardLinkNames(in: repoURL) : [:]
+            guard let repo = try? fileStatus(repoURL.path, followLinks: false) else { return true }
+            return blobURLs.contains { blobURL in
+                // Each name has its own `.refs`, which may list other repos.
+                guard let users = users(of: blobURL), let file = try? fileStatus(blobURL.path, followLinks: false),
+                      Int(file.st_nlink) - blobURLs.count <= namesInRepo[FileIdentity(file)]?.count ?? 0 else { return true }
+                return users.contains { $0 != FileIdentity(repo) } || !items(linkingTo: blobURL, throughRepoAt: repoURL).isEmpty
+            }
         }
 
         /// The other items in the hub that link to a hard link to this file in this repo. While there are any, cleanup of the
