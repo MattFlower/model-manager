@@ -1775,6 +1775,8 @@ public actor TransferEngine {
     /// stay if any other archive can't be read, because that one might need them.
     /// If its folder now holds a different archive, that folder stays. If the folder has a manifest that can't be opened,
     /// it might hold a different archive, so nothing is deleted.
+    /// Nothing is deleted either if a folder above its own is a broken link: the archive may still be there once a disk is
+    /// connected again, and other archives need the link.
     /// If its folder is a link to something that doesn't exist, the link is deleted. The archive's files may still be there
     /// once a disk is connected again, so `onWarning` then gets a message for the user that says where, even if this throws
     /// later.
@@ -1911,6 +1913,9 @@ public actor TransferEngine {
 
         let folder = vault.archiveDirectoryURL(for: manifest)
         guard try check({ try vault.hasFolder(of: manifest) }) else {
+            if let broken = try check({ try vault.brokenLink(aboveFolderOf: manifest) }) {
+                throw TransferError.archiveBehindBrokenLink(model: manifest.displayName, link: broken.folder, target: broken.target)
+            }
             guard let link = vault.link(inPlaceOfFolderOf: manifest) else { return nil }
             return try await hideBrokenLink(link, of: manifest)
         }

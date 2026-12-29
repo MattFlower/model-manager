@@ -114,6 +114,9 @@ struct MessageTextTests {
         .linkedFileMissing(model: "Solo", path: name),
         .archiveNotDeleted(model: name, detail: "a"),
         .archiveNotDeleted(model: "Solo", detail: name),
+        .archiveBehindBrokenLink(model: name, link: "archives/ollama", target: "/disk"),
+        .archiveBehindBrokenLink(model: "Solo", link: name, target: "/disk"),
+        .archiveBehindBrokenLink(model: "Solo", link: "archives/ollama", target: name),
         .ioFailure(path: name, underlying: "a"),
     ])
     func transferErrorIsOneLine(error: TransferError) {
