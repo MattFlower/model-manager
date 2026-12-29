@@ -864,17 +864,19 @@ public actor TransferEngine {
         // folder or, after a link, to another place than its name says.
         let archivedPaths = (archive.files.map(\.relativePath) + archive.symlinks.map(\.linkPath))
             .map { PathHelpers.components($0).filter { $0 != "." }.joined(separator: "/") }
-        let unarchived = Set(files + links).subtracting(archivedPaths)
+        // Compared by their bytes, because some file systems, unlike a Mac's own, tell two encodings of an accent apart.
+        let archivedBytes = Set(archivedPaths.map { Array($0.utf8) })
+        let unarchived = (files + links).filter { !archivedBytes.contains(Array($0.utf8)) }
             .filter { path in
                 // Safari's unfinished downloads are folders. A folder such as `experiments.tmp` can hold finished files.
                 let names = PathHelpers.components(path).map { $0.lowercased() }
                 return !PathHelpers.isIncompleteFile(name: names.last ?? "") && !names.dropLast().contains { $0.hasSuffix(".download") }
             }
         guard !unarchived.isEmpty else { return [] }
-        // On a volume that ignores case, an archived path that differs only in case is the same file. If the folder lists both
-        // paths, they are two names, even if those are hard links to one file.
-        let listedPaths = Set(walk.files.map(\.relativePath) + walk.symlinks.map(\.linkPath))
-        let spellings = Dictionary(grouping: archivedPaths.filter { !listedPaths.contains($0) }, by: VaultStore.ignoringCase)
+        // An archived path that differs only in case or in how it encodes an accent is the same file if the volume ignores that.
+        // If the folder lists both paths, they are two names, even if those are hard links to one file.
+        let listedBytes = Set((walk.files.map(\.relativePath) + walk.symlinks.map(\.linkPath)).map { Array($0.utf8) })
+        let spellings = Dictionary(grouping: archivedPaths.filter { !listedBytes.contains(Array($0.utf8)) }, by: VaultStore.ignoringCase)
         return unarchived.filter { path in
             itemIdentities(of: spellings[VaultStore.ignoringCase(path)] ?? [], in: url)
                 .isDisjoint(with: itemIdentities(of: [path], in: url))

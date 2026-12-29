@@ -2086,13 +2086,13 @@ struct TransferEngineTests {
         }
     }
 
-    @Test("Files in a folder whose name starts with `._` are archived and restored, but not the `._` files that macOS makes (MM-80)")
-    func filesInFolderNamedLikeAppleDouble() async throws {
+    @Test("Files in a folder named like a file that macOS makes, such as `._a`, are archived and restored, but such files aren't (MM-80)")
+    func filesInFolderNamedLikeSystemFile() async throws {
         let sandbox = try SyntheticSandbox()
         defer { sandbox.cleanup() }
-        let names = ["model.safetensors", "._backup/weights.bin", "._backup/._older/weights.bin"]
+        let names = ["model.safetensors", "._backup/weights.bin", "._backup/._older/weights.bin", ".DS_Store/weights.bin"]
         let data = Data(repeating: 0x35, count: 4096)
-        for name in names + ["._model.safetensors", "._backup/._weights.bin"] { try sandbox.writeFile("my-models/A/\(name)", data: data) }
+        for name in names + ["._model.safetensors", "._backup/._weights.bin", "._backup/.DS_Store"] { try sandbox.writeFile("my-models/A/\(name)", data: data) }
 
         let model = try #require(await ProviderRegistry().scanAll(env: sandbox.environment(), customFolders: ["~/my-models"]).models.first)
         #expect(Set(model.files.map(\.relativePath)) == Set(names))
@@ -2217,7 +2217,8 @@ struct TransferEngineTests {
 
     @Test("Restoring is blocked if it would delete a local file or link that the archive lacks (MM-80)", arguments: [
         ("encoder.mlpackage/Data/weights.bin", false), ("line\nbreak.txt", false), ("linked.safetensors", true),
-        ("experiments.tmp/final.safetensors", false), ("old.part/final.safetensors", false), ("._backup/weights.bin", false)
+        ("experiments.tmp/final.safetensors", false), ("old.part/final.safetensors", false), ("._backup/weights.bin", false),
+        (".DS_Store/weights.bin", false)
     ])
     func restoreKeepsUnarchivedLocalFiles(path: String, isLink: Bool) async throws {
         let sandbox = try SyntheticSandbox()
@@ -2345,6 +2346,27 @@ struct TransferEngineTests {
             try fm.linkItem(atPath: folder.path + "/Model.safetensors", toPath: folder.path + "/model.safetensors")
             #expect(await engine.preflightRestore(manifests: [archive], options: options).hasBlockingIssues)
         }
+    }
+
+    @Test("Restoring isn't blocked if an archived name encodes an accent in another way than the local file's name does (MM-80)")
+    func restoreOverNameWithOtherAccentEncoding() async throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        let data = Data(repeating: 0x35, count: 4096)
+        let (engine, saved, folder) = try await archivedModelWithLocalCopy(in: sandbox, weights: data)
+        try sandbox.writeFile("my-models/A/cafe\u{301}.safetensors", data: data)
+        let archivedName = "caf\u{e9}.safetensors"
+        let localNames = try FileManager.default.contentsOfDirectory(atPath: folder.path).map { Array($0.utf8) }
+        try #require(localNames.count == 2 && !localNames.contains(Array(archivedName.utf8)))
+
+        let archive = ArchiveManifest(
+            archiveId: saved.archiveId, providerId: saved.providerId, displayName: saved.displayName, metadata: saved.metadata,
+            originalRoot: saved.originalRoot, originalRelativePath: saved.originalRelativePath,
+            archiveFolderRelativePath: saved.archiveFolderRelativePath, archivedAt: saved.archivedAt, totalBytes: 2 * saved.totalBytes,
+            files: saved.files + [ModelFileRecord(relativePath: archivedName, sizeBytes: 4096, sha256: saved.files[0].sha256)]
+        )
+        let report = await engine.preflightRestore(manifests: [archive], options: testOptions(home: sandbox.homeURL))
+        #expect(report.warnings.map(\.title) == ["Local copy already exists for A"])
     }
 
     /// A `..` can lead out of the model's folder or, after a link, to another place in it than its name says.
