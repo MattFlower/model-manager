@@ -49,7 +49,7 @@ struct TransferQueueView: View {
                         .monospacedDigit()
 
                         if let file = progress.currentFile {
-                            Text(file)
+                            Text(MessageText.singleLine(file))
                                 .font(.caption2.monospaced())
                                 .foregroundStyle(.secondary)
                                 .lineLimit(1)

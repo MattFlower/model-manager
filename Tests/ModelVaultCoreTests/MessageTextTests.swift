@@ -124,6 +124,21 @@ struct MessageTextTests {
         #expect(MessageText.failure(of: "Solo", error: error) == "Solo: \(message)")
     }
 
+    @Test("The error about a failed checksum shows the start of both checksums on one line, with text direction controls escaped")
+    func checksumsAreOnOneLine() {
+        let error = TransferError.verificationFailed(file: "a", expected: "bad\nname\u{202E}1234567", actual: "0123456789\n\u{202C}ab")
+        #expect(error.localizedDescription == #"SHA-256 verification FAILED for a (expected bad\nname\u{202E}123…, got 0123456789\n\u{202C}…). "#
+            + "Local copy was NOT touched.")
+    }
+
+    @Test("The error about a failed checksum stays short if a checksum has many invisible characters after a letter")
+    func checksumWithManyInvisibleCharactersIsCutOff() {
+        let expected = "a" + String(repeating: "\u{FE0F}", count: 10_000)
+        let error = TransferError.verificationFailed(file: "a", expected: expected, actual: "0123456789abcdef")
+        let shown = "a" + String(repeating: #"\u{FE0F}"#, count: 11)
+        #expect(error.localizedDescription == "SHA-256 verification FAILED for a (expected \(shown)…, got 0123456789ab…). Local copy was NOT touched.")
+    }
+
     @Test("The error about an archive with many problems names the first ones and says how many more there are", arguments: [
         (count: 3, shown: "1; 2; 3"), (4, "1; 2; 3; and 1 more"), (20, "1; 2; 3; and 17 more"),
     ])
