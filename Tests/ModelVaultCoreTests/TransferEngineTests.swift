@@ -2281,8 +2281,10 @@ struct TransferEngineTests {
         }
     }
 
-    @Test("Restoring isn't blocked if the archive's manifest spells a path in a roundabout way (MM-80)", arguments: ["./", ".//", "sub/../"])
-    func restoreWithRoundaboutPath(prefix: String) async throws {
+    /// A `..` can lead out of the model's folder or, after a link, to another place in it than its name says.
+    @Test("Restoring is blocked if an archived path matches a local file only without its `..`, but not without its `.` (MM-80)",
+          arguments: ["./", ".//", "../", "sub/../"], [false, true])
+    func restoreWithRoundaboutPath(prefix: String, isLink: Bool) async throws {
         let sandbox = try SyntheticSandbox()
         defer { sandbox.cleanup() }
         let (engine, saved, _) = try await archivedModelWithLocalCopy(in: sandbox, weights: Data(repeating: 0x35, count: 4096))
@@ -2290,10 +2292,14 @@ struct TransferEngineTests {
             archiveId: saved.archiveId, providerId: saved.providerId, displayName: saved.displayName, metadata: saved.metadata,
             originalRoot: saved.originalRoot, originalRelativePath: saved.originalRelativePath,
             archiveFolderRelativePath: saved.archiveFolderRelativePath, archivedAt: saved.archivedAt, totalBytes: saved.totalBytes,
-            files: saved.files.map { ModelFileRecord(relativePath: prefix + $0.relativePath, sizeBytes: $0.sizeBytes, sha256: $0.sha256) }
+            files: isLink ? [] : saved.files.map {
+                ModelFileRecord(relativePath: prefix + $0.relativePath, sizeBytes: $0.sizeBytes, sha256: $0.sha256)
+            },
+            symlinks: isLink ? saved.files.map { SymlinkRecord(linkPath: prefix + $0.relativePath, target: "elsewhere") } : []
         )
         let report = await engine.preflightRestore(manifests: [archive], options: testOptions(home: sandbox.homeURL))
-        #expect(report.warnings.map(\.title) == ["Local copy already exists for A"])
+        let isBlocked = report.warnings.contains { $0.title == "Restoring A would delete local files that its archive lacks" }
+        #expect(isBlocked == prefix.contains(".."))
     }
 
     @Test("Restoring keeps the local copy if a file that the archive lacks appears in it meanwhile (MM-80)")

@@ -852,9 +852,10 @@ public actor TransferEngine {
         let walk = try PathHelpers.walkDirectory(rootURL: url)
         let files = walk.files.filter { $0.sizeBytes > 0 }.map(\.relativePath)
         let links = walk.symlinks.map(\.linkPath).filter { FileManager.default.fileExists(atPath: url.path + "/" + $0) }
-        // An edited manifest can have paths such as `./<name>`.
+        // An edited manifest can have paths such as `./<name>`. A path with `..` matches nothing, because it can lead out of the
+        // folder or, after a link, to another place than its name says.
         let archivedPaths = (archive.files.map(\.relativePath) + archive.symlinks.map(\.linkPath))
-            .map { PathHelpers.componentsResolvedByName($0).joined(separator: "/") }
+            .map { PathHelpers.components($0).filter { $0 != "." }.joined(separator: "/") }
         let unarchived = Set(files + links).subtracting(archivedPaths)
             // An unfinished download can also be a folder, such as Safari's `.download`.
             .filter { path in !PathHelpers.components(path).contains { PathHelpers.isIncompleteFile(name: String($0)) } }
