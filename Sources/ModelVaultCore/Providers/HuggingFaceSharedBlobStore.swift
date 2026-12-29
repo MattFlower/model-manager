@@ -526,7 +526,11 @@ enum HuggingFaceSharedBlobStore {
               let blob = try? fileStatus(blobURL.path, followLinks: false) else {
             return nil
         }
-        let entries = Set(manifest.split(whereSeparator: \.isNewline).map(String.init))
+        // By byte, because a path can have other characters that count as line breaks, such as U+2028. One at the end of a
+        // line can be part of either, so both readings count.
+        let entries = Set(manifest.utf8.split(separator: UInt8(ascii: "\n")).flatMap { line in
+            [line, line.last == UInt8(ascii: "\r") ? line.dropLast() : line].map { String(Substring($0)) }
+        }.filter { !$0.isEmpty })
         guard !entries.isEmpty else { return nil }
 
         var live: Set<String> = []

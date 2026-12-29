@@ -81,6 +81,9 @@ public struct SharedFilesNeededByArchives: Sendable {
         /// If there's no archive, the model with hard links to the files that something else in the cache links to. Cleanup of
         /// that model then keeps the stored files, but cleanup of other models doesn't.
         var linkedModel: String?
+        /// If true, `linkedModel` uses the files itself, and `endsWithModel` uses them by other names in the store. This matters
+        /// only if both are archived, because otherwise the files count as shared anyway.
+        var isForOtherName = false
         /// The model whose archiving ends this need. Nil if none does.
         let endsWithModel: String?
         let paths: Set<String>
@@ -102,7 +105,7 @@ public struct SharedFilesNeededByArchives: Sendable {
     /// Looks for files of `models` that `archives` or links in the cache need.
     public init(of models: [LocalModel], by archives: KnownArchives) {
         let sources = models.filter(\.usesHuggingFaceSharedStore)
-        var needs = Self.needs(ofLinksInto: sources, among: models)
+        var needs = Self.needs(ofLinksInto: sources, among: models) + Self.needs(ofOtherNamesIn: sources)
         switch archives.archives {
         case .success(let archives):
             needs += archives.compactMap { archive in
@@ -147,6 +150,29 @@ public struct SharedFilesNeededByArchives: Sendable {
         }
     }
 
+    /// For files with several names in a hub's store: while a repo uses one name, cleanup of other repos keeps the others too.
+    /// Leaves out files that no repo uses by every name, because no order frees those.
+    private static func needs(ofOtherNamesIn sources: [LocalModel]) -> [Need] {
+        struct HubFile: Hashable { let hub: String, hardLinkID: String }
+        var pathsByFile: [HubFile: [String: Set<String>]] = [:] // Then by model.
+        for model in sources {
+            for file in model.files where model.isInSharedStore(file) {
+                guard let hardLinkID = file.hardLinkID, let path = file.absolutePath else { continue }
+                pathsByFile[HubFile(hub: model.rootPath, hardLinkID: hardLinkID), default: [:]][model.id, default: []].insert(path)
+            }
+        }
+        return pathsByFile.values.flatMap { pathsByModel -> [Need] in
+            let all = pathsByModel.values.reduce(into: Set<String>()) { $0.formUnion($1) }
+            guard pathsByModel.values.contains(all) else { return [] }
+            return pathsByModel.flatMap { id, paths in
+                pathsByModel.compactMap { otherId, otherPaths in
+                    let onlyOwn = paths.subtracting(otherPaths)
+                    return onlyOwn.isEmpty ? nil : Need(linkedModel: id, isForOtherName: true, endsWithModel: otherId, paths: onlyOwn)
+                }
+            }
+        }
+    }
+
     /// The same without what archives need, for when another vault is chosen.
     public var withoutArchives: SharedFilesNeededByArchives {
         SharedFilesNeededByArchives(needs: needs.filter { $0.archive == nil }, mayNeedAny: false)
@@ -181,6 +207,7 @@ public struct SharedFilesNeededByArchives: Sendable {
                 if !paths.isEmpty { links.append((linking, id, paths)) }
                 continue
             }
+            if need.isForOtherName { continue }
             let othersPaths = pathsByModel.reduce(into: Set<String>()) { if $1.key != id { $0.formUnion($1.value) } }
             // An old archive is gone by the time its own model is cleaned up.
             let paths = need.archive == nil ? need.paths : need.paths.subtracting(ownPaths)
@@ -238,13 +265,14 @@ public struct SharedFilesNeededByArchives: Sendable {
             for path in storePaths[index] { lastUse[path] = step }
         }
         return needs.compactMap { need in
+            if need.isForOtherName, need.endsWithModel.flatMap({ position[$0] }) == nil { return nil }
             let end = need.endsWithModel.flatMap { position[$0] } ?? .max
             let paths = need.paths.filter { path in
                 guard let last = lastUse[path], last < end else { return false }
                 return need.linkedModel.map { position[$0] == last } ?? true
             }
             guard !paths.isEmpty else { return nil }
-            return Need(archive: need.archive, linkedModel: need.linkedModel, endsWithModel: need.endsWithModel, paths: paths)
+            return Need(archive: need.archive, linkedModel: need.linkedModel, isForOtherName: need.isForOtherName, endsWithModel: need.endsWithModel, paths: paths)
         }
     }
 }

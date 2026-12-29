@@ -1356,7 +1356,8 @@ struct SharedBlobStoreTests {
     }
 
     enum OtherHolder: CaseIterable {
-        case none, hardLinkInRepo, repoBySecondName, linkInRefsOfSecondName, unusedThirdName, hardLinkElsewhere
+        case none, hardLinkInRepo, repoBySecondName, linkInRefsOfSecondName, oddLinkInRefsOfSecondName, oddLinkEndInRefsOfSecondName
+        case unusedThirdName, hardLinkElsewhere
 
         var keepsFile: Bool { self != .none && self != .hardLinkInRepo }
     }
@@ -1384,6 +1385,9 @@ struct SharedBlobStoreTests {
             try fm.linkItem(at: fixture.storeBlob, to: fixture.hub.appendingPathComponent("models--org--A/blobs/third-etag"))
         case .repoBySecondName: links.append("models--org--B/blobs/etag")
         case .linkInRefsOfSecondName: links.append("../outside/blobs/etag")
+        // Characters that count as line breaks in text, but not in `.refs`.
+        case .oddLinkInRefsOfSecondName: links.append("../outside/a\u{2028}b\u{85}c/etag")
+        case .oddLinkEndInRefsOfSecondName: links.append("../outside/etag\r")
         case .unusedThirdName: _ = try addName(String(repeating: "d4", count: 32))
         case .hardLinkElsewhere:
             try fm.linkItem(at: fixture.storeBlob, to: fixture.sandbox.homeURL.appendingPathComponent("elsewhere.gguf"))
@@ -1408,6 +1412,9 @@ struct SharedBlobStoreTests {
         #expect(batch == (model.reclaimableBytes, model.sharedBytes))
 
         #expect(try await fixture.freeLocalCopy(of: model) == model.reclaimableBytes)
+        for link in links.dropFirst() where other != .repoBySecondName {
+            #expect(try Data(contentsOf: fixture.hub.appendingPathComponent(link)) == Self.weights)
+        }
         if !other.keepsFile {
             #expect(!fixture.storeBlobExists)
             #expect(!fm.fileExists(atPath: secondName.path))
@@ -1944,6 +1951,60 @@ struct SharedBlobStoreTests {
         let inCapitals = entries.map { $0.withArchiveFolder($0.archiveFolderRelativePath.uppercased()) }
         #expect(try known.updated(withIndex: entries, of: fixture.vault).archives.get().map(\.differentManifests.count) == [1])
         #expect(try known.updated(withIndex: inCapitals, of: fixture.vault).archives.get().map(\.differentManifests.count) == [0])
+    }
+
+    /// The names of a stored file in the store that each repo uses.
+    enum NameUse: CaseIterable {
+        case oneUsesBoth, oneUsesBothAndTwoUseOneEach, bothUseBoth, eachUsesOne
+
+        var namesByRepo: [(repo: String, names: [Int])] {
+            switch self {
+            case .oneUsesBoth: [("A", [0, 1]), ("B", [1])]
+            case .oneUsesBothAndTwoUseOneEach: [("A", [0, 1]), ("B", [0]), ("C", [1])]
+            case .bothUseBoth: [("A", [0, 1]), ("B", [0, 1])]
+            case .eachUsesOne: [("A", [0]), ("B", [1])]
+            }
+        }
+    }
+
+    @Test("A stored file with two names in the store is freed if a selected repo uses both, whichever is selected first (MM-35)",
+          arguments: NameUse.allCases, [false, true])
+    func twoStoreNamesInSelection(use: NameUse, isReversed: Bool) async throws {
+        let repos = use.namesByRepo.map(\.repo)
+        let fixture = try Fixture(repos: repos)
+        defer { fixture.sandbox.cleanup() }
+        let fm = FileManager.default
+        let hash = String(Self.xetHash.reversed())
+        let secondName = fixture.hub.appendingPathComponent("blobs/\(hash.prefix(2))/\(hash)")
+        try fm.createDirectory(at: secondName.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try fm.linkItem(at: fixture.storeBlob, to: secondName)
+        let names = [fixture.storeBlob, secondName]
+        var entries = ["", ""]
+        for (repo, used) in use.namesByRepo {
+            try fm.removeItem(at: fixture.hub.appendingPathComponent("models--org--\(repo)/blobs/\(Self.etag)"))
+            for (index, name) in used.enumerated() {
+                let link = "models--org--\(repo)/blobs/\(index == 0 ? Self.etag : "second-etag")"
+                try fm.createSymbolicLink(atPath: fixture.hub.appendingPathComponent(link).path, withDestinationPath: names[name].path)
+                entries[name] += link + "\n"
+            }
+        }
+        for (name, text) in zip(names, entries) { try Data(text.utf8).write(to: HuggingFaceSharedBlobStore.manifestURL(for: name)) }
+
+        let scan = await fixture.scan()
+        let bytes = PathHelpers.fileAttributes(at: fixture.storeBlob).allocated
+        let selected = try select(isReversed ? repos.reversed() : repos, from: scan)
+        // Another repo still uses the file if any is left out.
+        for left in selected {
+            let rest = selected.filter { $0.id != left.id }
+            #expect(reclaimable(rest, in: scan, by: .none) == rest.reduce(0) { $0 + $1.allocatedBytes - bytes })
+        }
+        let isFreed = use != .eachUsesOne
+        let expected = scan.totalLocalAllocatedBytes - (isFreed ? 0 : bytes)
+        #expect(reclaimable(selected, in: scan, by: .none) == expected)
+        let (promised, freed) = try await archiveAll(selected, in: fixture)
+        #expect(promised == expected)
+        #expect(freed == expected)
+        #expect(names.contains { fm.fileExists(atPath: $0.path) } == !isFreed)
     }
 
     @Test("What an old archive needs of a repo outside the selection doesn't change the size or the order")
