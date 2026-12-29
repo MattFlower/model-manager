@@ -323,7 +323,7 @@ struct SharedBlobStoreTests {
     }
 
     enum Doubt: CaseIterable {
-        case unknownStoreVersion, missingManifest, emptyManifest, lockHeld
+        case unknownStoreVersion, missingManifest, emptyManifest, blankManifest, lockHeld
     }
 
     @Test("Cleanup keeps the stored file whenever its users can't be established", arguments: Doubt.allCases)
@@ -340,6 +340,8 @@ struct SharedBlobStoreTests {
             try FileManager.default.removeItem(at: fixture.refs)
         case .emptyManifest:
             try Data().write(to: fixture.refs)
+        case .blankManifest:
+            try Data("\r\n".utf8).write(to: fixture.refs)
         case .lockHeld:
             lock = open(fixture.storeBlob.path + ".lock", O_WRONLY | O_CREAT, 0o666)
             try #require(flock(lock, LOCK_EX | LOCK_NB) == 0)
@@ -1357,7 +1359,7 @@ struct SharedBlobStoreTests {
 
     enum OtherHolder: CaseIterable {
         case none, hardLinkInRepo, repoBySecondName, linkInRefsOfSecondName, oddLinkInRefsOfSecondName, oddLinkEndInRefsOfSecondName
-        case unusedThirdName, hardLinkElsewhere
+        case linkInRefsWithCarriageReturns, unusedThirdName, hardLinkElsewhere
 
         var keepsFile: Bool { self != .none && self != .hardLinkInRepo }
     }
@@ -1384,7 +1386,7 @@ struct SharedBlobStoreTests {
         case .hardLinkInRepo:
             try fm.linkItem(at: fixture.storeBlob, to: fixture.hub.appendingPathComponent("models--org--A/blobs/third-etag"))
         case .repoBySecondName: links.append("models--org--B/blobs/etag")
-        case .linkInRefsOfSecondName: links.append("../outside/blobs/etag")
+        case .linkInRefsOfSecondName, .linkInRefsWithCarriageReturns: links.append("../outside/blobs/etag")
         // Characters that count as line breaks in text, but not in `.refs`.
         case .oddLinkInRefsOfSecondName: links.append("../outside/a\u{2028}b\u{85}c/etag")
         case .oddLinkEndInRefsOfSecondName: links.append("../outside/etag\r")
@@ -1397,7 +1399,8 @@ struct SharedBlobStoreTests {
             try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
             try fm.createSymbolicLink(atPath: url.path, withDestinationPath: secondName.path)
         }
-        try Data(links.map { $0 + "\n" }.joined().utf8).write(to: HuggingFaceSharedBlobStore.manifestURL(for: secondName))
+        let lineBreak = other == .linkInRefsWithCarriageReturns ? "\r" : "\n"
+        try Data(links.map { $0 + lineBreak }.joined().utf8).write(to: HuggingFaceSharedBlobStore.manifestURL(for: secondName))
 
         let scan = await fixture.scan()
         let model = try #require(scan.models.first { $0.displayName == "org/A" })
