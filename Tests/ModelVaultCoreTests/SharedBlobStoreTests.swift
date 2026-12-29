@@ -1359,7 +1359,7 @@ struct SharedBlobStoreTests {
 
     enum OtherHolder: CaseIterable {
         case none, hardLinkInRepo, repoBySecondName, linkInRefsOfSecondName, oddLinkInRefsOfSecondName, oddLinkEndInRefsOfSecondName
-        case linkInRefsWithCarriageReturns, unusedThirdName, hardLinkElsewhere
+        case linkInRefsWithCarriageReturns, oddLinkInRefsWithWindowsLineBreaks, unusedThirdName, hardLinkElsewhere
 
         var keepsFile: Bool { self != .none && self != .hardLinkInRepo }
     }
@@ -1388,7 +1388,7 @@ struct SharedBlobStoreTests {
         case .repoBySecondName: links.append("models--org--B/blobs/etag")
         case .linkInRefsOfSecondName, .linkInRefsWithCarriageReturns: links.append("../outside/blobs/etag")
         // Characters that count as line breaks in text, but not in `.refs`.
-        case .oddLinkInRefsOfSecondName: links.append("../outside/a\u{2028}b\u{85}c/etag")
+        case .oddLinkInRefsOfSecondName, .oddLinkInRefsWithWindowsLineBreaks: links.append("../outside/a\u{2028}b\u{85}c/etag")
         case .oddLinkEndInRefsOfSecondName: links.append("../outside/etag\r")
         case .unusedThirdName: _ = try addName(String(repeating: "d4", count: 32))
         case .hardLinkElsewhere:
@@ -1399,7 +1399,11 @@ struct SharedBlobStoreTests {
             try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
             try fm.createSymbolicLink(atPath: url.path, withDestinationPath: secondName.path)
         }
-        let lineBreak = other == .linkInRefsWithCarriageReturns ? "\r" : "\n"
+        let lineBreak = switch other {
+        case .linkInRefsWithCarriageReturns: "\r"
+        case .oddLinkInRefsWithWindowsLineBreaks: "\r\n"
+        default: "\n"
+        }
         try Data(links.map { $0 + lineBreak }.joined().utf8).write(to: HuggingFaceSharedBlobStore.manifestURL(for: secondName))
 
         let scan = await fixture.scan()
@@ -2008,6 +2012,36 @@ struct SharedBlobStoreTests {
         #expect(promised == expected)
         #expect(freed == expected)
         #expect(names.contains { fm.fileExists(atPath: $0.path) } == !isFreed)
+    }
+
+    @Test("A selected folder with one of a stored file's two names doesn't change what the repos free by the other (MM-35)")
+    func folderWithOneOfTwoStoreNames() {
+        let paths = ["ab", "cd"].map { "/hub/blobs/\($0)/\(String(repeating: $0, count: 32))" }
+        func model(_ provider: ProviderID, _ name: String, listing paths: [String]) -> LocalModel {
+            LocalModel(
+                providerId: provider, displayName: name, rootPath: "/hub", relativePath: name, fullPath: "/hub/\(name)",
+                totalBytes: 4096 * Int64(paths.count), allocatedBytes: 4096, fileCount: paths.count,
+                files: paths.enumerated().map { index, path in
+                    ModelFileRecord(
+                        relativePath: "blobs/\(index)", absolutePath: path, sizeBytes: 4096, allocatedBytes: index == 0 ? 4096 : 0,
+                        isSharedBlob: true, hardLinkID: "1:2"
+                    )
+                }
+            )
+        }
+        let both = model(.huggingFace, "models--org--A", listing: paths)
+        let one = model(.huggingFace, "models--org--B", listing: [paths[0]])
+        let folder = model(.custom, "folder", listing: [paths[0]])
+        // Each repo counts for both names.
+        var counts = ["1:2": 4]
+        for path in paths { counts[ProviderRegistry.storeNameKey(Data(path.utf8), ofFile: "1:2")] = 2 }
+        func batch(_ selected: [LocalModel]) -> (reclaimableBytes: Int64, remainingSharedBytes: Int64) {
+            ProviderRegistry.computeBatchReclaimableBytes(selected: selected, sharedBlobRefCounts: counts)
+        }
+        #expect(batch([one, both, folder]) == (4096, 0))
+        #expect(batch([one, both]) == (4096, 0))
+        #expect(batch([both, folder]) == (0, 4096))
+        #expect(batch([one, folder]) == (0, 4096))
     }
 
     @Test("What an old archive needs of a repo outside the selection doesn't change the size or the order")

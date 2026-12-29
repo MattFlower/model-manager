@@ -516,10 +516,10 @@ enum HuggingFaceSharedBlobStore {
         blobURL.appendingPathExtension("refs")
     }
 
-    /// The `.refs` entries that still link to `blobURL`, or nil if the store or its manifest can't be trusted.
+    /// The `.refs` entries that still link to `blobURL`, maybe with repeats, or nil if the store or its manifest can't be trusted.
     /// Entries are hints: each one is checked on disk. A link to another name of the file, such as a hard link in a repo that
     /// was put back from the Trash, counts only if that name is in the store or in one of `folders`.
-    private static func liveReferences(to blobURL: URL, orToHardLinksIn folders: Set<FileIdentity> = []) -> Set<String>? {
+    private static func liveReferences(to blobURL: URL, orToHardLinksIn folders: Set<FileIdentity> = []) -> [String]? {
         let storeURL = blobURL.deletingLastPathComponent().deletingLastPathComponent()
         let hubURL = storeURL.deletingLastPathComponent()
         let markerURL = storeURL.appendingPathComponent(".huggingface-shared-blobs")
@@ -533,10 +533,13 @@ enum HuggingFaceSharedBlobStore {
         guard !entriesByAnyLineBreak.isEmpty else { return nil }
         // A path can have characters that count as line breaks, such as U+2028, so whole lines count too. Reading an entry
         // both ways does no harm, because each is checked on disk.
-        let lines = manifest.utf8.split(separator: UInt8(ascii: "\n")).map { String(Substring($0)) }
-        let entries = Set(entriesByAnyLineBreak + lines)
+        let lines = manifest.utf8.split(separator: UInt8(ascii: "\n")).flatMap { line in
+            (line.last == UInt8(ascii: "\r") ? [line, line.dropLast()] : [line]).map { String(Substring($0)) }
+        }.filter { !$0.isEmpty }
+        // Not a set of strings, because some volumes can hold two names that are equal as strings but not as bytes.
+        let entries = entriesByAnyLineBreak + lines
 
-        var live: Set<String> = []
+        var live: [String] = []
         for entry in entries {
             // A listed path counts if it is a symlink that leads to this very file, however the link is spelled, by a name
             // that counts.
@@ -556,7 +559,7 @@ enum HuggingFaceSharedBlobStore {
             }
             if FileIdentity(target) == FileIdentity(blob),
                target.st_nlink == 1 || mayLead(path, into: folders.union([FileIdentity(store)])) {
-                live.insert(entry)
+                live.append(entry)
             }
         }
         return live
