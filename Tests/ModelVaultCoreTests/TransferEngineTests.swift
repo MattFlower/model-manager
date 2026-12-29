@@ -228,7 +228,8 @@ struct TransferEngineTests {
     @Test("An Ollama model has the same ID wherever Ollama looks for its manifest, but not in another folder (MM-64, MM-54)", arguments: [
         ("manifests/host/library/a/latest", "manifests/host/library/a/latest"),
         ("manifests-v2/host/library/a/latest", "manifests/host/library/a/latest"),
-        ("MANIFESTS-V2/host/library/a/latest", "manifests/host/library/a/latest"),
+        ("MANIFESTS/host/library/a/latest", "MANIFESTS/host/library/a/latest"),
+        ("MANIFESTS-V2/host/library/a/latest", "MANIFESTS-V2/host/library/a/latest"),
         ("manifests-v2/ollama.com/library/a/latest", "manifests/registry.ollama.ai/library/a/latest"),
         ("manifests/ollama.com/library/a/latest", "manifests/registry.ollama.ai/library/a/latest"),
         ("manifests/OLLAMA.COM/library/a/latest", "manifests/registry.ollama.ai/library/a/latest"),

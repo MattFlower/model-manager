@@ -150,6 +150,21 @@ struct OllamaManifestsV2Tests {
 
         func removeEverything() throws { try FileManager.default.removeItem(at: store.root) }
 
+        /// Makes `derived` the only model, with its manifest only in `folder`, such as `manifests/ollama.com`. As Ollama
+        /// does, moves it unchanged: `manifests-v2` has a link to a file in `blobs/`, and `manifests` has the file itself.
+        func moveDerivedManifest(to folder: String, contents: Data) throws {
+            let fm = FileManager.default
+            for other in ["manifests", "manifests-v2"] { try? fm.removeItem(at: store.root.appendingPathComponent(other)) }
+            try? fm.removeItem(at: store.blob("sha256-" + SyntheticSandbox.sha256Hex(contents)))
+            if folder == OllamaStore.Folder.v2.rawValue {
+                try store.link(Self.derived, to: store.addBlob(contents))
+            } else {
+                let url = store.root.appendingPathComponent("\(folder)/\(Self.derived)")
+                try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+                try contents.write(to: url)
+            }
+        }
+
         func hasEntry(_ name: String, in folder: OllamaStore.Folder) -> Bool {
             PathHelpers.isSymlink(at: store.entry(name, in: folder))
                 || FileManager.default.fileExists(atPath: store.entry(name, in: folder).path)
@@ -573,27 +588,14 @@ struct OllamaManifestsV2Tests {
     func movedFromOrToOllamaComFolder(from: String, to: String) async throws {
         let fixture = try Fixture()
         defer { fixture.sandbox.cleanup() }
-        let fm = FileManager.default
-        let linked = fixture.store.blob(fixture.derivedManifest)
-        // A link in `manifests-v2`, and a file in `manifests`.
-        func putManifest(in folder: String) throws {
-            for other in ["manifests", "manifests-v2"] { try? fm.removeItem(at: fixture.store.root.appendingPathComponent(other)) }
-            let url = fixture.store.root.appendingPathComponent("\(folder)/\(Fixture.derived)")
-            try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-            if folder.hasPrefix("manifests-v2/") {
-                try fixture.store.link(Fixture.derived, to: fixture.derivedManifest)
-            } else {
-                try fm.copyItem(at: linked, to: url)
-            }
-        }
-
-        try putManifest(in: from)
+        let contents = try Data(contentsOf: fixture.store.blob(fixture.derivedManifest))
+        try fixture.moveDerivedManifest(to: from, contents: contents)
         let model = try await fixture.model("derived:latest")
         let older = try await fixture.engine.archive(model: model, options: fixture.options(keepLocalCopy: true))
         #expect(older.originalRelativePath == "\(from)/\(Fixture.derived)")
         #expect(try fixture.vault.loadAllManifests().map(\.modelKey) == [model.id])
 
-        try putManifest(in: to)
+        try fixture.moveDerivedManifest(to: to, contents: contents)
         let moved = try await fixture.model("derived:latest")
         #expect(moved.relativePath == "\(to)/\(Fixture.derived)")
         #expect(try fixture.vault.loadAllManifests().map(\.modelKey) == [moved.id])
@@ -605,6 +607,153 @@ struct OllamaManifestsV2Tests {
         _ = try await fixture.engine.restore(manifest: newer, options: fixture.options())
         #expect(try await fixture.model("derived:latest").id == moved.id)
         #expect(OllamaProvider.manifestPaths(ofModelAt: to + "/" + Fixture.derived, in: fixture.store.root.path) == [moved.relativePath])
+    }
+
+    @Test("The local copy can be freed after Ollama moved its manifest, if the archive has the same one (MM-54)", arguments: [
+        ("manifests/ollama.com", "manifests-v2/ollama.com"), ("manifests/registry.ollama.ai", "manifests-v2/ollama.com"),
+        ("manifests-v2/ollama.com", "manifests/ollama.com"), ("manifests/ollama.com", "manifests/registry.ollama.ai"),
+    ], [false, true])
+    func freeingMovedModel(folders: (from: String, to: String), isChanged: Bool) async throws {
+        let fixture = try Fixture()
+        defer { fixture.sandbox.cleanup() }
+        let contents = try Data(contentsOf: fixture.store.blob(fixture.derivedManifest))
+        try fixture.moveDerivedManifest(to: folders.from, contents: contents)
+        let archive = try await fixture.engine.archive(
+            model: fixture.model("derived:latest"), options: fixture.options(keepLocalCopy: true)
+        )
+
+        // The changed one names the same files, so only its own contents tell that it isn't in the archive.
+        try fixture.moveDerivedManifest(to: folders.to, contents: isChanged ? contents + Data("\n".utf8) : contents)
+        let moved = try await fixture.model("derived:latest")
+        #expect(moved.id == archive.modelKey)
+        guard !isChanged else {
+            let before = fixture.store.blobs
+            await expectLocalContentChanged {
+                _ = try await fixture.engine.freeLocalSpaceIfArchived(model: moved, manifest: archive)
+            }
+            #expect(try await fixture.model("derived:latest").files.map(\.relativePath) == moved.files.map(\.relativePath))
+            #expect(fixture.store.blobs == before)
+            return
+        }
+
+        _ = try await fixture.engine.freeLocalSpaceIfArchived(model: moved, manifest: archive)
+        #expect(await fixture.names().isEmpty)
+        #expect(fixture.store.blobs.isDisjoint(with: fixture.derivedBlobs))
+        let audit = try #require(try await fixture.database.fetchAuditLog().first { $0.action == "delete_local" })
+        #expect(!audit.detail.contains("stayed on the Mac"))
+
+        _ = try await fixture.engine.restore(manifest: archive, options: fixture.options())
+        let restored = try await fixture.model("derived:latest")
+        #expect(restored.id == moved.id && !restored.hasIncompleteFiles)
+        #expect(restored.relativePath == "\(folders.from)/\(Fixture.derived)")
+    }
+
+    @Test("The local copy can be freed after Ollama deleted one of its two manifests", arguments: [
+        OllamaStore.Folder.legacy, .v2,
+    ])
+    fileprivate func freeingModelWithOneManifestLeft(deleted: OllamaStore.Folder) async throws {
+        let fixture = try Fixture()
+        defer { fixture.sandbox.cleanup() }
+        let archive = try await fixture.engine.archive(
+            model: fixture.model("all-minilm:latest"), options: fixture.options(keepLocalCopy: true)
+        )
+        try FileManager.default.removeItem(at: fixture.store.entry(Fixture.pulled, in: deleted))
+        _ = try await fixture.engine.freeLocalSpaceIfArchived(model: fixture.model("all-minilm:latest"), manifest: archive)
+        #expect(await fixture.names() == ["derived:latest"])
+        #expect(fixture.store.blobs == fixture.derivedBlobs)
+        _ = try await fixture.engine.restore(manifest: archive, options: fixture.options())
+        #expect(fixture.works(Fixture.pulled, in: .legacy) && fixture.works(Fixture.pulled, in: .v2))
+    }
+
+    @Test("An archive can't be used to free a copy of its model with another name")
+    func freeingModelWithOtherName() async throws {
+        let fixture = try Fixture()
+        defer { fixture.sandbox.cleanup() }
+        let archive = try await fixture.engine.archive(
+            model: fixture.model("derived:latest"), options: fixture.options(keepLocalCopy: true)
+        )
+        // `ollama cp`, in a version that writes only to `manifests`.
+        let copy = fixture.store.entry("library/copied/latest", in: .legacy)
+        try FileManager.default.createDirectory(at: copy.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try FileManager.default.copyItem(at: fixture.store.blob(fixture.derivedManifest), to: copy)
+        let model = try await fixture.model("copied:latest")
+        await expectLocalContentChanged { _ = try await fixture.engine.freeLocalSpaceIfArchived(model: model, manifest: archive) }
+        #expect(await fixture.names() == ["all-minilm:latest", "copied:latest", "derived:latest"])
+    }
+
+    @Test("An archive with an edited path can't be used to free a model that restoring it wouldn't bring back")
+    func freeingModelWithEditedArchivePath() async throws {
+        let fixture = try Fixture()
+        defer { fixture.sandbox.cleanup() }
+        let fm = FileManager.default
+        let folder = OllamaStore.Folder.legacy.rawValue
+        try fixture.moveDerivedManifest(to: folder, contents: Data(contentsOf: fixture.store.blob(fixture.derivedManifest)))
+        let saved = try await fixture.engine.archive(
+            model: fixture.model("derived:latest"), options: fixture.options(keepLocalCopy: true)
+        )
+        let renamed = "library/renamed/latest"
+        try fm.createDirectory(at: fixture.store.entry(renamed, in: .legacy).deletingLastPathComponent(), withIntermediateDirectories: true)
+        try fm.moveItem(at: fixture.store.entry(Fixture.derived, in: .legacy), to: fixture.store.entry(renamed, in: .legacy))
+
+        // Its ID is now that of the renamed model, but it still has the manifest under the old name.
+        let archive = changed(saved, originalRelativePath: "\(folder)/\(renamed)")
+        try fixture.vault.writeManifestAtomically(archive)
+        let model = try await fixture.model("renamed:latest")
+        try #require(archive.modelKey == model.id)
+        await expectLocalContentChanged { _ = try await fixture.engine.freeLocalSpaceIfArchived(model: model, manifest: archive) }
+        #expect(await fixture.names() == ["renamed:latest"])
+    }
+
+    @Test("A linked manifest isn't deleted if the archive has only the link to it, even if it has the same manifest elsewhere")
+    func freeingModelWithLinkedManifestThatArchiveLacks() async throws {
+        let fixture = try Fixture()
+        defer { fixture.sandbox.cleanup() }
+        let contents = try Data(contentsOf: fixture.store.blob(fixture.derivedManifest))
+        try fixture.moveDerivedManifest(to: OllamaStore.Folder.legacy.rawValue, contents: contents)
+        try fixture.store.link(Fixture.derived, to: fixture.derivedManifest)
+        let archive = try await fixture.engine.archive(
+            model: fixture.model("derived:latest"), options: fixture.options(keepLocalCopy: true)
+        )
+        try #require(archive.symlinks.count == 1 && !archive.archivedOllamaBlobNames.contains(fixture.derivedManifest))
+
+        try fixture.store.addBlob(contents)
+        let model = try await fixture.model("derived:latest")
+        await expectLocalContentChanged { _ = try await fixture.engine.freeLocalSpaceIfArchived(model: model, manifest: archive) }
+        #expect(fixture.works(Fixture.derived, in: .legacy) && fixture.works(Fixture.derived, in: .v2))
+    }
+
+    @Test("Freeing a model doesn't wait for a named pipe that replaced its moved manifest", .timeLimit(.minutes(1)))
+    func movedManifestIsNamedPipe() async throws {
+        let fixture = try Fixture()
+        defer { fixture.sandbox.cleanup() }
+        let archive = try await fixture.engine.archive(
+            model: fixture.model("derived:latest"), options: fixture.options(keepLocalCopy: true)
+        )
+        let contents = try Data(contentsOf: fixture.store.blob(fixture.derivedManifest))
+        try fixture.moveDerivedManifest(to: OllamaStore.Folder.legacy.rawValue, contents: contents)
+        let moved = try await fixture.model("derived:latest")
+        let manifest = fixture.store.entry(Fixture.derived, in: .legacy)
+        try FileManager.default.removeItem(at: manifest)
+        try #require(mkfifo(manifest.path, 0o600) == 0)
+        await expectLocalContentChanged { _ = try await fixture.engine.freeLocalSpaceIfArchived(model: moved, manifest: archive) }
+        #expect(fixture.hasEntry(Fixture.derived, in: .legacy))
+    }
+
+    @Test("Archiving a model keeps an archive whose manifest is in a folder with the same name in capitals", arguments: [
+        "MANIFESTS/registry.ollama.ai", "MANIFESTS/ollama.com", "MANIFESTS-V2/ollama.com",
+    ])
+    func archiveOfFolderInCapitals(folder: String) async throws {
+        let fixture = try Fixture()
+        defer { fixture.sandbox.cleanup() }
+        let model = try await fixture.model("derived:latest")
+        let saved = try await fixture.engine.archive(model: model, options: fixture.options(keepLocalCopy: true))
+        // On a case-sensitive volume, this is another folder. The app never saves such a path itself.
+        let edited = changed(saved, originalRelativePath: "\(folder)/\(Fixture.derived)")
+        try fixture.vault.writeManifestAtomically(edited)
+        #expect(edited.modelKey != model.id)
+
+        let archive = try await fixture.engine.archive(model: model, options: fixture.options(keepLocalCopy: true))
+        #expect(try Set(fixture.vault.loadAllManifests().map(\.archiveId)) == [edited.archiveId, archive.archiveId])
     }
 
     @Test("Restoring an Ollama model replaces a local copy whose manifest is in the other folder", arguments: [false, true])
