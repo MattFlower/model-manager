@@ -52,9 +52,13 @@ struct OllamaUpdateTests {
             )
         }
 
-        func scan() async throws -> LocalModel {
+        func scan(_ name: String = "llama3:8b") async throws -> LocalModel {
             let models = await ProviderRegistry().scanAll(env: sandbox.environment()).models
-            return try #require(models.first { $0.providerId == .ollama && $0.displayName == "llama3:8b" })
+            return try #require(models.first { $0.providerId == .ollama && $0.displayName == name })
+        }
+
+        func preview(_ models: [LocalModel]) async -> PreFlightReport {
+            await engine().preflightArchive(models: models, options: options(), checkProcesses: false)
         }
 
         /// Does what `ollama pull` does: adds the new file, and then replaces the manifest. Its length stays the same.
@@ -124,6 +128,94 @@ struct OllamaUpdateTests {
         #expect(try await fixture.scan().hasIncompleteFiles == false)
         #expect(fixture.exists(fixture.newBlob))
     }
+
+    // MARK: - The check before archiving (MM-50)
+
+    private func expectHeldBack(_ report: PreFlightReport, because reason: String) throws {
+        #expect(report.hasBlockingIssues)
+        #expect(report.archiveOrder.isEmpty)
+        #expect(report.modelNames == ["llama3:8b"])
+        #expect(report.totalTransferBytes == 0 && report.reclaimableLocalBytes == 0 && report.sharedLocalBytesRetained == 0)
+        #expect(report.dryRunOperations.isEmpty)
+        #expect(report.warnings.count == 1) // Nothing else matters for a model that can't be archived.
+        let warning = try #require(report.warnings.first)
+        #expect(warning.severity == .blockingModel)
+        #expect(warning.title == "llama3:8b can't be archived")
+        #expect(warning.detail.contains("(\(reason))"))
+    }
+
+    @Test("The check before archiving says that an Ollama model that was updated after the scan can't be archived")
+    func previewOfUpdatedModel() async throws {
+        let fixture = try Fixture()
+        defer { fixture.sandbox.cleanup() }
+        let model = try await fixture.scan()
+        let before = await fixture.preview([model])
+        #expect(!before.hasBlockingIssues && before.archiveOrder == [0] && before.blockingWarnings.isEmpty)
+
+        try fixture.update(model)
+        try expectHeldBack(await fixture.preview([model]), because: "manifest names different files")
+        // After another scan, it can be archived.
+        let updated = await fixture.preview([try await fixture.scan()])
+        #expect(!updated.hasBlockingIssues && updated.archiveOrder == [0] && updated.blockingWarnings.isEmpty)
+    }
+
+    @Test("The check before archiving says that an Ollama model whose manifest can't be read or is gone can't be archived",
+          arguments: [false, true])
+    func previewOfUnreadableModel(isGone: Bool) async throws {
+        let fixture = try Fixture()
+        defer { fixture.sandbox.cleanup() }
+        let model = try await fixture.scan()
+        let manifest = URL(fileURLWithPath: model.fullPath)
+        if isGone {
+            try FileManager.default.removeItem(at: manifest)
+        } else {
+            try Data().write(to: manifest)
+        }
+        try expectHeldBack(await fixture.preview([model]), because: "manifest can't be read")
+    }
+
+    @Test("The check before archiving says that an Ollama model can't be archived if a file it lacked was downloaded")
+    func previewOfModelWithDownloadedFile() async throws {
+        let fixture = try Fixture()
+        defer { fixture.sandbox.cleanup() }
+        let data = try Data(contentsOf: fixture.oldBlob)
+        try FileManager.default.removeItem(at: fixture.oldBlob)
+        let incomplete = try await fixture.scan()
+        #expect(await !fixture.preview([incomplete]).hasBlockingIssues)
+        try data.write(to: fixture.oldBlob)
+        try expectHeldBack(
+            await fixture.preview([incomplete]), because: "new local file(s): blobs/\(fixture.oldBlob.lastPathComponent)"
+        )
+    }
+
+    @Test("An updated Ollama model doesn't keep the rest of a selection from being archived", arguments: [false, true])
+    func previewOfSelectionWithUpdatedModel(updatedIsFirst: Bool) async throws {
+        let fixture = try Fixture()
+        defer { fixture.sandbox.cleanup() }
+        let outdated = try await fixture.scan()
+        let other = try await fixture.scan("llama3-coder:8b")
+        try fixture.update(outdated)
+
+        let selection = updatedIsFirst ? [outdated, other] : [other, outdated]
+        let report = await fixture.preview(selection)
+        #expect(!report.hasBlockingIssues)
+        #expect(report.archiveOrder.map { selection[$0].id } == [other.id])
+        #expect(report.modelNames == selection.map(\.displayName))
+        #expect(report.blockingWarnings.map(\.title) == ["llama3:8b can't be archived"])
+        // The files that both use are copied for the other model, and stay on the Mac for the updated one.
+        let alone = await fixture.preview([other])
+        #expect(alone.totalTransferBytes == other.totalBytes && alone.sharedLocalBytesRetained > 0)
+        #expect(report.totalTransferBytes == alone.totalTransferBytes)
+        #expect(report.reclaimableLocalBytes == alone.reclaimableLocalBytes)
+        #expect(report.sharedLocalBytesRetained == alone.sharedLocalBytesRetained)
+        #expect(report.dryRunOperations.map(\.verb) == alone.dryRunOperations.map(\.verb))
+
+        _ = try await fixture.engine().archive(model: other, options: fixture.options())
+        #expect(!fixture.hasLocalCopy(of: other) && fixture.hasLocalCopy(of: outdated))
+        #expect(try await fixture.scan().hasIncompleteFiles == false)
+    }
+
+    // MARK: - Updates while archiving
 
     @Test("An Ollama model that is updated just before its manifest is copied doesn't replace its older archive")
     func updatedWhileArchiving() async throws {
