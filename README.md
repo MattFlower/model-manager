@@ -32,6 +32,7 @@ swift run ModelVault
 ```bash
 swift run modelvault-cli scan
 swift run modelvault-cli scan --stray ~/Downloads
+swift run modelvault-cli scan --json   # a JSON list of the models; the scan's warnings are on stderr
 swift run modelvault-cli vault-status --vault /Volumes/YourShare/ModelVault
 swift run modelvault-cli verify --vault /Volumes/YourShare/ModelVault
 ```

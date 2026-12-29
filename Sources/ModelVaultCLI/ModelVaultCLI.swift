@@ -39,6 +39,8 @@ struct ModelVaultCLI {
           modelvault-cli scan [--json] [--include-stubs] [--stray <dir>] [--custom <dir>]
           modelvault-cli vault-status --vault <path>
           modelvault-cli verify --vault <path>
+
+        scan --json prints the models as a JSON list, and the scan's warnings on stderr.
         """)
     }
 
@@ -77,6 +79,10 @@ struct ModelVaultCLI {
         let visibleModels = includeStubs ? scan.models : scan.models.filter { !$0.isMetadataStub }
 
         if asJSON {
+            // Not in the JSON, because scripts expect it to be a list of models.
+            for warning in scan.warnings {
+                fputs("\(warning.text)\n", stderr)
+            }
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
             encoder.dateEncodingStrategy = .iso8601
