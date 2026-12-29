@@ -1355,6 +1355,90 @@ struct SharedBlobStoreTests {
         #expect(fixture.storeBlobExists != fm.fileExists(atPath: secondName.path))
     }
 
+    enum OtherHolder: CaseIterable {
+        case none, hardLinkInRepo, repoBySecondName, linkInRefsOfSecondName, unusedThirdName, hardLinkElsewhere
+
+        var keepsFile: Bool { self != .none && self != .hardLinkInRepo }
+    }
+
+    @Test("A stored file that one repo uses by two names in the store counts its disk space once (MM-35)", arguments: OtherHolder.allCases)
+    func twoStoreNamesInOneRepo(other: OtherHolder) async throws {
+        let fixture = try Fixture(repos: ["A"])
+        defer { fixture.sandbox.cleanup() }
+        let fm = FileManager.default
+        let bytes = PathHelpers.fileAttributes(at: fixture.storeBlob).allocated
+        let before = try #require(await fixture.scan().models.first)
+
+        func addName(_ hash: String) throws -> URL {
+            let name = fixture.hub.appendingPathComponent("blobs/\(hash.prefix(2))/\(hash)")
+            try fm.createDirectory(at: name.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try fm.linkItem(at: fixture.storeBlob, to: name)
+            return name
+        }
+        let hash = String(Self.xetHash.reversed())
+        let secondName = try addName(hash)
+        var links = ["models--org--A/blobs/second-etag"]
+        switch other {
+        case .none: break
+        case .hardLinkInRepo:
+            try fm.linkItem(at: fixture.storeBlob, to: fixture.hub.appendingPathComponent("models--org--A/blobs/third-etag"))
+        case .repoBySecondName: links.append("models--org--B/blobs/etag")
+        case .linkInRefsOfSecondName: links.append("../outside/blobs/etag")
+        case .unusedThirdName: _ = try addName(String(repeating: "d4", count: 32))
+        case .hardLinkElsewhere:
+            try fm.linkItem(at: fixture.storeBlob, to: fixture.sandbox.homeURL.appendingPathComponent("elsewhere.gguf"))
+        }
+        for link in links {
+            let url = fixture.hub.appendingPathComponent(link)
+            try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try fm.createSymbolicLink(atPath: url.path, withDestinationPath: secondName.path)
+        }
+        try Data(links.map { $0 + "\n" }.joined().utf8).write(to: HuggingFaceSharedBlobStore.manifestURL(for: secondName))
+
+        let scan = await fixture.scan()
+        let model = try #require(scan.models.first { $0.displayName == "org/A" })
+        #expect(model.allocatedBytes == before.allocatedBytes)
+        #expect(model.files.reduce(0) { $0 + $1.allocatedBytes } == model.allocatedBytes)
+        let copies: Int64 = other == .hardLinkInRepo ? 2 : 1
+        #expect(model.totalBytes == before.totalBytes + copies * Int64(Self.weights.count)) // An archive holds each.
+        #expect(HuggingFaceSharedBlobStore.storeBlobs(of: model).count == 2)
+        #expect(model.sharedBytes == (other.keepsFile ? bytes : 0))
+        #expect(model.reclaimableBytes == before.allocatedBytes - model.sharedBytes)
+        let batch = ProviderRegistry.computeBatchReclaimableBytes(selected: [model], sharedBlobRefCounts: scan.sharedBlobRefCounts)
+        #expect(batch == (model.reclaimableBytes, model.sharedBytes))
+
+        #expect(try await fixture.freeLocalCopy(of: model) == model.reclaimableBytes)
+        if !other.keepsFile {
+            #expect(!fixture.storeBlobExists)
+            #expect(!fm.fileExists(atPath: secondName.path))
+        }
+    }
+
+    @Test("A stored file counts as held if one of its names in the store was replaced by another file during the scan (MM-35)")
+    func storeNameReplacedDuringScan() throws {
+        let fixture = try Fixture(repos: ["A"])
+        defer { fixture.sandbox.cleanup() }
+        let fm = FileManager.default
+        let link = fixture.hub.appendingPathComponent("models--org--A/blobs/\(SyntheticSandbox.sha256Hex(Self.weights))")
+        // `addStoredFile` moves the repo's link, so make another one to the first file.
+        let secondName = try fixture.addStoredFile(usedOnlyBy: "A").file
+        try fixture.addLink("models--org--A/blobs/second-etag", to: "../../blobs/c3/\(Self.xetHash)")
+        try #require(fm.fileExists(atPath: link.path))
+        func isHeld() -> Bool {
+            HuggingFaceSharedBlobStore.StoreHolders(hubURL: fixture.hub)
+                .isHeld([fixture.storeBlob, secondName], outsideRepoAt: fixture.hub.appendingPathComponent("models--org--A"))
+        }
+
+        // The scan read both as names of one file. By now they are two, and the first has a hard link elsewhere.
+        try fm.linkItem(at: fixture.storeBlob, to: fixture.sandbox.homeURL.appendingPathComponent("elsewhere.gguf"))
+        #expect(isHeld())
+
+        try fm.removeItem(at: secondName)
+        try fm.removeItem(at: fixture.sandbox.homeURL.appendingPathComponent("elsewhere.gguf"))
+        try fm.linkItem(at: fixture.storeBlob, to: secondName)
+        #expect(!isHeld())
+    }
+
     @Test("A link in .refs that isn't in a repo keeps the stored file, even if it is a hard link to a repo's own link")
     func linkInRefsOutsideRepos() async throws {
         let fixture = try Fixture(repos: ["Solo"])

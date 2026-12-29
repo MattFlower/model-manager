@@ -33,18 +33,23 @@ enum HuggingFaceSharedBlobStore {
 
         lazy var holdersInHub = holders ?? StoreHolders(hubURL: hubURL)
         let filesInFolder = walk.files.indices
-        for (blobURL, links) in linksByBlob {
-            let attrs = PathHelpers.fileAttributes(at: blobURL)
-            let hardLinkID = PathHelpers.hardLinkID(ofFileAt: blobURL)
+        // Two names in the store can be hard links to one file, whose disk space counts once.
+        let blobs = linksByBlob.map { blobURL, links in
+            let (attrs, hardLinkID) = attributesAndHardLinkID(ofFileAt: blobURL)
+            return (url: blobURL, links: links, attrs: attrs, hardLinkID: hardLinkID)
+        }
+        for names in Dictionary(grouping: blobs, by: { $0.hardLinkID ?? $0.url.path }).values {
+            let (attrs, hardLinkID) = (names[0].attrs, names[0].hardLinkID)
             // The repo folder can also hold hard links to the stored file, such as when `replaceStoreLinks` could replace
             // only some of the links. They are names of the same file, so its disk space is counted for the links below.
             let hardLinks = hardLinkID == nil ? [] : filesInFolder.filter { walk.files[$0].hardLinkID == hardLinkID }
-            let isShared = holdersInHub.isHeld(blobURL, outsideRepoAt: repoURL)
+            let isShared = holdersInHub.isHeld(names.map(\.url), outsideRepoAt: repoURL)
             for index in hardLinks {
                 walk.allocatedBytes -= walk.files[index].allocatedBytes
                 walk.files[index] = walk.files[index].hardLink(hardLinkID, allocatedBytes: 0, isShared: isShared)
             }
-            for (index, link) in links.enumerated() {
+            let links = names.flatMap { name in name.links.map { (name.url, $0) } }
+            for (index, (blobURL, link)) in links.enumerated() {
                 walk.files.append(ModelFileRecord(
                     relativePath: link.linkPath,
                     absolutePath: blobURL.path,
@@ -65,6 +70,26 @@ enum HuggingFaceSharedBlobStore {
         walk.files.sort { $0.relativePath < $1.relativePath }
         walk.symlinks = remainingLinks
         return walk
+    }
+
+    /// `PathHelpers.fileAttributes` and `PathHelpers.hardLinkID` of the same file, even if another one takes its name meanwhile.
+    private static func attributesAndHardLinkID(
+        ofFileAt url: URL
+    ) -> (attrs: (size: Int64, allocated: Int64, modified: Date?, accessed: Date?), hardLinkID: String?) {
+        func hardLinkID(_ file: stat) -> String? { file.st_nlink > 1 ? FileIdentity(file).text : nil }
+        var before = try? fileStatus(url.path, followLinks: false)
+        var attemptsLeft = 3
+        while true {
+            // A new URL each time, because a URL can keep the attributes it has read.
+            let attrs = PathHelpers.fileAttributes(at: URL(fileURLWithPath: url.path))
+            // If the file is gone or can't be read by now, reading again could lose what was just read.
+            guard let after = try? fileStatus(url.path, followLinks: false) else { return (attrs, before.flatMap(hardLinkID)) }
+            attemptsLeft -= 1
+            if before.map(FileIdentity.init) == FileIdentity(after) || attemptsLeft == 0 {
+                return (attrs, hardLinkID(after))
+            }
+            before = after
+        }
     }
 
     /// The files of a walked repo that live in the shared store rather than in the repo folder.
@@ -301,16 +326,24 @@ enum HuggingFaceSharedBlobStore {
             return users.count + Int(file.st_nlink) - 1
         }
 
-        /// Whether another repo, or a hard link that isn't in this repo's folder, keeps this file's data on disk. True when
-        /// that can't be established.
-        func isHeld(_ blobURL: URL, outsideRepoAt repoURL: URL) -> Bool {
+        /// Whether another repo, or a hard link that isn't in this repo's folder or `blobURLs`, keeps this file's data on disk.
+        /// True when that can't be established. `blobURLs` are the names in the store by which this repo uses the file.
+        func isHeld(_ blobURLs: [URL], outsideRepoAt repoURL: URL) -> Bool {
             // Read from the folder again, because the walk can list a file that is renamed meanwhile under both names. Read
             // before the file's link count, so that a link made in between can only make the file look shared.
-            let namesInRepo = PathHelpers.hardLinkID(ofFileAt: blobURL) == nil ? [:] : PathHelpers.hardLinkNames(in: repoURL)
-            guard let users = users(of: blobURL), let file = try? fileStatus(blobURL.path, followLinks: false),
-                  let repo = try? fileStatus(repoURL.path, followLinks: false),
-                  Int(file.st_nlink) - 1 <= namesInRepo[FileIdentity(file)]?.count ?? 0 else { return true }
-            return users.contains { $0 != FileIdentity(repo) } || !items(linkingTo: blobURL, throughRepoAt: repoURL).isEmpty
+            let hasHardLinks = blobURLs.contains { PathHelpers.hardLinkID(ofFileAt: $0) != nil }
+            let namesInRepo = hasHardLinks ? PathHelpers.hardLinkNames(in: repoURL) : [:]
+            guard let repo = try? fileStatus(repoURL.path, followLinks: false) else { return true }
+            var files: Set<FileIdentity> = []
+            for blobURL in blobURLs {
+                // Each name has its own `.refs`, which may list other repos.
+                guard let users = users(of: blobURL), let file = try? fileStatus(blobURL.path, followLinks: false),
+                      Int(file.st_nlink) - blobURLs.count <= namesInRepo[FileIdentity(file)]?.count ?? 0,
+                      users.allSatisfy({ $0 == FileIdentity(repo) }),
+                      items(linkingTo: blobURL, throughRepoAt: repoURL).isEmpty else { return true }
+                files.insert(FileIdentity(file))
+            }
+            return files.count != 1 // A name may have been replaced since the scan read it.
         }
 
         /// The other items in the hub that link to a hard link to this file in this repo. While there are any, cleanup of the
