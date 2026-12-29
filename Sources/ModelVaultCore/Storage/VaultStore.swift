@@ -401,9 +401,23 @@ public struct VaultStore: Sendable {
     }
 
     /// Whether the folder that `manifest` names is there. Throws if that can't be established, such as because a folder
-    /// above it can't be accessed. `fileExists` would say no then, as for a folder that is gone.
+    /// above it can't be accessed. `fileExists` would say no then, as for a folder that is gone. Also says no if a folder
+    /// above it is a broken link: see `brokenLink(aboveFolderOf:)`.
     func hasFolder(of manifest: ArchiveManifest) throws -> Bool {
         try exists(archiveDirectoryURL(for: manifest))
+    }
+
+    /// The first folder above the one that `manifest` names that is a broken link, such as `archives/ollama` if it leads to a
+    /// disk that isn't connected, relative to the vault, and the path that is written in the link. The archive's folder may
+    /// then still be there, although it isn't found. Returns nil if there is no such link.
+    func brokenLink(aboveFolderOf manifest: ArchiveManifest) throws -> (folder: String, target: String)? {
+        let parents = PathHelpers.components(manifest.archiveFolderRelativePath).dropLast()
+        for end in parents.indices {
+            let folder = parents[...end].joined(separator: "/")
+            let url = rootURL.appendingPathComponent(folder, isDirectory: true)
+            if let target = linkTarget(url), try !exists(url) { return (folder, target) }
+        }
+        return nil
     }
 
     /// The link where `manifest` says its folder is. If the link is broken, no manifest tells which archive it's for, so this

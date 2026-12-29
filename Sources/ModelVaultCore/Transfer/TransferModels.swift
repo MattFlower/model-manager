@@ -246,6 +246,8 @@ public enum TransferError: Error, LocalizedError {
     case trashListNotSaved(model: String, detail: String)
     case linkedFileMissing(model: String, path: String)
     case archiveNotDeleted(model: String, detail: String)
+    /// `link` is a folder above the archive's own, relative to the vault, that is a link to `target`, where nothing is found.
+    case archiveBehindBrokenLink(model: String, link: String, target: String)
     case archiveNotMovedBack(folder: String, stagingFolder: String, detail: String)
     /// `reason` must already be escaped, such as by `MessageText.message(of:)`.
     case archivePartlyDeleted(model: String, stagingFolder: String, reason: String)
@@ -285,6 +287,8 @@ public enum TransferError: Error, LocalizedError {
             return "The archive of \(MessageText.singleLine(model)) holds only a link to \(MessageText.singleLine(path)), which is not on this Mac, so the restored model wouldn't work. Local copy was NOT touched."
         case .archiveNotDeleted(let model, let detail):
             return "The archive of \(MessageText.singleLine(model)) was NOT deleted from the share. The manifest in its folder can't be read, so the folder might now hold a different archive. (\(MessageText.singleLine(detail)))"
+        case .archiveBehindBrokenLink(let model, let link, let target):
+            return "The archive of \(MessageText.singleLine(model)) was NOT deleted from the share. \(MessageText.singleLine(link)) is a link to \(MessageText.singleLine(target)), which can't be found, so the archive's files may still be there, such as on a disk that isn't connected. Try again once the link works."
         case .archiveNotMovedBack(let folder, let stagingFolder, let detail):
             return "The archive in \(MessageText.singleLine(folder)) was NOT deleted, but it is now in \(MessageText.singleLine(stagingFolder)) on the share and couldn't be moved back. Move it back to use it again. (\(MessageText.singleLine(detail)))"
         case .archivePartlyDeleted(let model, let stagingFolder, let reason):

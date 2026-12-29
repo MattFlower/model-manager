@@ -1509,6 +1509,61 @@ struct TransferEngineTests {
         #expect(try await archives.engine.verifyArchive(manifest: archives.deleted).isHealthy)
     }
 
+    @Test("Deleting an archive deletes nothing if a folder above its own is a broken link", arguments: [
+        (folder: "archives", isRelative: false), ("archives/ollama", false), ("archives/ollama", true),
+    ])
+    func archiveBehindBrokenLinkIsNotDeleted(linkedFolder: String, isRelative: Bool) async throws {
+        let archives = try await OllamaArchives(options: testOptions)
+        defer { archives.sandbox.cleanup() }
+        let fm = FileManager.default
+        let link = archives.vault.rootURL.appendingPathComponent(linkedFolder)
+        let disk = isRelative
+            ? link.deletingLastPathComponent().appendingPathComponent("../disk\nB").standardizedFileURL
+            : archives.sandbox.baseURL.appendingPathComponent("disk\nB")
+        let target = isRelative ? "../disk\nB" : disk.path
+        let disconnected = archives.sandbox.baseURL.appendingPathComponent("disconnected")
+        try fm.moveItem(at: link, to: disconnected)
+        try fm.createSymbolicLink(atPath: link.path, withDestinationPath: target)
+        let warnings = Warnings()
+
+        let error = await #expect(throws: TransferError.self) {
+            try await archives.engine.deleteArchive(manifest: archives.deleted, onWarning: { await warnings.append($0) })
+        }
+        let message = try #require(error?.localizedDescription)
+        #expect(message.contains("was NOT deleted"))
+        #expect(message.contains("\(linkedFolder) is a link to \(target.replacingOccurrences(of: "\n", with: "\\n")),"))
+        #expect(await warnings.messages.isEmpty)
+        // The other archive needs the link too.
+        #expect(linkTarget(link) == target)
+        #expect(try archives.vault.loadAllManifests().count == 2)
+        #expect(try await archives.database.fetchManifests(of: archives.vault).count == 2)
+        #expect(try await archives.database.fetchAuditLog().allSatisfy { $0.action != "delete_archive" })
+        #expect(archives.exists(archives.unsharedBlob))
+
+        // Once the disk is back, both archives work, and deleting one deletes its files.
+        try fm.moveItem(at: disconnected, to: disk)
+        #expect(try await archives.engine.verifyArchive(manifest: archives.kept).isHealthy)
+        try await archives.engine.deleteArchive(manifest: archives.deleted)
+        #expect(!archives.exists(archives.vault.archiveDirectoryURL(for: archives.deleted)))
+        #expect(linkTarget(link) == target)
+        #expect(try archives.vault.loadAllManifests().map(\.archiveId) == [archives.kept.archiveId])
+    }
+
+    @Test("Deleting an archive whose folder is gone removes it from the index if the folder above it is a working link")
+    func archiveWithoutFolderBehindWorkingLinkIsRemovedFromIndex() async throws {
+        let archives = try await OllamaArchives(options: testOptions)
+        defer { archives.sandbox.cleanup() }
+        let link = archives.vault.archiveDirectoryURL(for: archives.deleted).deletingLastPathComponent()
+        let disk = archives.sandbox.baseURL.appendingPathComponent("disk")
+        try FileManager.default.removeItem(at: archives.vault.archiveDirectoryURL(for: archives.deleted))
+        try FileManager.default.moveItem(at: link, to: disk)
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: disk)
+
+        try await archives.engine.deleteArchive(manifest: archives.deleted)
+        #expect(linkTarget(link) == disk.path)
+        #expect(try archives.vault.loadAllManifests().map(\.archiveId) == [archives.kept.archiveId])
+    }
+
     @Test("ComfyUI single-file checkpoint archives and restores to exact original subfolder")
     func comfyUISingleFileRoundtrip() async throws {
         let sandbox = try SyntheticSandbox()
