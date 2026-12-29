@@ -1248,6 +1248,8 @@ public actor TransferEngine {
 
                 // Standard payload file
                 let dstURL = stagingPayloadDir.appendingPathComponent(file.relativePath)
+                // A folder can hold Ollama's files too. A damaged one isn't archived, just like with an Ollama model.
+                let ollamaSHA = OllamaProvider.sha256(inBlobName: srcURL.lastPathComponent)
 
                 // Check resume checkpoint (verifying live source still matches checkpoint SHA-256) (F5)
                 if let cp = existingCheckpoints[file.relativePath],
@@ -1256,7 +1258,7 @@ public actor TransferEngine {
                    FileManager.default.fileExists(atPath: dstURL.path),
                    PathHelpers.fileAttributes(at: dstURL).size == file.sizeBytes {
                     let liveSrc = try await FileHasher.hashFile(at: srcURL, bypassCache: false)
-                    if liveSrc.sha256 == cp.sha256 && liveSrc.sizeBytes == cp.expectedSize {
+                    if liveSrc.sha256 == cp.sha256 && liveSrc.sizeBytes == cp.expectedSize && [nil, cp.sha256].contains(ollamaSHA) {
                         try await verifyStagedFile(
                             record: file,
                             stagedURL: dstURL,
@@ -1314,6 +1316,10 @@ public actor TransferEngine {
                     throw TransferError.uncachedVerificationUnavailable(file: file.relativePath)
                 }
                 totalTransferred += copyRes.sizeBytes
+
+                if let ollamaSHA, ollamaSHA != copyRes.sha256 {
+                    throw TransferError.verificationFailed(file: file.relativePath, expected: ollamaSHA, actual: copyRes.sha256)
+                }
 
                 emit(phase: .verifying, file: file.relativePath, completedFiles: idx, bytesProcessed: midBytes, message: "Verifying SHA-256 on share")
                 try await verifyStagedFile(

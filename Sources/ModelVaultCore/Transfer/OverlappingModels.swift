@@ -88,6 +88,9 @@ struct OverlappingModels {
         /// an Ollama model's other manifests. Files in a store that several models can use aren't here, because cleanup keeps
         /// them while another model needs them.
         let removedItems: Set<Data>
+        /// The folders of the links that lead from the hub to a Hugging Face repo that is stored elsewhere. Cleanup of the repo
+        /// needs those links, but an archive doesn't hold them.
+        let linkFolders: Set<Data>
 
         init(_ model: LocalModel) {
             func paths(_ files: [ModelFileRecord]) -> Set<Data> { Set(files.compactMap(\.absolutePath).map { Data($0.utf8) }) }
@@ -102,6 +105,9 @@ struct OverlappingModels {
                     return Data(folder.appendingPathComponent(url.lastPathComponent).path.utf8)
                 })
                 removedItems = [self.path]
+                let folders = model.providerId == .huggingFace
+                    ? PathHelpers.foldersNeeded(toFollow: model.huggingFaceRepoEntryURL.path) : []
+                linkFolders = Set(folders.map { Data(PathHelpers.canonicalFolder(URL(fileURLWithPath: $0)).path.utf8) })
                 links = Set((model.symlinks.map(\.linkPath) + storeFiles.map(\.relativePath)).map { Data("\(path)/\($0)".utf8) })
                 return
             }
@@ -114,12 +120,13 @@ struct OverlappingModels {
                 return Data(folder.appendingPathComponent(url.lastPathComponent).path.utf8)
             })
             removedItems = paths(model.files.filter { !model.isInSharedStore($0) }).union(links)
+            linkFolders = []
         }
 
-        /// The path of everything in the model, and of every folder around that.
+        /// The path of everything that archiving the model needs, and of every folder around that.
         var places: Set<Data> {
             var places: Set<Data> = []
-            for item in files.union(links).union([path]) {
+            for item in files.union(links).union([path]).union(linkFolders) {
                 var place = item
                 while !place.isEmpty, places.insert(place).inserted {
                     place = Data(place.prefix(upTo: place.lastIndex(of: UInt8(ascii: "/")) ?? place.startIndex))

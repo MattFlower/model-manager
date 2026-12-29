@@ -452,6 +452,13 @@ public struct OllamaProvider: ModelProvider {
         return name.wholeMatch(of: #/sha256-[0-9A-Fa-f]{64}/#) == nil ? nil : name
     }
 
+    /// The SHA-256 that a file called `name` has unless it is damaged, if that is the name of an Ollama blob. Nil for other
+    /// files, such as a blob that is still being downloaded. The folder doesn't matter, because `blobs` can be a link to one
+    /// with any name.
+    static func sha256(inBlobName name: String) -> String? {
+        name.wholeMatch(of: #/sha256-([0-9A-Fa-f]{64})/#).map { $0.1.lowercased() }
+    }
+
     /// The name of the blob that the link at `path` leads to, whether or not the blob is there. Nil if there is no link, or
     /// one that leads elsewhere.
     static func linkedBlobName(at path: String, modelsRootPath: String) -> String? {

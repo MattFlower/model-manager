@@ -76,7 +76,7 @@ struct TransferQueueView: View {
                 GroupBox("Queued (\(state.queuedModelNames.count))") {
                     VStack(alignment: .leading, spacing: 4) {
                         ForEach(state.queuedModelNames, id: \.self) { name in
-                            Label(name, systemImage: "clock")
+                            Label(MessageText.singleLine(name), systemImage: "clock")
                                 .font(.caption)
                         }
                     }
