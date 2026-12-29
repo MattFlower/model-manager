@@ -18,7 +18,8 @@ struct OllamaCleanupTests {
         /// The file that only `removed` uses.
         let unsharedBlob: URL
 
-        init() async throws {
+        /// `onTrash` is called after an item was moved to the Trash, with where it was.
+        init(onTrash: @escaping @Sendable (URL) throws -> Void = { _ in }) async throws {
             sandbox = try SyntheticSandbox()
             root = sandbox.homeURL.appendingPathComponent(".ollama/models")
             let blobs = try sandbox.createOllamaSharedBlobFixtures()
@@ -28,7 +29,11 @@ struct OllamaCleanupTests {
             let trash = FakeTrash(folder: sandbox.baseURL.appendingPathComponent("trash"))
             self.trash = trash
             engine = TransferEngine(
-                vault: VaultStore(rootURL: sandbox.vaultURL), database: database, moveToTrash: { try trash.moveIn($0) }
+                vault: VaultStore(rootURL: sandbox.vaultURL), database: database, moveToTrash: { url in
+                    let itemURL = try trash.moveIn(url)
+                    try onTrash(url)
+                    return itemURL
+                }
             )
             let models = await ProviderRegistry().scanAll(env: sandbox.environment()).models
             removed = try #require(models.first { $0.displayName == "llama3:8b" })
@@ -169,6 +174,35 @@ struct OllamaCleanupTests {
 
         _ = try await fixture.engine.archive(model: fixture.other, options: fixture.options())
         #expect(!fixture.exists(fixture.sharedBlob))
+    }
+
+    /// The test can add the model only once the first file is gone, so it names the one that is left (MM-48).
+    @Test("Removing an Ollama model keeps a file that a model added during the removal uses", arguments: [true, false])
+    func modelAddedDuringRemoval(isReadable: Bool) async throws {
+        let fixture = try await Fixture { trashed in
+            let blobs = trashed.deletingLastPathComponent()
+            guard blobs.lastPathComponent == "blobs" else { return }
+            let added = blobs.deletingLastPathComponent()
+                .appendingPathComponent("manifests/registry.ollama.ai/library/added/latest")
+            guard !FileManager.default.fileExists(atPath: added.path) else { return }
+            let left = try FileManager.default.contentsOfDirectory(atPath: blobs.path)
+                .map { #"{"digest": "\#($0.replacingOccurrences(of: "sha256-", with: "sha256:"))"}"# }
+            let manifest = #"{"config": \#(left[0]), "layers": [\#(left.joined(separator: ", "))]}"#
+            try FileManager.default.createDirectory(at: added.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data((isReadable ? manifest : "").utf8).write(to: added)
+        }
+        defer { fixture.sandbox.cleanup() }
+        // Then no other model uses any of the files.
+        try FileManager.default.removeItem(at: fixture.otherManifest)
+        let blobs = Set(fixture.removed.ollamaBlobDigests)
+        try #require(blobs.count > 1)
+
+        _ = try await fixture.engine.archive(model: fixture.removed, options: fixture.options(cleanupMode: .moveToTrash))
+        #expect(blobs.filter { fixture.exists(fixture.root.appendingPathComponent("blobs/\($0)")) }.count == blobs.count - 1)
+        #expect(blobs.intersection(fixture.trash.items).count == 1)
+        let audit = try #require(try await fixture.database.fetchAuditLog().first { $0.action == "archive" })
+        #expect(audit.status == "completed")
+        #expect(audit.detail.contains("Some of its files in blobs/ stayed on the Mac") == !isReadable)
     }
 
     @Test("A cloud model, which has no layers, doesn't keep the files of other Ollama models", arguments: ["[]", "null"])

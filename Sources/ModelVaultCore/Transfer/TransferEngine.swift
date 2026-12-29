@@ -2119,8 +2119,10 @@ public actor TransferEngine {
         /// Where shared-store files are in the Trash if they became items of their own, because they couldn't go in with
         /// their repo.
         var separatelyTrashed: [URL] = []
-        /// Why all of an Ollama model's blobs stayed, if they did because another model might need them.
+        /// Why an Ollama model's blobs stayed, if they did because it can't be told whether another model needs them.
         var blobsKeptBecause: (any Error)?
+        /// Whether some of the blobs had already been removed before that.
+        var deletedOtherBlobs = false
         /// The ID for the audit record of the finished cleanup. It replaces the record that `recordTrashStart` saved, if
         /// any. If it can't be saved, that one still lists the files that went to the Trash separately.
         var auditId = UUID().uuidString
@@ -2129,7 +2131,8 @@ public actor TransferEngine {
         /// leave in the Trash.
         var note: String {
             if let blobsKeptBecause {
-                return ". Its files in blobs/ stayed on the Mac, because another Ollama model might need them. (\(blobsKeptBecause.localizedDescription))"
+                let files = deletedOtherBlobs ? "Some of its files" : "Its files"
+                return ". \(files) in blobs/ stayed on the Mac, because another Ollama model might need them. (\(blobsKeptBecause.localizedDescription))"
             }
             guard !separatelyTrashed.isEmpty else { return "" }
             return ". \(separatelyTrashed.count) weight file(s) went to the Trash as separate items. "
@@ -2197,27 +2200,28 @@ public actor TransferEngine {
                 )
             }
 
-            // 2. Recompute LIVE local blob refcounts directly from disk! Without them, any blob might still be needed.
-            let liveRefs: [String: Int]
-            do {
-                liveRefs = try OllamaProvider.liveLocalBlobRefCounts(in: model.rootPath)
-            } catch {
-                return LocalCleanupResult(reclaimedBytes: reclaimed, blobsKeptBecause: error)
-            }
-            let blobsRoot = URL(fileURLWithPath: model.rootPath).appendingPathComponent("blobs")
-
-            // 3. Delete ONLY blobs with 0 remaining local references, also under a name in other case
-            let usedBlobs = Set(liveRefs.keys.map { $0.lowercased() })
+            // 2. Delete ONLY blobs that no local model uses, also under a name in other case. Count the LIVE uses on disk
+            // again right before each deletion, because Ollama may have added a model by then. It has no lock to take, so
+            // a model that it adds between a count and that deletion can still lose the blob.
+            let blobsRoot = rootURL.appendingPathComponent("blobs")
+            var deletedAnyBlob = false
             for digest in Set(model.ollamaBlobDigests) {
-                if !usedBlobs.contains(digest.lowercased()) {
-                    let blobURL = blobsRoot.appendingPathComponent(digest)
-                    if fm.fileExists(atPath: blobURL.path) {
-                        if freesSpaceImmediately {
-                            reclaimed += Self.bytesFreedByDeletingFile(at: blobURL)
-                        }
-                        try removeOrTrash(url: blobURL, mode: mode)
-                    }
+                let blobURL = blobsRoot.appendingPathComponent(digest)
+                guard fm.fileExists(atPath: blobURL.path) else { continue }
+                let liveRefs: [String: Int]
+                do {
+                    liveRefs = try OllamaProvider.liveLocalBlobRefCounts(in: model.rootPath)
+                } catch {
+                    // Without the counts, any blob might still be needed.
+                    return LocalCleanupResult(
+                        reclaimedBytes: reclaimed, blobsKeptBecause: error, deletedOtherBlobs: deletedAnyBlob
+                    )
                 }
+                guard !liveRefs.keys.contains(where: { $0.lowercased() == digest.lowercased() }) else { continue }
+                let freed = freesSpaceImmediately ? Self.bytesFreedByDeletingFile(at: blobURL) : 0
+                try removeOrTrash(url: blobURL, mode: mode)
+                reclaimed += freed
+                deletedAnyBlob = true
             }
             return LocalCleanupResult(reclaimedBytes: reclaimed)
         }
