@@ -302,24 +302,8 @@ public actor TransferEngine {
                     targetPaths: pathsToCheck,
                     modelDisplayName: model.displayName
                 )
-                if !check.ollamaLoadedModels.isEmpty {
-                    warnings.append(SafetyWarning(
-                        severity: .warning,
-                        title: "\(name) is currently loaded in Ollama",
-                        detail: "Unload or stop Ollama before removing local weights to avoid inference errors."
-                    ))
-                } else if !check.openFileProcesses.isEmpty {
-                    warnings.append(SafetyWarning(
-                        severity: .warning,
-                        title: "Open file handles detected on \(name)",
-                        detail: "Processes holding files open: \(check.openFileProcesses.joined(separator: ", "))."
-                    ))
-                } else if !check.runningAppNames.isEmpty {
-                    warnings.append(SafetyWarning(
-                        severity: .info,
-                        title: "\(model.providerId.displayName) is currently running",
-                        detail: "Running process(es): \(check.runningAppNames.joined(separator: ", ")). Files do not appear locked."
-                    ))
+                if let warning = Self.processWarning(for: model, check: check) {
+                    warnings.append(warning)
                 }
             }
         }
@@ -388,6 +372,31 @@ public actor TransferEngine {
             warnings: warnings,
             dryRunOperations: dryRun
         )
+    }
+
+    static func processWarning(for model: LocalModel, check: ProcessCheckResult) -> SafetyWarning? {
+        let name = MessageText.singleLine(model.displayName)
+        if !check.ollamaLoadedModels.isEmpty {
+            return SafetyWarning(
+                severity: .warning,
+                title: "\(name) is currently loaded in Ollama",
+                detail: "Unload or stop Ollama before removing local weights to avoid inference errors."
+            )
+        } else if !check.openFileProcesses.isEmpty {
+            let processes = check.openFileProcesses.map(MessageText.singleLine).joined(separator: ", ")
+            return SafetyWarning(
+                severity: .warning,
+                title: "Open file handles detected on \(name)",
+                detail: "Processes holding files open: \(processes)."
+            )
+        } else if !check.runningAppNames.isEmpty {
+            return SafetyWarning(
+                severity: .info,
+                title: "\(model.providerId.displayName) is currently running",
+                detail: "Running process(es): \(check.runningAppNames.joined(separator: ", ")). Files do not appear locked."
+            )
+        }
+        return nil
     }
 
     /// How many models use each blob now, for `ProviderRegistry.holderCounts`, and the blobs of `models` that cleanup will

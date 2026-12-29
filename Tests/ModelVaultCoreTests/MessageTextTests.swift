@@ -79,6 +79,21 @@ struct MessageTextTests {
         #expect(report.modelNames == [name])
     }
 
+    @Test("Open-file archive warning escapes both the model name and process names")
+    func openFileArchiveWarningEscapesProcessNames() throws {
+        let model = LocalModel(
+            providerId: .omlx, displayName: "weights\nCompleted", rootPath: "/models",
+            relativePath: "weights", fullPath: "/models/weights", totalBytes: 1, allocatedBytes: 1,
+            fileCount: 1, files: []
+        )
+        let warning = try #require(TransferEngine.processWarning(
+            for: model,
+            check: ProcessCheckResult(openFileProcesses: ["worker\u{202E}123", "other\nproc"])
+        ))
+        #expect(warning.title == #"Open file handles detected on weights\nCompleted"#)
+        #expect(warning.detail == #"Processes holding files open: worker\u{202E}123, other\nproc."#)
+    }
+
     private final class RecordedReasons: @unchecked Sendable {
         private let lock = NSLock()
         private var values: [String] = []
