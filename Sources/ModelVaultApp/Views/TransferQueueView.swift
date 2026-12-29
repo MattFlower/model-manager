@@ -90,7 +90,7 @@ struct TransferQueueView: View {
                         ForEach(state.staleStagingEntries) { entry in
                             HStack {
                                 VStack(alignment: .leading, spacing: 2) {
-                                    Text("\(entry.isDeletedArchive ? "Rest of deleted archive" : "Job") \(entry.jobId.prefix(8))…")
+                                    Text("\(entry.isDeletedArchive ? "Rest of deleted archive" : "Job") \(MessageText.singleLine(entry.jobId, maxScalars: 8))…")
                                         .font(.caption.monospaced())
                                     Text(ByteFormatting.format(entry.sizeBytes))
                                         .font(.caption2)

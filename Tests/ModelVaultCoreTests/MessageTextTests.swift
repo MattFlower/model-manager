@@ -87,6 +87,42 @@ struct MessageTextTests {
         #expect(Array(MessageText.singleLine(name).unicodeScalars) == Array(name.unicodeScalars))
     }
 
+    @Test("A shortened name stays on one line, with direction controls and backslashes escaped", arguments: [
+        (name: "a1b2c3d4-e5f6", maxScalars: 8, shown: "a1b2c3d4"),
+        ("ab\nDONE", 8, #"ab\nDONE"#),
+        ("ab\r\nDONE1234", 8, #"ab\r\nDONE"#),
+        ("ab\u{202E}DONE\u{202C}1234", 8, #"ab\u{202E}DONE\u{202C}"#),
+        (#"ab\nDONE"#, 8, #"ab\\nDONE"#),
+        ("", 8, ""),
+        ("abcdef", 0, ""),
+        ("abcdef", -1, ""),
+    ])
+    func shortenedNameIsOnOneLine(name: String, maxScalars: Int, shown: String) {
+        #expect(MessageText.singleLine(name, maxScalars: maxScalars) == shown)
+    }
+
+    @Test("A shortened name stays short if it has many invisible characters after a letter")
+    func shortenedNameWithManyInvisibleCharactersIsCutOff() {
+        let name = "a" + String(repeating: "\u{FE0F}", count: 10_000)
+        #expect(MessageText.singleLine(name, maxScalars: 8) == "a" + String(repeating: #"\u{FE0F}"#, count: 7))
+    }
+
+    @Test("A staging folder with a line break in its name is escaped when shortened, while its real name still deletes it")
+    func staleStagingFolderNameIsEscapedWhenShortened() throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        let vault = VaultStore(rootURL: sandbox.vaultURL)
+        try vault.ensureInitialized()
+        let folderName = "ab\nDONE"
+        try FileManager.default.createDirectory(at: vault.stagingDirectoryURL(for: folderName), withIntermediateDirectories: true)
+
+        let entry = try #require(vault.listStaleStagingEntries().first)
+        #expect(entry.jobId == folderName)
+        #expect(MessageText.singleLine(entry.jobId, maxScalars: 8) == #"ab\nDONE"#)
+        try vault.removeStagingEntry(jobId: entry.jobId)
+        #expect(vault.listStaleStagingEntries().isEmpty)
+    }
+
     @Test("A failure stays on one line whatever the error says, and escaped text isn't escaped again", arguments: [
         (message: "The file “a.gguf” couldn’t be opened.", shown: "The file “a.gguf” couldn’t be opened."),
         ("The file “a\r\n\nOther: failed” couldn’t be opened.", #"The file “a\r\n\nOther: failed” couldn’t be opened."#),
