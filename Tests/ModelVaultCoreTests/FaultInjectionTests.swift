@@ -65,6 +65,64 @@ struct FaultInjectionTests {
         #expect(manifests.isEmpty)
     }
 
+    @Test("A damaged Ollama file is caught when a folder with it is archived, even in a transfer that is resumed",
+          arguments: [".ollama/models", ".ollama/models/blobs", "weights/store"], [false, true])
+    func damagedOllamaFileInFolder(folderPath: String, isResumed: Bool) async throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        let blobs = sandbox.homeURL.appendingPathComponent(".ollama/models/blobs")
+        let blob = blobs.appendingPathComponent(try sandbox.createOllamaSharedBlobFixtures().sharedBlobName)
+        try sandbox.writeFile("weights/readme.txt", data: Data("x".utf8))
+        if folderPath == "weights/store" {
+            let store = sandbox.homeURL.appendingPathComponent(folderPath)
+            try FileManager.default.moveItem(at: blobs, to: store)
+            try FileManager.default.createSymbolicLink(at: blobs, withDestinationURL: store)
+        }
+        try sandbox.writeFile("\(folderPath)/extra.gguf", data: Data(repeating: 1, count: 4096))
+        // Ollama doesn't use files with these names as finished downloads, so they can have any contents.
+        for name in ["sha256-\(String(repeating: "a", count: 64))-partial", "sha256:\(String(repeating: "a", count: 64))"] {
+            try sandbox.writeFile("\(folderPath)/\(name)", data: Data("x".utf8))
+        }
+        let intact = try Data(contentsOf: blob)
+        var damaged = intact
+        damaged[0] ^= 0xFF
+        try damaged.write(to: blob)
+
+        let scan = await ProviderRegistry().scanAll(env: sandbox.environment(), customFolders: ["~/.ollama", "~/weights"])
+        let folder = try #require(scan.models.first { $0.providerId == .custom && $0.fullPath.hasSuffix("/\(folderPath)") })
+        let file = try #require(folder.files.first { $0.relativePath.hasSuffix(blob.lastPathComponent) })
+        let vault = VaultStore(rootURL: sandbox.vaultURL)
+        let db = try CatalogDatabase(path: sandbox.dbURL.path)
+        let engine = TransferEngine(vault: vault, database: db)
+        let options = TransferOptions(nasSafetyBufferBytes: 1024 * 1024)
+        if isResumed {
+            // Copied by a version of the app that didn't look for damage.
+            let jobId = TransferEngine.resumeJobId(for: folder)
+            let copy = vault.stagingDirectoryURL(for: jobId).appendingPathComponent("payload/\(file.relativePath)")
+            try FileManager.default.createDirectory(at: copy.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try damaged.write(to: copy)
+            try await db.saveCheckpoint(FileCheckpoint(
+                jobId: jobId, relativePath: file.relativePath, expectedSize: file.sizeBytes,
+                sha256: SyntheticSandbox.sha256Hex(damaged), verified: true
+            ))
+        }
+
+        let error = await #expect(throws: TransferError.self) { try await engine.archive(model: folder, options: options) }
+        guard case .verificationFailed(file.relativePath, SyntheticSandbox.sha256Hex(intact), SyntheticSandbox.sha256Hex(damaged)) = error else {
+            Issue.record("Unexpected error: \(String(describing: error))")
+            return
+        }
+        #expect(try vault.loadAllManifests().isEmpty)
+        #expect(try Data(contentsOf: blob) == damaged)
+        #expect(folder.files.allSatisfy { FileManager.default.fileExists(atPath: $0.absolutePath ?? "") })
+
+        // As after `ollama pull`.
+        try intact.write(to: blob)
+        let archive = try await engine.archive(model: folder, options: options)
+        #expect(archive.files.count == folder.files.count)
+        #expect(!FileManager.default.fileExists(atPath: folder.fullPath))
+    }
+
     @Test("Mid-transfer SMB error leaves local intact and allows clean resume with same jobId")
     func midTransferFailureCanResumeCleanly() async throws {
         let sandbox = try SyntheticSandbox()
