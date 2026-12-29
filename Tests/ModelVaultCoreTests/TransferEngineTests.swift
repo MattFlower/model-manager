@@ -725,8 +725,8 @@ struct TransferEngineTests {
         #expect(try await archives.database.fetchManifests(of: archives.vault).map(\.archiveId) == [archives.kept.archiveId])
     }
 
-    /// Runs `action` before an archive folder is moved into `.staging/` or back, and `beforeDeleteLink` before the broken link
-    /// that was in its place is deleted.
+    /// Runs `action` before an archive folder is moved into `.staging/` or back, and `beforeDeleteLink` before the link that
+    /// was in its place is deleted.
     private struct ArchiveMoveHook: TransferFaultHook {
         let action: @Sendable (_ isMoveBack: Bool) throws -> Void
         var beforeDeleteLink: @Sendable (_ hidden: URL) throws -> Void = { _ in }
@@ -736,7 +736,7 @@ struct TransferEngineTests {
         func beforeMoveArchiveFolder(from source: URL, to destination: URL) async throws {
             try action(source.deletingLastPathComponent().lastPathComponent == ".staging")
         }
-        func beforeDeleteBrokenLink(at url: URL) async throws { try beforeDeleteLink(url) }
+        func beforeDeleteLink(at url: URL) async throws { try beforeDeleteLink(url) }
     }
 
     /// Deletes `archives.deleted` while another computer puts `archives.kept`, which the index doesn't list, in its folder
@@ -1275,6 +1275,158 @@ struct TransferEngineTests {
         try await archives.engine.deleteArchive(manifest: archives.kept, onWarning: { await warnings.append($0) })
         #expect(try archives.blobNames().isEmpty)
         #expect(await warnings.messages.count == 1)
+    }
+
+    /// The path to the folder that `replaceFolderWithLink` moves, for a link to it.
+    private func targetOfWorkingLink(_ archives: OllamaArchives, isRelative: Bool) -> String {
+        let base = archives.sandbox.baseURL
+        guard isRelative else { return base.appendingPathComponent("moved-archive").path }
+        let linkFolder = archives.vault.archiveDirectoryURL(for: archives.deleted).deletingLastPathComponent()
+        return String(repeating: "../", count: linkFolder.pathComponents.count - base.pathComponents.count) + "moved-archive"
+    }
+
+    @Test("Deleting an archive whose folder is a working link deletes only the link and says where its files are", arguments: [false, true])
+    func deletingArchiveDeletesWorkingLink(isRelative: Bool) async throws {
+        let archives = try await OllamaArchives(options: testOptions)
+        defer { archives.sandbox.cleanup() }
+        let fm = FileManager.default
+        let (link, moved) = try replaceFolderWithLink(archives, to: targetOfWorkingLink(archives, isRelative: isRelative))
+        #expect(try await archives.engine.verifyArchive(manifest: archives.deleted).isHealthy)
+        let files = try fm.subpathsOfDirectory(atPath: moved.path)
+        let warnings = Warnings()
+
+        try await archives.engine.deleteArchive(manifest: archives.deleted, onWarning: { await warnings.append($0) })
+        #expect(try fm.contentsOfDirectory(atPath: link.deletingLastPathComponent().path).count == 1)
+        #expect(try fm.subpathsOfDirectory(atPath: moved.path) == files)
+        #expect(try archives.vault.loadAllManifests().map(\.archiveId) == [archives.kept.archiveId])
+        #expect(try await archives.database.fetchManifests(of: archives.vault).map(\.archiveId) == [archives.kept.archiveId])
+        #expect(try fm.contentsOfDirectory(atPath: archives.vault.stagingRootURL.path).isEmpty)
+        #expect(!archives.exists(archives.unsharedBlob))
+        #expect(archives.exists(archives.sharedBlob))
+
+        let audit = try #require(try await archives.database.fetchAuditLog().first { $0.action == "delete_archive" })
+        #expect(audit.status == "completed")
+        #expect(await warnings.messages.count == 1)
+        for text in [try #require(await warnings.messages.first), audit.detail] {
+            #expect(text.contains(archives.deleted.archiveFolderRelativePath))
+            // The full path, even if the link has a relative one.
+            #expect(text.contains("a link to \(PathHelpers.canonicalFolder(moved).path)."))
+            #expect(text.contains("Only the link was deleted"))
+            #expect(!text.contains("can't be found"))
+        }
+    }
+
+    @Test("A working link in place of an archive's folder stays if the archive can't be deleted", arguments: [false, true], [false, true])
+    func workingLinkStaysIfArchiveIsNotDeleted(isRelative: Bool, isIndexLocked: Bool) async throws {
+        let archives = try await OllamaArchives(options: testOptions)
+        defer { archives.sandbox.cleanup() }
+        let fm = FileManager.default
+        let target = targetOfWorkingLink(archives, isRelative: isRelative)
+        let (link, _) = try replaceFolderWithLink(archives, to: target)
+        let locked = isIndexLocked ? archives.vault.indexRootURL : link.deletingLastPathComponent()
+        try fm.setAttributes([.posixPermissions: 0o555], ofItemAtPath: locked.path)
+        let warnings = Warnings()
+
+        await #expect(throws: (any Error).self) {
+            try await archives.engine.deleteArchive(manifest: archives.deleted, onWarning: { await warnings.append($0) })
+        }
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: locked.path)
+        #expect(linkTarget(link) == target)
+        #expect(try fm.contentsOfDirectory(atPath: link.deletingLastPathComponent().path).count == 2)
+        #expect(await warnings.messages.isEmpty)
+        #expect(try archives.vault.loadAllManifests().count == 2)
+        #expect(try await archives.engine.verifyArchive(manifest: archives.deleted).isHealthy)
+    }
+
+    @Test("Deleting an archive keeps a link in its place that leads to a different archive", arguments: [false, true])
+    func linkToAnotherArchiveStays(isReplacedDuringDeletion: Bool) async throws {
+        let archives = try await OllamaArchives(options: testOptions)
+        defer { archives.sandbox.cleanup() }
+        let (link, moved) = try replaceFolderWithLink(archives, to: targetOfWorkingLink(archives, isRelative: true))
+        let target = archives.vault.archiveDirectoryURL(for: archives.kept).lastPathComponent
+        let replaceLink: @Sendable () throws -> Void = {
+            let fm = FileManager.default
+            // Only before the first move.
+            guard try fm.destinationOfSymbolicLink(atPath: link.path) != target else { return }
+            try fm.removeItem(at: link)
+            try fm.createSymbolicLink(atPath: link.path, withDestinationPath: target)
+        }
+        if !isReplacedDuringDeletion { try replaceLink() }
+        let hook = ArchiveMoveHook { _ in if FileManager.default.fileExists(atPath: link.path) { try replaceLink() } }
+        let engine = TransferEngine(vault: archives.vault, database: archives.database, faultHook: hook)
+        let warnings = Warnings()
+
+        try await engine.deleteArchive(manifest: archives.deleted, onWarning: { await warnings.append($0) })
+        #expect(linkTarget(link) == target)
+        #expect(archives.exists(moved))
+        #expect(await warnings.messages.isEmpty)
+        #expect(try archives.vault.loadAllManifests().map(\.archiveId) == [archives.kept.archiveId])
+        #expect(try await engine.verifyArchive(manifest: archives.kept).isHealthy)
+    }
+
+    @Test("Deleting an archive deletes nothing if its folder is replaced by a link during the deletion, or a link by the folder", arguments: [false, true], [false, true])
+    func deletingArchiveDeletesNothingIfFolderAndLinkAreSwapped(isLinkFirst: Bool, isRelative: Bool) async throws {
+        let archives = try await OllamaArchives(options: testOptions)
+        defer { archives.sandbox.cleanup() }
+        let fm = FileManager.default
+        let folder = archives.vault.archiveDirectoryURL(for: archives.deleted)
+        let moved = archives.sandbox.baseURL.appendingPathComponent("moved-archive")
+        let target = targetOfWorkingLink(archives, isRelative: isRelative)
+        if isLinkFirst { _ = try replaceFolderWithLink(archives, to: target) }
+        let hook = ArchiveMoveHook { _ in
+            // Only before the first move.
+            let fm = FileManager.default
+            guard fm.fileExists(atPath: folder.path) else { return }
+            if isLinkFirst {
+                try fm.removeItem(at: folder)
+                try fm.moveItem(at: moved, to: folder)
+            } else {
+                try fm.moveItem(at: folder, to: moved)
+                try fm.createSymbolicLink(atPath: folder.path, withDestinationPath: target)
+            }
+        }
+        let engine = TransferEngine(vault: archives.vault, database: archives.database, faultHook: hook)
+        let warnings = Warnings()
+
+        let error = await #expect(throws: TransferError.self) {
+            try await engine.deleteArchive(manifest: archives.deleted, onWarning: { await warnings.append($0) })
+        }
+        #expect(error?.localizedDescription.contains("was replaced during the deletion") == true)
+        #expect(await warnings.messages.isEmpty)
+        #expect(linkTarget(folder) == (isLinkFirst ? nil : target))
+        #expect(try fm.contentsOfDirectory(atPath: archives.vault.stagingRootURL.path).isEmpty)
+        #expect(try archives.vault.loadAllManifests().count == 2)
+        #expect(try await engine.verifyArchive(manifest: archives.deleted).isHealthy)
+    }
+
+    @Test("If an archive's working link can't be deleted, the message says so and where its files are", arguments: [false, true])
+    func workingLinkThatCannotBeDeletedIsReported(isDiskDisconnected: Bool) async throws {
+        let archives = try await OllamaArchives(options: testOptions)
+        defer { archives.sandbox.cleanup() }
+        let fm = FileManager.default
+        let (link, moved) = try replaceFolderWithLink(archives, to: targetOfWorkingLink(archives, isRelative: false))
+        let movedPath = PathHelpers.canonicalFolder(moved).path
+        let folder = link.deletingLastPathComponent()
+        let hook = ArchiveMoveHook(action: { _ in }, beforeDeleteLink: { _ in
+            let fm = FileManager.default
+            if isDiskDisconnected { try fm.moveItem(at: moved, to: moved.appendingPathExtension("disconnected")) }
+            try fm.setAttributes([.posixPermissions: 0o555], ofItemAtPath: folder.path)
+        })
+        let engine = TransferEngine(vault: archives.vault, database: archives.database, faultHook: hook)
+        let warnings = Warnings()
+
+        try await engine.deleteArchive(manifest: archives.deleted, onWarning: { await warnings.append($0) })
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: folder.path)
+        let hidden = try #require(try fm.contentsOfDirectory(atPath: folder.path).first { $0.hasPrefix(".") })
+        let audit = try #require(try await archives.database.fetchAuditLog().first { $0.action == "delete_archive" })
+        #expect(await warnings.messages.count == 1)
+        for text in [try #require(await warnings.messages.first), audit.detail] {
+            #expect(text.contains("a link to \(movedPath)."))
+            #expect(!text.contains("Only the link was deleted"))
+            #expect(text.contains("The link couldn't be deleted."))
+            #expect(text.contains("hidden as archives/ollama/\(hidden),"))
+        }
+        #expect(try archives.vault.loadEveryManifest().map(\.archiveId) == [archives.kept.archiveId])
     }
 
     @Test("Archiving a model again deletes its older archive's broken link and says where its files may be")

@@ -1783,7 +1783,7 @@ public actor TransferEngine {
     /// it might hold a different archive, so nothing is deleted.
     /// Nothing is deleted either if a folder above its own is a broken link: the archive may still be there once a disk is
     /// connected again, and other archives need the link.
-    /// If its folder is a link to something that doesn't exist, the link is deleted. The archive's files may still be there
+    /// If its folder is a link, only the link is deleted. The files in the folder that it leads to stay, or may still be there
     /// once a disk is connected again, so `onWarning` then gets a message for the user that says where, even if this throws
     /// later.
     /// Throws `archivePartlyDeleted` if the archive is gone but some files of its folder couldn't be deleted. The next
@@ -1835,8 +1835,8 @@ public actor TransferEngine {
         // The archive can't be found any more, so finish deleting it even if some files of its folder can't be deleted now.
         var leftover: (folder: URL, reason: String)?
         var linkNote: String?
-        if let moved, let target = moved.brokenLinkTarget {
-            linkNote = await deleteBrokenLink(moved.url, to: target, of: manifest)
+        if let moved, let link = moved.link {
+            linkNote = await deleteLink(moved.url, link, of: manifest)
         } else if var folder = moved?.url {
             do {
                 folder = try vault.markAsDeleted(folder)
@@ -1893,13 +1893,19 @@ public actor TransferEngine {
     /// What was in place of an archive's folder, moved away until the archive's index entry is gone.
     private struct MovedFolder {
         let url: URL
-        /// The path that it leads to, if it's only a broken link.
-        var brokenLinkTarget: String?
+        /// Set if it's only a link.
+        var link: Link?
+
+        struct Link {
+            /// The path that it leads to: as written in the link if that is broken, otherwise the full path of the folder.
+            let target: String
+            let isBroken: Bool
+        }
     }
 
     /// Moves the folder of an archive that is being deleted into `.staging/`, and returns its new location. If there is only
-    /// a broken link in its place, hides that instead. Returns nil if there is nothing to delete: the folder is gone, or it
-    /// holds a different archive, which stays.
+    /// a link in its place, hides that where it is instead, because a relative link leads somewhere else from `.staging/`.
+    /// Returns nil if there is nothing to delete: the folder is gone, or it holds a different archive, which stays.
     ///
     /// Another computer can replace the folder at any time, so what it holds is only certain once it has been moved.
     /// Checking it before that too means that a different archive that is already there is never moved.
@@ -1928,10 +1934,17 @@ public actor TransferEngine {
         let before = try check { try vault.contents(of: folder, expecting: manifest.archiveId) }
         guard before != .anotherArchive else { return nil }
 
-        let staged: URL
+        let isLink = vault.linkTarget(folder) != nil
+        let moved: URL
         do {
-            try await faultHook.beforeMoveArchiveFolder(from: folder, to: vault.stagingRootURL)
-            staged = try vault.moveToStaging(folder, deleting: manifest.archiveId)
+            if isLink {
+                moved = vault.hiddenURL(forDeleting: folder)
+                try await faultHook.beforeMoveArchiveFolder(from: folder, to: moved)
+                try vault.rename(folder, to: moved)
+            } else {
+                try await faultHook.beforeMoveArchiveFolder(from: folder, to: vault.stagingRootURL)
+                moved = try vault.moveToStaging(folder, deleting: manifest.archiveId)
+            }
         } catch {
             throw TransferError.ioFailure(
                 path: folder.path,
@@ -1939,9 +1952,24 @@ public actor TransferEngine {
             )
         }
 
-        let after = Result { try check { try vault.contents(of: staged, expecting: manifest.archiveId) } }
-        if case .success(let found) = after, found == .expectedArchive || found == before { return MovedFolder(url: staged) }
-        try await moveBack(staged, of: manifest)
+        let linkTarget = vault.linkTarget(moved)
+        let wasSwapped = (linkTarget != nil) != isLink
+        let after = Result { try check { try vault.contents(of: moved, expecting: manifest.archiveId) } }
+        if case .success(let found) = after, found == .expectedArchive || found == before, !wasSwapped {
+            guard let linkTarget else { return MovedFolder(url: moved) }
+            // The full path, because a relative one doesn't tell the user where to look. If the folder's disk was just
+            // disconnected, this is still `moved`.
+            let target = PathHelpers.canonicalFolder(moved)
+            return MovedFolder(url: moved, link: .init(target: target == moved ? linkTarget : target.path, isBroken: false))
+        }
+        try await moveBack(moved, of: manifest)
+        guard !wasSwapped else {
+            // `after` may be about another folder, because a relative link leads somewhere else from `.staging/`.
+            throw TransferError.ioFailure(
+                path: folder.path,
+                underlying: "The archive was NOT deleted, because its folder was replaced during the deletion. Try again."
+            )
+        }
         guard try after.get() == .anotherArchive else {
             // A different archive may be on its way into the folder, with its manifest still to come.
             throw notDeleted("The manifest disappeared or was damaged during the deletion.")
@@ -1967,24 +1995,31 @@ public actor TransferEngine {
             throw notDeleted("couldn't be deleted. (\(MessageText.message(of: error)))")
         }
         if let target = vault.linkTarget(hidden), (try? vault.exists(hidden)) == false {
-            return MovedFolder(url: hidden, brokenLinkTarget: target)
+            return MovedFolder(url: hidden, link: .init(target: target, isBroken: true))
         }
         try await moveBack(hidden, of: manifest)
         throw notDeleted("was replaced or works again now. Try again.")
     }
 
-    /// Deletes a link that `hideBrokenLink` hid, and returns what to tell the user about it. If it can't be deleted, it stays
+    /// Deletes a link that `moveFolderAway` hid, and returns what to tell the user about it. If it can't be deleted, it stays
     /// hidden, so it doesn't keep the app from reading the other archives. If it isn't found, it may still exist, such as on a
     /// share that was disconnected, so the message leaves that open.
-    private func deleteBrokenLink(_ hidden: URL, to target: String, of manifest: ArchiveManifest) async -> String {
-        let link = "Its folder \(MessageText.singleLine(manifest.archiveFolderRelativePath)) was a link to \(MessageText.singleLine(target)), which can't be found"
+    private func deleteLink(_ hidden: URL, _ link: MovedFolder.Link, of manifest: ArchiveManifest) async -> String {
+        let intro = "Its folder \(MessageText.singleLine(manifest.archiveFolderRelativePath)) was a link to \(MessageText.singleLine(link.target))"
+            + (link.isBroken ? ", which can't be found" : "")
         do {
-            try await faultHook.beforeDeleteBrokenLink(at: hidden)
+            try await faultHook.beforeDeleteLink(at: hidden)
             guard unlink(hidden.path) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
         } catch {
-            return "\(link). The link couldn't be deleted. (\(MessageText.message(of: error))) If it's still on the share, it is hidden as \(MessageText.singleLine(pathInVault(hidden))), and the app ignores it. If the archive's files still exist, such as on a disk that isn't connected, they still use space"
+            return "\(intro). The link couldn't be deleted. (\(MessageText.message(of: error))) If it's still on the share, it is hidden as \(MessageText.singleLine(pathInVault(hidden))), and the app ignores it. "
+                + (link.isBroken
+                    ? "If the archive's files still exist, such as on a disk that isn't connected, they still use space"
+                    : "The files in the folder that it leads to were kept and still use space")
         }
-        return "\(link). Only the link was deleted, so if the archive's files are still there, such as on a disk that isn't connected, they still use space"
+        return "\(intro). Only the link was deleted, so "
+            + (link.isBroken
+                ? "if the archive's files are still there, such as on a disk that isn't connected, they still use space"
+                : "the files in the folder that it led to are still there and still use space")
     }
 
     /// The path of `url` in the vault, for messages.
