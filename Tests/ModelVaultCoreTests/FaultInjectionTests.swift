@@ -123,6 +123,32 @@ struct FaultInjectionTests {
         #expect(!FileManager.default.fileExists(atPath: folder.fullPath))
     }
 
+    @Test("An Ollama model whose tag looks like the name of a blob can be archived, and then the folder that had it",
+          arguments: ["manifests", "manifests-v2"])
+    func tagLikeBlobName(manifestsFolder: String) async throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        _ = try sandbox.createOllamaSharedBlobFixtures()
+        let tag = "sha256-" + String(repeating: "0", count: 64)
+        let root = sandbox.homeURL.appendingPathComponent(".ollama/models")
+        let manifest = try Data(contentsOf: root.appendingPathComponent("manifests/registry.ollama.ai/library/llama3/8b"))
+        try sandbox.writeFile(".ollama/models/\(manifestsFolder)/registry.ollama.ai/library/demo/\(tag)", data: manifest)
+        try sandbox.writeFile(".ollama/models/extra.gguf", data: Data(repeating: 1, count: 4096))
+        func scan() async -> [LocalModel] {
+            await ProviderRegistry().scanAll(env: sandbox.environment(), customFolders: ["~/.ollama"]).models
+        }
+        let engine = TransferEngine(vault: VaultStore(rootURL: sandbox.vaultURL), database: try CatalogDatabase(path: sandbox.dbURL.path))
+        let options = TransferOptions(nasSafetyBufferBytes: 1024 * 1024)
+
+        let model = try #require(await scan().first { $0.providerId == .ollama && $0.fullPath.hasSuffix("/demo/\(tag)") })
+        #expect(try await engine.archive(model: model, options: options).files.count == model.files.count)
+        #expect(!FileManager.default.fileExists(atPath: model.fullPath))
+
+        let folder = try #require(await scan().first { $0.providerId == .custom })
+        _ = try await engine.archive(model: folder, options: options)
+        #expect(!FileManager.default.fileExists(atPath: folder.fullPath))
+    }
+
     @Test("Mid-transfer SMB error leaves local intact and allows clean resume with same jobId")
     func midTransferFailureCanResumeCleanly() async throws {
         let sandbox = try SyntheticSandbox()

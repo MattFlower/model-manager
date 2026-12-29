@@ -1284,8 +1284,11 @@ public actor TransferEngine {
 
                 // Standard payload file
                 let dstURL = stagingPayloadDir.appendingPathComponent(file.relativePath)
-                // A folder can hold Ollama's files too. A damaged one isn't archived, just like with an Ollama model.
-                let ollamaSHA = OllamaProvider.sha256(inBlobName: srcURL.lastPathComponent)
+                // A folder can hold Ollama's files too. A damaged one isn't archived, just like with an Ollama model. The blobs
+                // of an Ollama model were checked above, which leaves its manifests. Those are called after the model's tag,
+                // which can look like the name of a blob. In a folder, such a manifest is taken for a damaged blob, because
+                // telling them apart by their paths could miss real damage. It's gone once its model is archived by itself.
+                let ollamaSHA = model.providerId == .ollama ? nil : OllamaProvider.sha256(inBlobName: srcURL.lastPathComponent)
 
                 // Check resume checkpoint (verifying live source still matches checkpoint SHA-256) (F5)
                 if let cp = existingCheckpoints[file.relativePath],
