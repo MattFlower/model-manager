@@ -58,7 +58,7 @@ struct ModelVaultApp: App {
         MenuBarExtra {
             VStack(alignment: .leading, spacing: 8) {
                 if let progress = appState.activeProgress {
-                    Text("\(progress.phase.displayName): \(progress.modelName)")
+                    Text("\(progress.phase.displayName): \(MessageText.singleLine(progress.modelName))")
                         .font(.headline)
                     ProgressView(value: progress.fractionCompleted)
                     HStack {

@@ -80,7 +80,7 @@ public actor TransferEngine {
     private let registry: ProviderRegistry
     private let faultHook: any TransferFaultHook
     private let moveToTrash: @Sendable (URL) throws -> URL
-    private let sleepAssertion = SleepAssertion()
+    private let sleepAssertion: SleepAssertion
 
     public static func resumeJobId(for model: LocalModel) -> String {
         let digest = SHA256.hash(data: Data(model.id.utf8)).map { String(format: "%02x", $0) }.joined()
@@ -105,6 +105,27 @@ public actor TransferEngine {
         self.registry = registry
         self.faultHook = faultHook
         self.moveToTrash = moveToTrash
+        self.sleepAssertion = SleepAssertion()
+    }
+
+    init(
+        vault: VaultStore,
+        database: CatalogDatabase,
+        registry: ProviderRegistry = ProviderRegistry(),
+        faultHook: any TransferFaultHook = NoOpFaultHook(),
+        moveToTrash: @escaping @Sendable (URL) throws -> URL = { url in
+            var trashed: NSURL?
+            try FileManager.default.trashItem(at: url, resultingItemURL: &trashed)
+            return trashed as URL? ?? url
+        },
+        sleepAssertion: SleepAssertion
+    ) {
+        self.vault = vault
+        self.database = database
+        self.registry = registry
+        self.faultHook = faultHook
+        self.moveToTrash = moveToTrash
+        self.sleepAssertion = sleepAssertion
     }
 
     // MARK: - Pre-Flight & Dry Run
@@ -171,13 +192,14 @@ public actor TransferEngine {
                 plans.append(dryRun)
                 dryRun = []
             }
+            let name = MessageText.singleLine(model.displayName)
             if let existing = existingArchiveByKey[model.id] {
                 let advice = existing.isIncomplete
                     ? "It's missing some of the model's files. Re-archiving will replace it after the new copy is verified."
                     : "Re-archiving will replace the previous archive after the new copy is verified; if local files are unchanged, use \"Free Mac\" instead."
                 warnings.append(SafetyWarning(
                     severity: .warning,
-                    title: "Archive already exists for \(model.displayName)",
+                    title: "Archive already exists for \(name)",
                     detail: "Archived on \(existing.archivedAt.formatted(date: .abbreviated, time: .shortened)). \(advice)"
                 ))
             }
@@ -185,7 +207,7 @@ public actor TransferEngine {
             if model.hasIncompleteFiles {
                 warnings.append(SafetyWarning(
                     severity: .warning,
-                    title: "Incomplete files detected in \(model.displayName)",
+                    title: "Incomplete files detected in \(name)",
                     detail: "This model contains .incomplete/.part files or missing blobs. Archiving it will preserve its current incomplete state."
                 ))
             }
@@ -283,13 +305,13 @@ public actor TransferEngine {
                 if !check.ollamaLoadedModels.isEmpty {
                     warnings.append(SafetyWarning(
                         severity: .warning,
-                        title: "\(model.displayName) is currently loaded in Ollama",
+                        title: "\(name) is currently loaded in Ollama",
                         detail: "Unload or stop Ollama before removing local weights to avoid inference errors."
                     ))
                 } else if !check.openFileProcesses.isEmpty {
                     warnings.append(SafetyWarning(
                         severity: .warning,
-                        title: "Open file handles detected on \(model.displayName)",
+                        title: "Open file handles detected on \(name)",
                         detail: "Processes holding files open: \(check.openFileProcesses.joined(separator: ", "))."
                     ))
                 } else if !check.runningAppNames.isEmpty {
@@ -687,7 +709,7 @@ public actor TransferEngine {
         onWarning: (@Sendable (String) async -> Void)? = nil
     ) async throws -> ArchiveManifest {
         let jobId = explicitJobId ?? Self.resumeJobId(for: model)
-        sleepAssertion.acquire(reason: "ModelVault archiving \(model.displayName)")
+        sleepAssertion.acquire(reason: "ModelVault archiving \(MessageText.singleLine(model.displayName))")
         defer { sleepAssertion.release() }
 
         let startedAt = Date()
@@ -1258,7 +1280,7 @@ public actor TransferEngine {
         onProgress: (@Sendable (TransferProgress) -> Void)? = nil,
         onWarning: (@Sendable (String) async -> Void)? = nil
     ) async throws -> String {
-        sleepAssertion.acquire(reason: "ModelVault restoring \(manifest.displayName)")
+        sleepAssertion.acquire(reason: "ModelVault restoring \(MessageText.singleLine(manifest.displayName))")
         defer { sleepAssertion.release() }
 
         let startedAt = Date()

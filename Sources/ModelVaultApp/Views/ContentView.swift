@@ -305,7 +305,7 @@ struct ContentView: View {
                 .controlSize(.small)
             VStack(alignment: .leading, spacing: 2) {
                 HStack {
-                    Text("\(progress.phase.displayName): \(progress.modelName)")
+                    Text("\(progress.phase.displayName): \(MessageText.singleLine(progress.modelName))")
                         .font(.callout.weight(.medium))
                     Spacer()
                     HStack(spacing: 4) {

@@ -20,7 +20,7 @@ struct TransferQueueView: View {
                 GroupBox("Active Transfer") {
                     VStack(alignment: .leading, spacing: 8) {
                         HStack {
-                            Text(progress.modelName)
+                            Text(MessageText.singleLine(progress.modelName))
                                 .font(.headline)
                             Spacer()
                             Text(progress.phase.displayName)

@@ -698,7 +698,7 @@ public final class AppState {
                 lastVerificationReport = report
                 await refreshAuditLog()
                 if report.isHealthy {
-                    bannerMessage = "Verified \(report.modelName): \(report.verifiedFileCount) files healthy (\(ByteFormatting.format(report.totalBytesVerified)))."
+                    bannerMessage = "Verified \(MessageText.singleLine(report.modelName)): \(report.verifiedFileCount) files healthy (\(ByteFormatting.format(report.totalBytesVerified)))."
                 } else {
                     errorAlertMessage = "Archive verification FAILED for \(MessageText.singleLine(report.modelName)):\n"
                         + report.mismatches.map(MessageText.singleLine).joined(separator: "\n")
