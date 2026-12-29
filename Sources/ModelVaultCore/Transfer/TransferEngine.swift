@@ -302,7 +302,7 @@ public actor TransferEngine {
                     targetPaths: pathsToCheck,
                     modelDisplayName: model.displayName
                 )
-                if let warning = Self.processWarning(for: model, check: check) {
+                if let warning = Self.processWarning(for: model, escapedName: name, check: check) {
                     warnings.append(warning)
                 }
             }
@@ -374,15 +374,16 @@ public actor TransferEngine {
         )
     }
 
-    static func processWarning(for model: LocalModel, check: ProcessCheckResult) -> SafetyWarning? {
-        let name = MessageText.singleLine(model.displayName)
+    static func processWarning(for model: LocalModel, escapedName: String? = nil, check: ProcessCheckResult) -> SafetyWarning? {
         if !check.ollamaLoadedModels.isEmpty {
+            let name = escapedName ?? MessageText.singleLine(model.displayName)
             return SafetyWarning(
                 severity: .warning,
                 title: "\(name) is currently loaded in Ollama",
                 detail: "Unload or stop Ollama before removing local weights to avoid inference errors."
             )
         } else if !check.openFileProcesses.isEmpty {
+            let name = escapedName ?? MessageText.singleLine(model.displayName)
             let processes = check.openFileProcesses.map(MessageText.singleLine).joined(separator: ", ")
             return SafetyWarning(
                 severity: .warning,
