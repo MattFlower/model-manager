@@ -845,6 +845,67 @@ struct TransferEngineTests {
         #expect(try vault.ollamaArchiveBlobRefCounts()[archives.sharedBlob.lastPathComponent] == 2)
     }
 
+    @Test("An archive whose index entry has its folder path in another case is counted once only if the share ignores case", arguments: [false, true], [false, true])
+    func otherCaseOfFolderIsCountedOnce(isCaseSensitive: Bool, isInStaging: Bool) async throws {
+        let volume = isCaseSensitive ? try CaseSensitiveVolume() : nil
+        defer { volume?.cleanup() }
+        let archives = if let volume {
+            try await OllamaArchives(in: volume.url, options: testOptions)
+        } else {
+            try await OllamaArchives(options: testOptions)
+        }
+        defer { archives.sandbox.cleanup() }
+        let vault = archives.vault
+        let folder = archives.kept.archiveFolderRelativePath
+        let ignoresCase = archives.exists(vault.rootURL.appendingPathComponent("INDEX")) // The Mac's own volume may not.
+        try setJSONField("archiveFolderRelativePath", to: folder.uppercased(), in: vault.indexFileURL(for: archives.kept.archiveId))
+        if isInStaging { _ = try vault.moveToStaging(vault.archiveDirectoryURL(for: archives.kept), deleting: archives.deleted.archiveId) }
+
+        let found = try vault.everyArchive(index: vault.loadManifestIndex())
+        #expect(found.count == (ignoresCase ? 2 : 3))
+        #expect(found.filter { $0.unlistedFolder != nil }.count == (ignoresCase ? 0 : 1))
+        #expect(found.allSatisfy { $0.differentManifests.isEmpty })
+        #expect(try vault.ollamaArchiveBlobRefCounts()[archives.sharedBlob.lastPathComponent] == (ignoresCase ? 2 : 3))
+    }
+
+    @Test("An index entry in another case doesn't name an archive on a volume in the vault where case matters")
+    func otherCaseOnNestedVolumeIsAnotherPlace() async throws {
+        let archives = try await OllamaArchives(options: testOptions)
+        defer { archives.sandbox.cleanup() }
+        let vault = archives.vault
+        let folder = vault.archiveDirectoryURL(for: archives.kept), name = folder.lastPathComponent
+        let aside = archives.sandbox.homeURL.appendingPathComponent("aside")
+        try FileManager.default.moveItem(at: folder.deletingLastPathComponent(), to: aside)
+        let volume = try CaseSensitiveVolume(at: folder.deletingLastPathComponent())
+        defer { volume.cleanup() }
+        try FileManager.default.copyItem(at: aside.appendingPathComponent(name), to: folder)
+        try setJSONField(
+            "archiveFolderRelativePath", to: "archives/ollama/\(name.uppercased())", in: vault.indexFileURL(for: archives.kept.archiveId)
+        )
+
+        let found = try vault.everyArchive(index: vault.loadManifestIndex())
+        #expect(found.compactMap(\.unlistedFolder) == [archives.kept.archiveFolderRelativePath])
+    }
+
+    @Test("A link whose name differs from the archive's folder only in case isn't the same place")
+    func linkInOtherCaseIsAnotherPlace() async throws {
+        let volume = try CaseSensitiveVolume()
+        defer { volume.cleanup() }
+        let archives = try await OllamaArchives(in: volume.url, options: testOptions)
+        defer { archives.sandbox.cleanup() }
+        let vault = archives.vault
+        let folder = vault.archiveDirectoryURL(for: archives.kept)
+        let link = folder.deletingLastPathComponent().appendingPathComponent(folder.lastPathComponent.uppercased())
+        try FileManager.default.createSymbolicLink(atPath: link.path, withDestinationPath: folder.lastPathComponent)
+        try setJSONField(
+            "archiveFolderRelativePath", to: "archives/ollama/\(link.lastPathComponent)", in: vault.indexFileURL(for: archives.kept.archiveId)
+        )
+
+        // Deleting the archive in the index would only remove the link.
+        let found = try vault.everyArchive(index: vault.loadManifestIndex())
+        #expect(found.compactMap(\.unlistedFolder) == [archives.kept.archiveFolderRelativePath])
+    }
+
     enum StagedFolder: CaseIterable {
         case holdsAnotherArchive, hasNoManifest, isStillListed
     }

@@ -223,28 +223,37 @@ public struct VaultStore: Sendable {
     /// A deletion can move an archive that must be kept into `.staging/` for a moment, or leave it there if it's
     /// interrupted: see `moveToStaging`. `afterFirstPass` lets tests move one in the middle of this.
     func everyArchive(index: VaultIndexLoadResult, afterFirstPass: () throws -> Void = {}) throws -> [VaultArchive] {
-        let listed = try index.everyManifest().map { (place: place(of: $0.archiveFolderRelativePath), manifest: $0) }
+        let entries = try index.everyManifest()
         // Reading `archives/` both before and after `.staging/` finds an archive that is moved there or back meanwhile.
         let firstPass = try readArchiveFolders()
         try afterFirstPass()
         let staged = try stagingFoldersToKeep().map { (folder: $0, manifest: try readArchiveManifest(inFolder: $0)) }
         let secondPass = try readArchiveFolders().filter { again in !firstPass.contains { $0 == again } }
 
+        // The first spelling of each place stands for the others, so that places can be compared with `==`.
+        var spellings: [String: [String]] = [:]
+        func firstSpelling(of place: String) -> String {
+            let key = Self.ignoringCase(place)
+            if let first = spellings[key]?.first(where: { isSamePlace($0, place) }) { return first }
+            spellings[key, default: []].append(place)
+            return place
+        }
+
         // `place` is the folder that `index` would list for the archive.
-        let inFolders = (firstPass + secondPass).map { (place: resolvedPath($0.folder), folder: $0.folder, manifest: $0.manifest) }
-            + staged.map { (place: place(of: $0.manifest.archiveFolderRelativePath), folder: $0.folder, manifest: $0.manifest) }
+        let inFolders = (firstPass + secondPass).map {
+            (place: firstSpelling(of: resolvedPath($0.folder)), folder: $0.folder, manifest: $0.manifest)
+        } + staged.map {
+            (place: firstSpelling(of: place(of: $0.manifest.archiveFolderRelativePath)), folder: $0.folder, manifest: $0.manifest)
+        }
+        let listed = entries.map { (place: firstSpelling(of: place(of: $0.archiveFolderRelativePath)), manifest: $0) }
         let foldersByPlace = Dictionary(grouping: inFolders) { $0.place }
         let listedIds = Dictionary(grouping: listed) { $0.place }.mapValues { Set($0.map(\.manifest.archiveId)) }
 
         return listed.map { place, manifest in
             let own = (foldersByPlace[place] ?? []).map { $0.manifest }
-            let resolved = manifest.withArchiveFolder(place)
             return VaultArchive(
                 manifest: manifest,
-                differentManifests: own.filter {
-                    $0.archiveId == manifest.archiveId
-                        && $0.withArchiveFolder(self.place(of: $0.archiveFolderRelativePath)) != resolved
-                },
+                differentManifests: own.filter { $0.archiveId == manifest.archiveId && !isCopy($0, of: manifest) },
                 unlistedFolder: nil
             )
         } + inFolders.filter { listedIds[$0.place]?.contains($0.manifest.archiveId) != true }.map {
@@ -279,22 +288,49 @@ public struct VaultStore: Sendable {
     func isEntry(_ manifest: ArchiveManifest, for archive: VaultArchive) -> Bool {
         guard manifest.archiveId == archive.manifest.archiveId else { return false }
         let entryPlace = place(of: manifest.archiveFolderRelativePath)
-        let namedPlace = place(of: archive.manifest.archiveFolderRelativePath)
-        guard let folder = archive.unlistedFolder else {
-            if entryPlace == namedPlace { return true }
-            // If the share ignores case, an entry that only changes the case still names the folder it named before.
-            // Not if `place` couldn't tell where a path leads.
-            guard entryPlace.caseInsensitiveCompare(namedPlace) == .orderedSame,
-                  entryPlace == resolvedPath(manifest.archiveFolderRelativePath),
-                  namedPlace == resolvedPath(archive.manifest.archiveFolderRelativePath) else { return false }
-            // The folder may be in `.staging/` now.
-            guard let entryFolder = try? fileStatus(entryPlace, followLinks: true),
-                  let namedFolder = try? fileStatus(namedPlace, followLinks: true) else { return ignoresCase }
-            return FileIdentity(entryFolder) == FileIdentity(namedFolder)
+        if let folder = archive.unlistedFolder, !folder.hasPrefix(stagingRootURL.lastPathComponent + "/") {
+            return isSamePlace(entryPlace, resolvedPath(folder))
         }
-        let isStaged = folder.hasPrefix(stagingRootURL.lastPathComponent + "/")
-        return entryPlace == (isStaged ? namedPlace : resolvedPath(folder))
+        return isSamePlace(entryPlace, place(of: archive.manifest.archiveFolderRelativePath))
     }
+
+    /// Whether `other` says the same as `manifest`, except that it may spell the path of the same folder differently.
+    func isCopy(_ other: ArchiveManifest, of manifest: ArchiveManifest) -> Bool {
+        let folder = manifest.archiveFolderRelativePath
+        let expectedPlace = place(of: folder), otherPlace = place(of: other.archiveFolderRelativePath)
+        // `isSamePlace` ignores how a path spells its accents too, but the share may not.
+        guard isSamePlace(otherPlace, expectedPlace),
+              otherPlace.utf8.elementsEqual(expectedPlace.utf8) || leadToSameFolder(otherPlace, expectedPlace) != false
+        else { return false }
+        let respelled = other.withArchiveFolder(folder)
+        guard respelled == manifest else { return false }
+        // `==` ignores how a path spells its accents, and links to both spellings can lead to different files.
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = .sortedKeys
+        guard let data = try? encoder.encode(respelled), let expected = try? encoder.encode(manifest) else { return false }
+        return data == expected
+    }
+
+    /// Whether two results of `place` or `resolvedPath` are the same folder: the same path, or one that differs only in case
+    /// and leads to the same folder, as on a share that ignores case.
+    private func isSamePlace(_ place: String, _ other: String) -> Bool {
+        if place == other { return true }
+        // `place` leaves `..` in a path if it couldn't tell where that leads.
+        guard Self.ignoringCase(place) == Self.ignoringCase(other), !PathHelpers.components(place).contains("..") else { return false }
+        // The folder may be in `.staging/` now.
+        return leadToSameFolder(place, other) ?? ignoresCase
+    }
+
+    /// Whether two paths are the same folder on disk. Nil if both lead nowhere. If only one does, they aren't the same.
+    private func leadToSameFolder(_ place: String, _ other: String) -> Bool? {
+        // A link in place of the archive's own folder isn't that folder: deleting the archive there only removes the link.
+        let folder = try? fileStatus(place, followLinks: false), otherFolder = try? fileStatus(other, followLinks: false)
+        guard folder != nil || otherFolder != nil else { return nil }
+        return folder.map(FileIdentity.init) == otherFolder.map(FileIdentity.init)
+    }
+
+    /// For comparing names and paths that a share which ignores case may treat as the same.
+    private static func ignoringCase(_ name: String) -> String { name.folding(options: .caseInsensitive, locale: nil) }
 
     /// Whether names that differ only in case are the same on the vault's share. False if there is no `index/` to tell by.
     private var ignoresCase: Bool {
@@ -576,12 +612,11 @@ public struct VaultStore: Sendable {
 
         // The share may ignore case, and a name then leads to a file that is spelled in another case. If the share respects
         // case, it can have a file for each spelling, so a file with exactly the right name comes first.
-        func ignoringCase(_ name: String) -> String { name.folding(options: .caseInsensitive, locale: nil) }
-        let spellings = Dictionary(grouping: present, by: ignoringCase)
+        let spellings = Dictionary(grouping: present, by: Self.ignoringCase)
         func files(named names: some Sequence<String>) throws -> Set<String> {
             Set(try names.flatMap { name in
                 if present.contains(name) { return [name] }
-                guard let others = spellings[ignoringCase(name)], try exists(ollamaBlobURL(for: name), followLinks: false) else {
+                guard let others = spellings[Self.ignoringCase(name)], try exists(ollamaBlobURL(for: name), followLinks: false) else {
                     return []
                 }
                 return others

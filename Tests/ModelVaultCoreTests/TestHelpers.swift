@@ -222,9 +222,11 @@ struct CaseSensitiveVolume {
     let url: URL
     private let folder: URL
 
-    init() throws {
+    /// `mountPoint` is an empty folder, or nil to create one.
+    init(at mountPoint: URL? = nil) throws {
         folder = FileManager.default.temporaryDirectory.appendingPathComponent("ModelVaultTests-\(UUID().uuidString)")
-        url = folder.appendingPathComponent("volume")
+        url = mountPoint ?? folder.appendingPathComponent("volume")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
         let image = folder.appendingPathComponent("volume.dmg").path
         do {
