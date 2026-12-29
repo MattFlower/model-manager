@@ -221,7 +221,6 @@ struct ReviewRegressionTests {
         let engine = TransferEngine(vault: vault, database: db)
         let missingManifest = ArchiveManifest(
             archiveId: "test-missing",
-            modelKey: "custom:~/x:missing.gguf",
             providerId: .custom,
             displayName: "missing.gguf",
             metadata: ModelMetadata(),

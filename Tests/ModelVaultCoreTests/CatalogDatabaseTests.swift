@@ -11,7 +11,6 @@ struct CatalogDatabaseTests {
     private func archive(_ id: String, name: String = "model", archivedAt: TimeInterval = 0) -> ArchiveManifest {
         ArchiveManifest(
             archiveId: id,
-            modelKey: "omlx:\(name)",
             providerId: .omlx,
             displayName: name,
             metadata: ModelMetadata(),

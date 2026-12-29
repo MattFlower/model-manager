@@ -161,7 +161,6 @@ struct SharedBlobStoreTests {
             let walk = try PathHelpers.walkDirectory(rootURL: URL(fileURLWithPath: model.fullPath))
             let manifest = ArchiveManifest(
                 archiveId: UUID().uuidString.lowercased(),
-                modelKey: model.id,
                 providerId: .huggingFace,
                 displayName: displayName ?? model.displayName,
                 metadata: model.metadata,
@@ -2981,7 +2980,7 @@ struct SharedBlobStoreTests {
     ])
     func incompleteArchives(provider: ProviderID, link: String, target: String, incomplete: Bool, fixable: Bool) {
         let archive = ArchiveManifest(
-            archiveId: "id", modelKey: "key", providerId: provider, displayName: "org/A", metadata: ModelMetadata(),
+            archiveId: "id", providerId: provider, displayName: "org/A", metadata: ModelMetadata(),
             originalRoot: "/hub", originalRelativePath: "models--org--A", archiveFolderRelativePath: "archives/a",
             archivedAt: Date(), totalBytes: 0, files: [], symlinks: [SymlinkRecord(linkPath: link, target: target)]
         )

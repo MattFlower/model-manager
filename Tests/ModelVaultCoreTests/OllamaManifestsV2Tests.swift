@@ -510,7 +510,7 @@ struct OllamaManifestsV2Tests {
         files: [ModelFileRecord]? = nil, symlinks: [SymlinkRecord]? = nil
     ) -> ArchiveManifest {
         ArchiveManifest(
-            archiveId: archive.archiveId, modelKey: archive.modelKey, providerId: archive.providerId,
+            archiveId: archive.archiveId, providerId: archive.providerId,
             displayName: archive.displayName, metadata: archive.metadata, originalRoot: originalRoot ?? archive.originalRoot,
             originalRelativePath: originalRelativePath ?? archive.originalRelativePath, archiveFolderRelativePath: archive.archiveFolderRelativePath,
             archivedAt: archive.archivedAt, totalBytes: archive.totalBytes, files: files ?? archive.files,
