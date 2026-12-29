@@ -562,8 +562,9 @@ public final class ProviderRegistry: Sendable {
             // count for every name only if one repo can remove them all. `archiveOrder` puts that one last.
             return namesByHub.values.reduce(byUser) { count, namesByRepo in
                 let all = namesByRepo.values.reduce(into: Set<Data>()) { $0.formUnion($1) }
-                guard all.isDisjoint(with: names), namesByRepo.values.contains(all) else { return count }
-                return namesByRepo.values.reduce(count) { $0 + all.count - $1.count }
+                guard namesByRepo.values.contains(all) else { return count }
+                let remaining = all.subtracting(names) // `byName` has every user of the others.
+                return namesByRepo.values.reduce(count) { $0 + remaining.subtracting($1).count }
             }
         }
     }
