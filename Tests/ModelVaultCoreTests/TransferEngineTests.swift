@@ -211,6 +211,8 @@ struct TransferEngineTests {
         (.stray, "/A", "B:C.gguf", "v2:stray:/A:B:C.gguf"), (.stray, "/A%", "C.gguf", "v2:stray:/A%25:C.gguf"),
         (.stray, "/A", "B/:\u{301}C.gguf", "v2:stray:/A:B/:\u{301}C.gguf"),
         (.ollama, "~/m", "manifests/registry.ollama.ai/library/a/b", nil),
+        // To older versions, these aren't the models in `manifests/registry.ollama.ai` and `manifests/host:5000` (MM-54).
+        (.ollama, "~/m", "manifests/ollama.com/library/a/b", nil), (.ollama, "~/m", "manifests/host%3A5000/library/a/b", nil),
         (.ollama, "~/m", "manifests-v2/host%3A5000/library/a/b", "v2:ollama:~/m:manifests/host:5000/library/a/b"),
     ] as [(ProviderID, String, String, String?)])
     func keysForOlderVersions(provider: ProviderID, root: String, path: String, expected: String?) throws {
@@ -223,12 +225,16 @@ struct TransferEngineTests {
         #expect(ProviderID.allCases.contains { key.hasPrefix($0.rawValue + ":") } == (expected == nil))
     }
 
-    @Test("An Ollama model has the same ID in both folders for manifests, but not in another folder (MM-64)", arguments: [
+    @Test("An Ollama model has the same ID wherever Ollama looks for its manifest, but not in another folder (MM-64, MM-54)", arguments: [
         ("manifests/host/library/a/latest", "manifests/host/library/a/latest"),
         ("manifests-v2/host/library/a/latest", "manifests/host/library/a/latest"),
         ("MANIFESTS-V2/host/library/a/latest", "manifests/host/library/a/latest"),
         ("manifests-v2/ollama.com/library/a/latest", "manifests/registry.ollama.ai/library/a/latest"),
-        ("manifests/ollama.com/library/a/latest", "manifests/ollama.com/library/a/latest"),
+        ("manifests/ollama.com/library/a/latest", "manifests/registry.ollama.ai/library/a/latest"),
+        ("manifests/OLLAMA.COM/library/a/latest", "manifests/registry.ollama.ai/library/a/latest"),
+        ("manifests/host%3A5000/library/a/latest", "manifests/host:5000/library/a/latest"),
+        ("manifests/host:5000/library/a/latest", "manifests/host:5000/library/a/latest"),
+        ("manifests/a/latest", "manifests/a/latest"), ("manifests/ollama.com/a/latest", "manifests/ollama.com/a/latest"),
         ("manifests-v2/a/latest", "manifests-v2/a/latest"), ("backup/host/library/a/latest", "backup/host/library/a/latest"),
     ])
     func idsOfOllamaModels(path: String, expected: String) {
