@@ -1429,6 +1429,43 @@ struct TransferEngineTests {
         #expect(try archives.vault.loadEveryManifest().map(\.archiveId) == [archives.kept.archiveId])
     }
 
+    @Test("If an archive's folder is a link to a folder without files, the message doesn't say that files are there", arguments: [nil, ".DS_Store", "weights.bin", "._backup/weights.bin"], [false, true])
+    func linkToEmptyFolderIsReported(filePath: String?, isLinkLocked: Bool) async throws {
+        let archives = try await OllamaArchives(options: testOptions)
+        defer { archives.sandbox.cleanup() }
+        let fm = FileManager.default
+        let (link, moved) = try replaceFolderWithLink(archives, to: targetOfWorkingLink(archives, isRelative: true))
+        try fm.removeItem(at: moved)
+        try fm.createDirectory(at: moved, withIntermediateDirectories: false)
+        if let filePath {
+            let file = moved.appendingPathComponent(filePath)
+            try fm.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data("file".utf8).write(to: file)
+        }
+        let folder = link.deletingLastPathComponent()
+        let hook = ArchiveMoveHook(action: { _ in }, beforeDeleteLink: { _ in
+            if isLinkLocked { try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: folder.path) }
+        })
+        let engine = TransferEngine(vault: archives.vault, database: archives.database, faultHook: hook)
+        let warnings = Warnings()
+
+        try await engine.deleteArchive(manifest: archives.deleted, onWarning: { await warnings.append($0) })
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: folder.path)
+        #expect(archives.exists(moved))
+        let isEmpty = filePath?.hasSuffix("weights.bin") != true
+        let audit = try #require(try await archives.database.fetchAuditLog().first { $0.action == "delete_archive" })
+        #expect(await warnings.messages.count == 1)
+        for text in [try #require(await warnings.messages.first), audit.detail] {
+            #expect(text.contains("a link to \(PathHelpers.canonicalFolder(moved).path)\(isEmpty ? ", which was an empty folder when it was checked." : ".")"))
+            #expect(text.contains("The link couldn't be deleted.") == isLinkLocked)
+            #expect(text.contains("Only the link was deleted") == !isLinkLocked)
+            #expect(text.contains("if the archive's files are somewhere else") == (isEmpty && !isLinkLocked))
+            #expect(text.contains("If the archive's files are somewhere else") == (isEmpty && isLinkLocked))
+            #expect(text.contains("The files in the folder that it leads to were kept") == (!isEmpty && isLinkLocked))
+            #expect(text.contains("the files in the folder that it led to are still there") == (!isEmpty && !isLinkLocked))
+        }
+    }
+
     @Test("Archiving a model again deletes its older archive's broken link and says where its files may be")
     func replacingArchiveDeletesBrokenLink() async throws {
         let archives = try await OllamaArchives(options: testOptions)
