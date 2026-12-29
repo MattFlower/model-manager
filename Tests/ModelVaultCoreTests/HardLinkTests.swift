@@ -229,16 +229,14 @@ struct HardLinkTests {
         }
         for selection in [[folder], [folder, tags[0]], [tags[0], folder]] {
             #expect(batch(selection, in: scan) == (scan.totalLocalAllocatedBytes - keptBytes, keptBytes))
+            // Only the folder is archived then (MM-68), and its cleanup doesn't need the manifests.
+            #expect(await preview(selection, by: engine) == (scan.totalLocalAllocatedBytes - keptBytes, keptBytes))
+            #expect(await saysOllamaFilesStay(selection) == false)
         }
-        #expect(await preview([folder], by: engine) == (scan.totalLocalAllocatedBytes - keptBytes, keptBytes))
-        #expect(await saysOllamaFilesStay([folder]) == false)
+        // Cleanup of the tag by itself keeps them.
         #expect(batch(tags, in: scan) == (tags[0].allocatedBytes - bytes, bytes))
-        // The check before archiving is more careful, because cleanup of the tag by itself keeps them.
-        for selection in [tags, [folder, tags[0]], [tags[0], folder]] {
-            let total = selection.count == 1 ? tags[0].allocatedBytes : scan.totalLocalAllocatedBytes
-            #expect(await preview(selection, by: engine) == (total - bytes, bytes))
-            #expect(await saysOllamaFilesStay(selection))
-        }
+        #expect(await preview(tags, by: engine) == (tags[0].allocatedBytes - bytes, bytes))
+        #expect(await saysOllamaFilesStay(tags))
     }
 
     @Test("A folder's name for an Ollama blob isn't taken for one in the blobs folder that differs only in how an accent is encoded")

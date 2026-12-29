@@ -48,10 +48,19 @@ public enum ModelSortOrder: String, CaseIterable, Identifiable {
 }
 
 public struct PendingTransferRequest: Identifiable {
+    /// What to transfer, and what the check before that says about it.
+    public struct Plan {
+        public let entries: [CatalogEntry]
+        public let report: PreFlightReport
+    }
+
     public let id = UUID()
     public let direction: TransferDirection
-    public let entries: [CatalogEntry]
-    public let report: PreFlightReport
+    public let plan: Plan
+    /// For archiving without removing the local copies, if that can include more models.
+    public var copyOnlyPlan: Plan?
+
+    public func plan(keepingLocalCopies: Bool) -> Plan { keepingLocalCopies ? copyOnlyPlan ?? plan : plan }
 }
 
 @MainActor
@@ -570,10 +579,19 @@ public final class AppState {
         let engine = TransferEngine(vault: store, database: db)
 
         Task {
-            let report = await engine.preflightArchive(models: locals, options: options, checkProcesses: true)
+            func plan(_ options: TransferOptions) async -> PendingTransferRequest.Plan {
+                let report = await engine.preflightArchive(models: locals, options: options, checkProcesses: true)
+                return .init(entries: report.archiveOrder.map { localEntries[$0] }, report: report)
+            }
+            var request = PendingTransferRequest(direction: .archive, plan: await plan(options))
+            if request.plan.report.leavesOutOverlappingModels {
+                // They can all be archived if none is removed, and the user can still choose that.
+                var copyOnly = options
+                copyOnly.keepLocalCopyOnArchive = true
+                request.copyOnlyPlan = await plan(copyOnly)
+            }
             self.isPreparingPreFlight = false
-            let ordered = report.archiveOrder.map { localEntries[$0] }
-            self.pendingRequest = PendingTransferRequest(direction: .archive, entries: ordered, report: report)
+            self.pendingRequest = request
         }
     }
 
@@ -595,7 +613,7 @@ public final class AppState {
         Task {
             let report = await engine.preflightRestore(manifests: manifests, options: options)
             self.isPreparingPreFlight = false
-            self.pendingRequest = PendingTransferRequest(direction: .restore, entries: archivedEntries, report: report)
+            self.pendingRequest = PendingTransferRequest(direction: .restore, plan: .init(entries: archivedEntries, report: report))
         }
     }
 
@@ -607,7 +625,7 @@ public final class AppState {
         let options = optionsOverride ?? TransferOptions(from: config)
 
         showTransferQueue = true
-        let entries = request.entries
+        let entries = request.plan(keepingLocalCopies: options.keepLocalCopyOnArchive).entries
         transferringEntryIDs = Set(entries.map(\.id))
         queuedModelNames = entries.map(\.displayName)
 

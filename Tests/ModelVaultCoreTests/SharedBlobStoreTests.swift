@@ -252,6 +252,8 @@ struct SharedBlobStoreTests {
             #expect(batch == (scan.totalLocalAllocatedBytes - kept, kept))
             let report = await fixture.engine.preflightArchive(models: selection, options: fixture.options, checkProcesses: false)
             #expect((report.reclaimableLocalBytes, report.sharedLocalBytesRetained) == (scan.totalLocalAllocatedBytes - kept, kept))
+            // The folder's archive has the repos too, and removing one or the other first would break the second (MM-68).
+            #expect(report.archiveOrder.map { selection[$0].id } == [folder.id])
         }
         let batch = ProviderRegistry.computeBatchReclaimableBytes(selected: repos, sharedBlobRefCounts: scan.sharedBlobRefCounts)
         #expect(batch.remainingSharedBytes == bytes)

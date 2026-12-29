@@ -211,6 +211,7 @@ struct OllamaUpdateTests {
         #expect(report.archiveOrder.map { selection[$0].id } == [other.id])
         #expect(report.modelNames == selection.map(\.displayName))
         #expect(report.blockingWarnings.map(\.title) == ["llama3:8b can't be archived"])
+        #expect(!report.leavesOutOverlappingModels) // Keeping the local copies wouldn't help.
         // The files that both use are copied for the other model, and stay on the Mac for the updated one.
         let alone = await fixture.preview([other])
         #expect(alone.totalTransferBytes == other.totalBytes && alone.sharedLocalBytesRetained > 0)

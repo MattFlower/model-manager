@@ -132,6 +132,8 @@ public actor TransferEngine {
 
     /// Looks at the disk again to tell what cleanup would free, because the scan that `selection` is from may be old. An
     /// Ollama model that can't be archived for that reason gets a warning, and the rest of the report is about the others.
+    /// The same goes for a model that can't be archived by itself because its files go with another one: see
+    /// `OverlappingModels`.
     public func preflightArchive(
         models selection: [LocalModel],
         options: TransferOptions = TransferOptions(),
@@ -165,6 +167,16 @@ public actor TransferEngine {
                 title: "\(MessageText.singleLine(model.displayName)) can't be archived",
                 detail: "Its files on this Mac don't match the last scan (\(MessageText.singleLine(mismatch))). Rescan and try again. If a manifest can't be read, first repair or delete it."
             ))
+        }
+        var partsOfOthers: [LocalModel] = []
+        var leavesOutOverlappingModels = false
+        if !options.keepLocalCopyOnArchive {
+            let candidates = positions.map { selection[$0] }
+            let overlaps = OverlappingModels(among: candidates)
+            warnings += Self.warnings(about: overlaps, among: candidates)
+            partsOfOthers = overlaps.parts.values.joined().sorted().map { candidates[$0] }
+            leavesOutOverlappingModels = overlaps.separate.count < candidates.count
+            positions = overlaps.separate.map { positions[$0] }
         }
         let models = positions.map { selection[$0] }
 
@@ -204,13 +216,7 @@ public actor TransferEngine {
                 ))
             }
 
-            if model.hasIncompleteFiles {
-                warnings.append(SafetyWarning(
-                    severity: .warning,
-                    title: "Incomplete files detected in \(name)",
-                    detail: "This model contains .incomplete/.part files or missing blobs. Archiving it will preserve its current incomplete state."
-                ))
-            }
+            if model.hasIncompleteFiles { warnings.append(Self.incompleteFilesWarning(about: model)) }
 
             let jobId = Self.resumeJobId(for: model)
             let checkpoints = (try? await database.fetchCheckpoints(jobId: jobId)) ?? [:]
@@ -288,40 +294,13 @@ public actor TransferEngine {
                 ))
             }
 
-            if checkProcesses {
-                let procNames = registry.provider(for: model.providerId)?.runningProcessNames ?? []
-                let pathsToCheck: [String]
-                if model.providerId == .ollama {
-                    pathsToCheck = Array(Set([model.fullPath] + model.files.compactMap(\.absolutePath)))
-                } else {
-                    pathsToCheck = [model.fullPath] + HuggingFaceSharedBlobStore.storeBlobs(of: model).map(\.path)
-                }
-                let check = await ProcessGuard.inspect(
-                    providerId: model.providerId,
-                    processNames: procNames,
-                    targetPaths: pathsToCheck,
-                    modelDisplayName: model.displayName
-                )
-                if !check.ollamaLoadedModels.isEmpty {
-                    warnings.append(SafetyWarning(
-                        severity: .warning,
-                        title: "\(name) is currently loaded in Ollama",
-                        detail: "Unload or stop Ollama before removing local weights to avoid inference errors."
-                    ))
-                } else if !check.openFileProcesses.isEmpty {
-                    warnings.append(SafetyWarning(
-                        severity: .warning,
-                        title: "Open file handles detected on \(name)",
-                        detail: "Processes holding files open: \(check.openFileProcesses.joined(separator: ", "))."
-                    ))
-                } else if !check.runningAppNames.isEmpty {
-                    warnings.append(SafetyWarning(
-                        severity: .info,
-                        title: "\(model.providerId.displayName) is currently running",
-                        detail: "Running process(es): \(check.runningAppNames.joined(separator: ", ")). Files do not appear locked."
-                    ))
-                }
-            }
+            if checkProcesses { warnings += await processWarnings(about: model) }
+        }
+        // Their files are archived and removed too.
+        for model in partsOfOthers {
+            // The other model can't tell that it lacks a file that this one needs.
+            if model.hasIncompleteFiles { warnings.append(Self.incompleteFilesWarning(about: model)) }
+            if checkProcesses { warnings += await processWarnings(about: model) }
         }
 
         let archives = models.contains(where: \.usesHuggingFaceSharedStore) ? KnownArchives(in: vault, index: index.get) : .none
@@ -379,6 +358,7 @@ public actor TransferEngine {
             direction: .archive,
             modelNames: selection.map(\.displayName),
             archiveOrder: archiveOrder.map { positions[$0] },
+            leavesOutOverlappingModels: leavesOutOverlappingModels,
             totalTransferBytes: totalTransferBytes,
             reclaimableLocalBytes: options.keepLocalCopyOnArchive ? 0 : batch.reclaimableBytes,
             sharedLocalBytesRetained: batch.remainingSharedBytes,
@@ -388,6 +368,75 @@ public actor TransferEngine {
             warnings: warnings,
             dryRunOperations: dryRun
         )
+    }
+
+    private static func incompleteFilesWarning(about model: LocalModel) -> SafetyWarning {
+        SafetyWarning(
+            severity: .warning,
+            title: "Incomplete files detected in \(MessageText.singleLine(model.displayName))",
+            detail: "This model contains .incomplete/.part files or missing blobs. Archiving it will preserve its current incomplete state."
+        )
+    }
+
+    /// Says so if `model` is in use, or may be.
+    private func processWarnings(about model: LocalModel) async -> [SafetyWarning] {
+        let name = MessageText.singleLine(model.displayName)
+        let pathsToCheck: [String]
+        if model.providerId == .ollama {
+            pathsToCheck = Array(Set([model.fullPath] + model.files.compactMap(\.absolutePath)))
+        } else {
+            pathsToCheck = [model.fullPath] + HuggingFaceSharedBlobStore.storeBlobs(of: model).map(\.path)
+        }
+        let check = await ProcessGuard.inspect(
+            providerId: model.providerId,
+            processNames: registry.provider(for: model.providerId)?.runningProcessNames ?? [],
+            targetPaths: pathsToCheck,
+            modelDisplayName: model.displayName
+        )
+        if !check.ollamaLoadedModels.isEmpty {
+            return [SafetyWarning(
+                severity: .warning,
+                title: "\(name) is currently loaded in Ollama",
+                detail: "Unload or stop Ollama before removing local weights to avoid inference errors."
+            )]
+        } else if !check.openFileProcesses.isEmpty {
+            return [SafetyWarning(
+                severity: .warning,
+                title: "Open file handles detected on \(name)",
+                detail: "Processes holding files open: \(check.openFileProcesses.joined(separator: ", "))."
+            )]
+        } else if !check.runningAppNames.isEmpty {
+            return [SafetyWarning(
+                severity: .info,
+                title: "\(model.providerId.displayName) is currently running",
+                detail: "Running process(es): \(check.runningAppNames.joined(separator: ", ")). Files do not appear locked."
+            )]
+        }
+        return []
+    }
+
+    /// Says which of `models` won't be archived by themselves, and why.
+    private static func warnings(about overlaps: OverlappingModels, among models: [LocalModel]) -> [SafetyWarning] {
+        func name(_ index: Int) -> String { MessageText.singleLine(models[index].displayName) }
+        // Names such as "models" don't tell much.
+        func nameAndPath(_ index: Int) -> String {
+            "\(name(index)) (\(MessageText.singleLine(PathHelpers.abbreviateHome(models[index].fullPath))))"
+        }
+        let ofParts = overlaps.parts.sorted { $0.key < $1.key }.map { container, parts in
+            let names = parts.map(name).joined(separator: ", ")
+            return SafetyWarning(
+                severity: .warning,
+                title: "\(parts.count == 1 ? names : "\(parts.count) selected models") will be archived as part of \(name(container))",
+                detail: "\(nameAndPath(container)) is selected too and has all the files of \(names). It gets one archive, which can only be restored as a whole. To archive \(parts.count == 1 ? names : "one of them") separately, select it without \(name(container))."
+            )
+        }
+        return ofParts + overlaps.conflicts.map { index, other in
+            SafetyWarning(
+                severity: .blockingModel,
+                title: "\(name(index)) can't be archived together with \(name(other))",
+                detail: "Removing one of them from this Mac would also remove files of the other. Archive \(nameAndPath(index)) after this, once you have rescanned."
+            )
+        }
     }
 
     /// How many models use each blob now, for `ProviderRegistry.holderCounts`, and the blobs of `models` that cleanup will
