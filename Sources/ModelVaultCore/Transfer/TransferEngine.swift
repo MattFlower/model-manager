@@ -876,9 +876,11 @@ public actor TransferEngine {
         // An archived path that differs only in case or in how it encodes an accent is the same file if the volume ignores that.
         // If the folder lists both paths, they are two names, even if those are hard links to one file.
         let listedBytes = Set((walk.files.map(\.relativePath) + walk.symlinks.map(\.linkPath)).map { Array($0.utf8) })
-        let spellings = Dictionary(grouping: archivedPaths.filter { !listedBytes.contains(Array($0.utf8)) }, by: VaultStore.ignoringCase)
+        let volume = try? url.resourceValues(forKeys: [.volumeSupportsCaseSensitiveNamesKey])
+        let comparable = volume?.volumeSupportsCaseSensitiveNames == true ? { $0 } : VaultStore.ignoringCase
+        let spellings = Dictionary(grouping: archivedPaths.filter { !listedBytes.contains(Array($0.utf8)) }, by: comparable)
         return unarchived.filter { path in
-            itemIdentities(of: spellings[VaultStore.ignoringCase(path)] ?? [], in: url)
+            itemIdentities(of: spellings[comparable(path)] ?? [], in: url)
                 .isDisjoint(with: itemIdentities(of: [path], in: url))
         }.sorted()
     }

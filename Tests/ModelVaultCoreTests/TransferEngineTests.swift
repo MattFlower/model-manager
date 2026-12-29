@@ -2348,14 +2348,16 @@ struct TransferEngineTests {
         }
     }
 
-    @Test("Restoring isn't blocked if an archived name encodes an accent in another way than the local file's name does (MM-80)")
-    func restoreOverNameWithOtherAccentEncoding() async throws {
-        let sandbox = try SyntheticSandbox()
+    @Test("Restoring isn't blocked if an archived name encodes an accent in another way than the local file's name does (MM-80)", arguments: [false, true])
+    func restoreOverNameWithOtherAccentEncoding(isCaseSensitive: Bool) async throws {
+        let volume = isCaseSensitive ? try CaseSensitiveVolume() : nil
+        defer { volume?.cleanup() }
+        let sandbox = if let volume { try SyntheticSandbox(in: volume.url) } else { try SyntheticSandbox() }
         defer { sandbox.cleanup() }
         let data = Data(repeating: 0x35, count: 4096)
         let (engine, saved, folder) = try await archivedModelWithLocalCopy(in: sandbox, weights: data)
-        try sandbox.writeFile("my-models/A/cafe\u{301}.safetensors", data: data)
-        let archivedName = "caf\u{e9}.safetensors"
+        let local = try sandbox.writeFile("my-models/A/Cafe\u{301}.safetensors", data: data)
+        let archivedName = "Caf\u{e9}.safetensors"
         let localNames = try FileManager.default.contentsOfDirectory(atPath: folder.path).map { Array($0.utf8) }
         try #require(localNames.count == 2 && !localNames.contains(Array(archivedName.utf8)))
 
@@ -2365,8 +2367,15 @@ struct TransferEngineTests {
             archiveFolderRelativePath: saved.archiveFolderRelativePath, archivedAt: saved.archivedAt, totalBytes: 2 * saved.totalBytes,
             files: saved.files + [ModelFileRecord(relativePath: archivedName, sizeBytes: 4096, sha256: saved.files[0].sha256)]
         )
-        let report = await engine.preflightRestore(manifests: [archive], options: testOptions(home: sandbox.homeURL))
-        #expect(report.warnings.map(\.title) == ["Local copy already exists for A"])
+        let options = testOptions(home: sandbox.homeURL)
+        #expect(await engine.preflightRestore(manifests: [archive], options: options).warnings.map(\.title) == ["Local copy already exists for A"])
+
+        if isCaseSensitive {
+            // A second name of the same file, which the archive lacks.
+            try FileManager.default.linkItem(at: local, to: folder.appendingPathComponent("cafe\u{301}.safetensors"))
+            let warning = try #require(await engine.preflightRestore(manifests: [archive], options: options).blockingWarnings.first)
+            #expect(warning.detail.contains("has 1 file(s) or link(s) that aren't in the archive, such as cafe\u{301}.safetensors. "))
+        }
     }
 
     /// A `..` can lead out of the model's folder or, after a link, to another place in it than its name says.
