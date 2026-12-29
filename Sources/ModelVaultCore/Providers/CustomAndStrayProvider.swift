@@ -182,6 +182,7 @@ public struct StrayModelScanner: Sendable {
                                 allocatedBytes: walkResult.allocatedBytes,
                                 fileCount: walkResult.files.count,
                                 files: walkResult.files,
+                                symlinks: walkResult.symlinks,
                                 unlistedHardLinks: walkResult.unlistedHardLinks,
                                 modifiedAt: walkResult.latestModified,
                                 accessedAt: walkResult.latestAccessed,

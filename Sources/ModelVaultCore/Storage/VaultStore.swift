@@ -372,8 +372,8 @@ public struct VaultStore: Sendable {
         return folder.map(FileIdentity.init) == otherFolder.map(FileIdentity.init)
     }
 
-    /// For comparing names and paths that a share which ignores case may treat as the same.
-    private static func ignoringCase(_ name: String) -> String { name.folding(options: .caseInsensitive, locale: nil) }
+    /// For comparing names and paths that a volume which ignores case may treat as the same.
+    static func ignoringCase(_ name: String) -> String { name.folding(options: .caseInsensitive, locale: nil) }
 
     /// Whether names that differ only in case are the same on the vault's share. False if there is no `index/` to tell by.
     private var ignoresCase: Bool {
