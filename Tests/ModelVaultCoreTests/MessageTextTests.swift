@@ -45,6 +45,93 @@ struct MessageTextTests {
         #expect(report.dryRunOperations.first?.destination?.hasSuffix("/.omlx/models/\(Self.name)") == true)
     }
 
+    @Test("Warnings before archiving show a model's name on one line, with text direction controls escaped")
+    func preflightArchiveWarningsAreOnOneLine() async throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        let vault = VaultStore(rootURL: sandbox.vaultURL)
+        try vault.ensureInitialized()
+        let engine = TransferEngine(vault: vault, database: try CatalogDatabase(path: sandbox.dbURL.path))
+        let name = "weights\nCompleted\u{202E}\\1"
+        let shown = #"weights\nCompleted\u{202E}\\1"#
+        let fileURL = try sandbox.writeFile(".omlx/models/weights/a.safetensors", data: Data([1]))
+        let rootPath = sandbox.homeURL.appendingPathComponent(".omlx/models").path
+        let model = LocalModel(
+            providerId: .omlx, displayName: name, rootPath: rootPath, relativePath: "weights",
+            fullPath: fileURL.deletingLastPathComponent().path, totalBytes: 1, allocatedBytes: 1, fileCount: 1,
+            files: [ModelFileRecord(relativePath: "a.safetensors", absolutePath: fileURL.path, sizeBytes: 1, allocatedBytes: 1)],
+            hasIncompleteFiles: true
+        )
+        let existing = ArchiveManifest(
+            archiveId: UUID().uuidString, providerId: .omlx, displayName: name, metadata: ModelMetadata(),
+            originalRoot: PathHelpers.abbreviateHome(rootPath), originalRelativePath: "weights",
+            archiveFolderRelativePath: "archives/omlx/weights", archivedAt: Date(), totalBytes: 1,
+            files: [ModelFileRecord(relativePath: "a.safetensors", sizeBytes: 1, allocatedBytes: 1)]
+        )
+        try vault.writeManifestAtomically(existing)
+
+        let options = TransferOptions(nasSafetyBufferBytes: 0, restoreHomeDirectory: sandbox.homeURL.path)
+        let report = await engine.preflightArchive(models: [model], options: options, checkProcesses: false)
+        #expect(report.warnings.map(\.title) == [
+            "Archive already exists for \(shown)",
+            "Incomplete files detected in \(shown)",
+        ])
+        #expect(report.modelNames == [name])
+    }
+
+    private final class RecordedReasons: @unchecked Sendable {
+        private let lock = NSLock()
+        private var values: [String] = []
+
+        func append(_ value: String) {
+            lock.lock()
+            defer { lock.unlock() }
+            values.append(value)
+        }
+
+        var all: [String] {
+            lock.lock()
+            defer { lock.unlock() }
+            return values
+        }
+    }
+
+    @Test("The sleep-prevention reason for archiving and restoring shows the model's name on one line")
+    func sleepAssertionReasonsAreOnOneLine() async throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        let vault = VaultStore(rootURL: sandbox.vaultURL)
+        try vault.ensureInitialized()
+        let reasons = RecordedReasons()
+        let sleepAssertion = SleepAssertion(createAssertion: { reason in
+            reasons.append(reason)
+            return 1
+        })
+        let engine = TransferEngine(
+            vault: vault, database: try CatalogDatabase(path: sandbox.dbURL.path), sleepAssertion: sleepAssertion
+        )
+        let name = "weights\nCompleted\u{202E}\\1"
+        let shown = #"weights\nCompleted\u{202E}\\1"#
+        let fileURL = try sandbox.writeFile(".omlx/models/weights/a.safetensors", data: Data([1]))
+        let rootPath = sandbox.homeURL.appendingPathComponent(".omlx/models").path
+        let model = LocalModel(
+            providerId: .omlx, displayName: name, rootPath: rootPath, relativePath: "weights",
+            fullPath: fileURL.deletingLastPathComponent().path, totalBytes: 1, allocatedBytes: 1, fileCount: 1,
+            files: [ModelFileRecord(relativePath: "a.safetensors", absolutePath: fileURL.path, sizeBytes: 1, allocatedBytes: 1)]
+        )
+        let options = TransferOptions(
+            nasSafetyBufferBytes: 0, localRestoreSafetyBufferBytes: 0,
+            restoreHomeDirectory: sandbox.homeURL.path, keepLocalCopyOnArchive: true
+        )
+
+        let manifest = try await engine.archive(model: model, options: options)
+        _ = try await engine.restore(manifest: manifest, options: options)
+        #expect(reasons.all == [
+            "ModelVault archiving \(shown)",
+            "ModelVault restoring \(shown)",
+        ])
+    }
+
     /// Finds one folder, which can't be scanned.
     private struct FailingProvider: ModelProvider {
         let id: ProviderID = .omlx
