@@ -2476,20 +2476,149 @@ struct SharedBlobStoreTests {
         (link: "snapshots/rev1/direct.gguf", target: "../../../blobs/c3/\(xetHash)", keeps: true),
         (link: "snapshots/shard", target: "../../blobs/c3", keeps: true),
         (link: "blobs/etag", target: "../../blobs/c3/\(xetHash)/", keeps: true), // Can't be opened, but names the file.
+        // Goes through a link to a folder outside the cache and then ".."; nothing exists at the path by name (MM-65).
+        (link: "blobs/etag", target: "<elsewhere>/alias/../c3/\(xetHash)", keeps: true),
+        (link: "blobs/etag", target: "<elsewhere>/alias/../c3/\(xetHash)/", keeps: true),
+        (link: "blobs/etag", target: "<elsewhere>/alias/../c3/\(xetHash)/.", keeps: true),
+        (link: "snapshots/shard", target: "<elsewhere>/alias/..", keeps: true),
+        (link: "blobs/etag", target: "../../../../../elsewhere/alias/../c3/\(xetHash)", keeps: true),
+        (link: "blobs/etag", target: "./../../../../../elsewhere/alias/../c3/\(xetHash)", keeps: true),
+        (link: "blobs/etag", target: "../blobs/../../../../../elsewhere/alias/../c3/\(xetHash)", keeps: true),
+        (link: "blobs/etag", target: "<elsewhere>/alias/../aa/\(String(repeating: "aa", count: 32))", keeps: false),
         (link: "blobs/etag", target: "../../blobs/aa/\(String(repeating: "aa", count: 32))", keeps: false),
         (link: "snapshots/rev1/model.gguf", target: "../../blobs/\(etag)", keeps: false),
     ])
     func archivedLinkKeepsBlob(link: String, target: String, keeps: Bool) async throws {
         let fixture = try Fixture(repos: ["A", "B"])
         defer { fixture.sandbox.cleanup() }
+        let fm = FileManager.default
+        let elsewhere = fixture.sandbox.homeURL.appendingPathComponent("elsewhere", isDirectory: true)
+        try fm.createDirectory(at: elsewhere, withIntermediateDirectories: true)
+        try fm.createSymbolicLink(
+            atPath: elsewhere.appendingPathComponent("alias").path,
+            withDestinationPath: fixture.storeBlob.deletingLastPathComponent().path
+        )
         let models = await fixture.scan().models.sorted { $0.displayName < $1.displayName }
         try #require(models.count == 2)
-        try fixture.archiveLinksOnly(models[0], links: [SymlinkRecord(linkPath: link, target: target)])
-        try FileManager.default.removeItem(atPath: models[0].fullPath)
+        let resolvedTarget = target.replacingOccurrences(of: "<elsewhere>", with: elsewhere.path)
+        try fixture.archiveLinksOnly(models[0], links: [SymlinkRecord(linkPath: link, target: resolvedTarget)])
+        try fm.removeItem(atPath: models[0].fullPath)
 
-        _ = try await fixture.freeLocalCopy(of: models[1])
-        #expect(!FileManager.default.fileExists(atPath: models[1].fullPath))
+        let report = await fixture.engine.preflightArchive(models: [models[1]], options: fixture.options, checkProcesses: false)
+        let freed = try await fixture.freeLocalCopy(of: models[1])
+        #expect(freed == report.reclaimableLocalBytes)
+        #expect(!fm.fileExists(atPath: models[1].fullPath))
         #expect(fixture.storeBlobExists == keeps)
+    }
+
+    enum ArchivedFolderLinkCase: CaseIterable {
+        case relative, caseVariant, duplicateOverride, absoluteIntoRepo, reenterRepo
+    }
+
+    @Test("An archive's link through another archived folder link and '..' keeps the stored file (MM-65)",
+          arguments: ArchivedFolderLinkCase.allCases)
+    func archivedLinkThroughArchivedFolderLinkKeepsBlob(scenario: ArchivedFolderLinkCase) async throws {
+        let fixture = try Fixture(repos: ["A", "B"])
+        defer { fixture.sandbox.cleanup() }
+        let fm = FileManager.default
+        // The folder link leads to an empty folder inside the shard, so only the second link's ".." reaches the stored file.
+        try fm.createDirectory(at: fixture.hub.appendingPathComponent("blobs/c3/empty"), withIntermediateDirectories: true)
+        try fm.createDirectory(at: fixture.hub.appendingPathComponent("blobs/aa/empty"), withIntermediateDirectories: true)
+        let models = await fixture.scan().models.sorted { $0.displayName < $1.displayName }
+        try #require(models.count == 2)
+        let links: [SymlinkRecord] = switch scenario {
+        case .relative:
+            [
+                SymlinkRecord(linkPath: "snapshots/alias", target: "../../blobs/c3/empty"),
+                SymlinkRecord(linkPath: "blobs/etag", target: "../snapshots/alias/../\(Self.xetHash)"),
+            ]
+        case .caseVariant:
+            [
+                SymlinkRecord(linkPath: "snapshots/Alias", target: "../../blobs/c3/empty"),
+                SymlinkRecord(linkPath: "blobs/etag", target: "../snapshots/alias/../\(Self.xetHash)"),
+            ]
+        case .duplicateOverride:
+            // Restore writes links in order, so the second alias wins.
+            [
+                SymlinkRecord(linkPath: "snapshots/alias", target: "../../blobs/aa/empty"),
+                SymlinkRecord(linkPath: "snapshots/alias", target: "../../blobs/c3/empty"),
+                SymlinkRecord(linkPath: "blobs/etag", target: "../snapshots/alias/../\(Self.xetHash)"),
+            ]
+        case .absoluteIntoRepo:
+            [
+                SymlinkRecord(linkPath: "snapshots/alias", target: "../../blobs/c3/empty"),
+                SymlinkRecord(linkPath: "blobs/etag", target: "\(fixture.hub.path)/models--org--A/snapshots/alias/../\(Self.xetHash)"),
+            ]
+        case .reenterRepo:
+            [
+                SymlinkRecord(linkPath: "snapshots/alias", target: "../../blobs/c3/empty"),
+                SymlinkRecord(linkPath: "blobs/etag", target: "../../models--org--A/snapshots/alias/../\(Self.xetHash)"),
+            ]
+        }
+        try fixture.archiveLinksOnly(models[0], links: links)
+        try fm.removeItem(atPath: models[0].fullPath)
+
+        let report = await fixture.engine.preflightArchive(models: [models[1]], options: fixture.options, checkProcesses: false)
+        let freed = try await fixture.freeLocalCopy(of: models[1])
+        #expect(freed == report.reclaimableLocalBytes)
+        #expect(!fm.fileExists(atPath: models[1].fullPath))
+        #expect(fixture.storeBlobExists)
+    }
+
+    @Test("Cleanup target resolution keeps exact-case paths distinct from case-folded and /private/opt aliases (MM-65)")
+    func cleanupTargetPathsCaseSensitiveAndPrivateEdgeCases() {
+        func manifest(originalRoot: String = "/hub", symlinks: [SymlinkRecord]) -> ArchiveManifest {
+            ArchiveManifest(
+                archiveId: "a", providerId: .huggingFace, displayName: "org/A", metadata: ModelMetadata(),
+                originalRoot: originalRoot, originalRelativePath: "models--org--A",
+                archiveFolderRelativePath: "archives/huggingface/a",
+                archivedAt: Date(timeIntervalSince1970: 1_700_000_000), totalBytes: 0, files: [], symlinks: symlinks
+            )
+        }
+
+        // Case-sensitive distinct sibling repo (models--org--a vs models--org--A) keeps its as-written path.
+        let sibling = manifest(symlinks: [
+            SymlinkRecord(linkPath: "weights", target: "/hub/models--org--a/alias/../\(Self.xetHash)"),
+        ])
+        let siblingPaths = sibling.cleanupTargetPaths(inRoot: "/hub").flatMap(\.paths)
+        #expect(siblingPaths.contains("/hub/models--org--a/alias/../\(Self.xetHash)"))
+
+        // Separate /opt/hub directory is not collapsed when hub root is /private/opt/hub.
+        let privateOpt = manifest(originalRoot: "/private/opt/hub", symlinks: [
+            SymlinkRecord(linkPath: "weights", target: "/opt/hub/models--org--A/alias/../\(Self.xetHash)"),
+        ])
+        let privateOptPaths = privateOpt.cleanupTargetPaths(inRoot: "/private/opt/hub").flatMap(\.paths)
+        #expect(privateOptPaths.contains("/opt/hub/models--org--A/alias/../\(Self.xetHash)"))
+
+        // Case-folded link D does not shadow real directory d containing exact link d/g.
+        let foldedDir = manifest(symlinks: [
+            SymlinkRecord(linkPath: "D", target: "/tmp/empty"),
+            SymlinkRecord(linkPath: "d/g", target: "/hub/blobs/c3/empty"),
+            SymlinkRecord(linkPath: "weights", target: "d/g/../\(Self.xetHash)"),
+        ])
+        let foldedDirPaths = foldedDir.cleanupTargetPaths(inRoot: "/hub").flatMap(\.paths)
+        #expect(foldedDirPaths.contains("/hub/blobs/c3/empty/../\(Self.xetHash)"))
+
+        // Exact-case chain is never dropped by speculative case-folded decoy branches.
+        let decoyChain = manifest(symlinks: [
+            SymlinkRecord(linkPath: "x", target: "real"),
+            SymlinkRecord(linkPath: "X", target: "decoy"),
+            SymlinkRecord(linkPath: "decoy/q", target: "."),
+            SymlinkRecord(linkPath: "decoy/Q", target: "./."),
+            SymlinkRecord(linkPath: "real/q", target: "."),
+            SymlinkRecord(linkPath: "real/y", target: "/hub/blobs/c3/empty"),
+            SymlinkRecord(linkPath: "real/Y", target: "/hub/blobs/aa/empty"),
+            SymlinkRecord(linkPath: "weights", target: "x/q/q/q/q/q/q/q/y/../\(Self.xetHash)"),
+        ])
+        let decoyPaths = decoyChain.cleanupTargetPaths(inRoot: "/hub").flatMap(\.paths)
+        #expect(decoyPaths.contains("/hub/blobs/c3/empty/../\(Self.xetHash)"))
+
+        // leadsWhereItsNameSays stays exact-case so restore still requires a folder for data/weights when Data is a link.
+        let trailingSlash = manifest(symlinks: [
+            SymlinkRecord(linkPath: "Data", target: "alt"),
+            SymlinkRecord(linkPath: "data/weights", target: "../../outside.bin/"),
+        ])
+        #expect(trailingSlash.leadsWhereItsNameSays(trailingSlash.symlinks[1]))
     }
 
     @Test("Cleanup keeps the stored file when an archive's index file can't be read")

@@ -110,7 +110,7 @@ public struct SharedFilesNeededByArchives: Sendable {
         case .success(let archives):
             needs += archives.compactMap { archive in
                 var paths: Set<String> = []
-                for manifest in archive.allManifests where manifest.isIncomplete {
+                for manifest in archive.allManifests where manifest.mayLinkOutsideRepo {
                     for model in sources {
                         let repoURL = model.huggingFaceRepoEntryURL
                         let blobs = HuggingFaceSharedBlobStore.storeBlobs(in: model.files, ofRepoAt: repoURL, neededBy: manifest)
