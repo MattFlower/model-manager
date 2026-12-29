@@ -507,16 +507,37 @@ struct OllamaManifestsV2Tests {
     /// `archive` as an older app version would have saved it: without the link, which it didn't know about.
     private func changed(
         _ archive: ArchiveManifest, originalRoot: String? = nil, originalRelativePath: String? = nil,
-        symlinks: [SymlinkRecord]? = nil
+        files: [ModelFileRecord]? = nil, symlinks: [SymlinkRecord]? = nil
     ) -> ArchiveManifest {
         ArchiveManifest(
             archiveId: archive.archiveId, modelKey: archive.modelKey, providerId: archive.providerId,
             displayName: archive.displayName, metadata: archive.metadata, originalRoot: originalRoot ?? archive.originalRoot,
             originalRelativePath: originalRelativePath ?? archive.originalRelativePath, archiveFolderRelativePath: archive.archiveFolderRelativePath,
-            archivedAt: archive.archivedAt, totalBytes: archive.totalBytes, files: archive.files,
+            archivedAt: archive.archivedAt, totalBytes: archive.totalBytes, files: files ?? archive.files,
             symlinks: symlinks ?? archive.symlinks,
             ollamaBlobDigests: archive.ollamaBlobDigests, isSingleFile: archive.isSingleFile
         )
+    }
+
+    @Test("An archive without any Ollama manifest isn't healthy and can't be used to free the local copy (MM-70)", arguments: [
+        "all-minilm:latest", "derived:latest",
+    ])
+    func archiveWithoutManifest(displayName: String) async throws {
+        let fixture = try Fixture()
+        defer { fixture.sandbox.cleanup() }
+        let model = try await fixture.model(displayName)
+        let complete = try await fixture.engine.archive(model: model, options: fixture.options(keepLocalCopy: true))
+        // The linked manifest is still in `blobs/`, but nothing leads to it.
+        let archive = changed(complete, files: complete.files.filter { $0.relativePath.hasPrefix("blobs/") }, symlinks: [])
+        try fixture.vault.writeManifestAtomically(archive)
+
+        let report = try await fixture.engine.verifyArchive(manifest: archive)
+        #expect(!report.isIntact)
+        #expect(report.mismatches == ["Not in archive: \(model.relativePath), without which Ollama can't find the model"])
+        await #expect(throws: TransferError.self) {
+            _ = try await fixture.engine.freeLocalSpaceIfArchived(model: model, manifest: archive)
+        }
+        #expect(try await fixture.model(displayName).files.map(\.relativePath) == model.files.map(\.relativePath))
     }
 
     @Test("An archive from an older version still matches the model, and restores it")

@@ -469,6 +469,11 @@ public struct ArchiveManifest: Codable, Sendable, Hashable, Identifiable {
         return path.hasPrefix(prefix) ? lastComponent(of: String(path.dropFirst(prefix.count))) : nil
     }
 
+    /// True if this Ollama archive lists no manifest, neither a file nor a link to one in `ollama-blobs/`.
+    var lacksOllamaManifest: Bool {
+        providerId == .ollama && symlinks.isEmpty && files.allSatisfy { $0.relativePath.hasPrefix("blobs/") }
+    }
+
     private static func lastComponent(of path: String) -> String? {
         // By scalar, because a slash and an accent after it are one character.
         path.unicodeScalars.split(separator: "/").map(String.init).last { $0 != "." }

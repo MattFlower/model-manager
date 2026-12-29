@@ -215,8 +215,8 @@ public struct VerificationReport: Sendable {
     public let uncachedReadBackUsed: Bool
     /// Everything that is wrong with the archive, for the user.
     public let mismatches: [String]
-    /// True if every file that the archive lists is there and unchanged, and its Ollama manifests can be read. It may still
-    /// lack files that the model needs, which `mismatches` then names.
+    /// True if every file that the archive lists is there and unchanged, and, for an Ollama model, it has a manifest and all of
+    /// its manifests can be read. It may still lack files that the model needs, which `mismatches` then names.
     public let isIntact: Bool
 
     public var isHealthy: Bool { mismatches.isEmpty }
@@ -232,6 +232,8 @@ public enum TransferError: Error, LocalizedError {
     case uncachedVerificationUnavailable(file: String)
     case localContentChanged(model: String, detail: String)
     case archiveIncomplete(model: String)
+    /// `problems` are the `mismatches` of a `VerificationReport`.
+    case archiveNotHealthy(model: String, problems: [String])
     case trashListNotSaved(model: String, detail: String)
     case linkedFileMissing(model: String, path: String)
     case archiveNotDeleted(model: String, detail: String)
@@ -262,6 +264,10 @@ public enum TransferError: Error, LocalizedError {
             return "Local files for \(MessageText.singleLine(model)) changed since scanning/archiving (\(MessageText.singleLine(detail))). Local copy was NOT deleted to prevent data loss."
         case .archiveIncomplete(let model):
             return "The archive of \(MessageText.singleLine(model)) holds only links to some of its files, so it can't stand in for the local copy. Local copy was NOT deleted."
+        case .archiveNotHealthy(let model, let problems):
+            // Verifying the archive shows all of them.
+            let named = problems.prefix(3).map(MessageText.singleLine) + (problems.count > 3 ? ["and \(problems.count - 3) more"] : [])
+            return "The archive of \(MessageText.singleLine(model)) has problems, so it can't stand in for the local copy: \(named.joined(separator: "; ")). Local copy was NOT deleted."
         case .trashListNotSaved(let model, let detail):
             return "The local copy of \(MessageText.singleLine(model)) was NOT moved to the Trash. Some of its weight files would become separate items there, and the list of them couldn't be saved in the audit log. Its archive on the share is saved. (\(MessageText.singleLine(detail)))"
         case .linkedFileMissing(let model, let path):

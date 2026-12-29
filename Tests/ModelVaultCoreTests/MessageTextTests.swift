@@ -108,6 +108,8 @@ struct MessageTextTests {
         .localContentChanged(model: name, detail: "unexpected local file"),
         .localContentChanged(model: "Solo", detail: name),
         .archiveIncomplete(model: name),
+        .archiveNotHealthy(model: name, problems: ["a"]),
+        .archiveNotHealthy(model: "Solo", problems: ["Missing file: \(name)"]),
         .linkedFileMissing(model: name, path: "/store/a"),
         .linkedFileMissing(model: "Solo", path: name),
         .archiveNotDeleted(model: name, detail: "a"),
@@ -120,6 +122,15 @@ struct MessageTextTests {
         #expect(message.rangeOfCharacter(from: .newlines) == nil)
         // The alert must not escape it a second time.
         #expect(MessageText.failure(of: "Solo", error: error) == "Solo: \(message)")
+    }
+
+    @Test("The error about an archive with many problems names the first ones and says how many more there are", arguments: [
+        (count: 3, shown: "1; 2; 3"), (4, "1; 2; 3; and 1 more"), (20, "1; 2; 3; and 17 more"),
+    ])
+    func archiveProblemsAreLimited(count: Int, shown: String) {
+        let error = TransferError.archiveNotHealthy(model: "Solo", problems: (1...count).map(String.init))
+        #expect(error.localizedDescription == "The archive of Solo has problems, so it can't stand in for the local copy: \(shown). "
+            + "Local copy was NOT deleted.")
     }
 
     @Test("Vault errors show names and paths on one line, with text direction controls escaped", arguments: [
