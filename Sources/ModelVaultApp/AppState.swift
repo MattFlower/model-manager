@@ -762,7 +762,7 @@ public final class AppState {
                 Task { try? await db.clearCheckpoints(jobId: jobId) }
             }
             Task { await syncVaultIndex() }
-            bannerMessage = "Cleaned temporary staging folder \(jobId.prefix(8))."
+            bannerMessage = "Cleaned temporary staging folder \(MessageText.singleLine(jobId, maxScalars: 8))."
         } catch {
             errorAlertMessage = MessageText.message(of: error)
         }

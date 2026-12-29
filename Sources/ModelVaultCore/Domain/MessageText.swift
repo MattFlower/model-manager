@@ -8,6 +8,13 @@ public enum MessageText {
         escape(text) { isInvisible($0) || $0 == "\\" }
     }
 
+    /// The first `maxScalars` Unicode scalars of `text`, on one line and with invisible characters escaped.
+    /// Counts scalars rather than characters, because one `Character` can hold thousands of invisible ones,
+    /// and each of them would be escaped.
+    public static func singleLine(_ text: String, maxScalars: Int) -> String {
+        singleLine(String(text.unicodeScalars.prefix(max(0, maxScalars))))
+    }
+
     /// Like `singleLine`, but for text that may already hold escaped names, so it leaves backslashes as they are.
     static func singleLineKeepingBackslashes(_ text: String) -> String {
         escape(text, where: isInvisible)
