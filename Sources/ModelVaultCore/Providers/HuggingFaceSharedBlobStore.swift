@@ -83,7 +83,10 @@ enum HuggingFaceSharedBlobStore {
             // A new URL each time, because a URL can keep the attributes it has read.
             let attrs = PathHelpers.fileAttributes(at: URL(fileURLWithPath: url.path))
             // If the file is gone or can't be read by now, reading again could lose what was just read.
-            guard let after = try? fileStatus(url.path, followLinks: false) else { return (attrs, before.flatMap(hardLinkID)) }
+            guard let after = try? fileStatus(url.path, followLinks: false) else {
+                // Without a date, nothing was read, so the size isn't that of the file seen before.
+                return (attrs, attrs.modified == nil ? nil : before.flatMap(hardLinkID))
+            }
             attemptsLeft -= 1
             if before.map(FileIdentity.init) == FileIdentity(after) || attemptsLeft == 0 {
                 return (attrs, hardLinkID(after))
@@ -526,8 +529,12 @@ enum HuggingFaceSharedBlobStore {
               let blob = try? fileStatus(blobURL.path, followLinks: false) else {
             return nil
         }
-        let entries = Set(manifest.split(whereSeparator: \.isNewline).map(String.init))
-        guard !entries.isEmpty else { return nil }
+        let entriesByAnyLineBreak = manifest.split(whereSeparator: \.isNewline).map(String.init)
+        guard !entriesByAnyLineBreak.isEmpty else { return nil }
+        // A path can have characters that count as line breaks, such as U+2028, so whole lines count too. Reading an entry
+        // both ways does no harm, because each is checked on disk.
+        let lines = manifest.utf8.split(separator: UInt8(ascii: "\n")).map { String(Substring($0)) }
+        let entries = Set(entriesByAnyLineBreak + lines)
 
         var live: Set<String> = []
         for entry in entries {

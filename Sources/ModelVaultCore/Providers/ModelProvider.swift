@@ -395,6 +395,8 @@ public final class ProviderRegistry: Sendable {
         var countedPaths: Set<Data> = [] // In UTF-8, as in `computeBatchReclaimableBytes`.
         var countedStorePaths: Set<Data> = []
         var storeHolders = storeHolders
+        // By file and hub folder, the names of the file in Hugging Face's shared store. Whoever uses it counts for each.
+        var hubNames: [String: [String: Set<Data>]] = [:]
         for model in models {
             for file in model.files where model.mayShare(file) {
                 guard let path = file.absolutePath, let key = file.sharedBlobKey else { continue }
@@ -418,6 +420,7 @@ public final class ProviderRegistry: Sendable {
                             ?? HuggingFaceSharedBlobStore.StoreHolders(hubURL: URL(fileURLWithPath: model.rootPath))
                         storeHolders[model.rootPath] = ofHub
                         holders = ofHub.count(of: url)
+                        hubNames[key, default: [:]][model.rootPath, default: []].insert(Data(path.utf8))
                     } else {
                         let users = ollamaRefCounts[model.rootPath].map { $0[url.lastPathComponent.lowercased()] ?? 0 }
                         holders = names - 1 + (users ?? unknownUserCount)
@@ -441,16 +444,20 @@ public final class ProviderRegistry: Sendable {
         for model in models {
             let ollamaBlobs = model.providerId == .ollama
                 ? OllamaProvider.blobNames(usedBy: model) ?? [] : []
-            var checkedPaths: Set<String> = [] // A model counts once for each, however many links it has to it.
+            // A model counts once for each, however many links it has to it. By file for Hugging Face, otherwise by path.
+            var checked: Set<String> = []
             for file in model.files where model.mayShare(file) && model.isInSharedStore(file) {
-                guard let path = file.absolutePath, let key = file.sharedBlobKey, checkedPaths.insert(path).inserted else { continue }
+                guard let path = file.absolutePath, let key = file.sharedBlobKey,
+                      checked.insert(model.providerId == .huggingFace ? key : path).inserted else { continue }
                 let url = URL(fileURLWithPath: path)
                 let isUsed = model.providerId == .ollama
                     ? ollamaBlobs.contains(url.lastPathComponent)
                     : storeHolders[model.rootPath]?.isUsed(url, byRepoAt: URL(fileURLWithPath: model.fullPath)) ?? true
                 if !isUsed {
-                    addGoneHolder(of: key)
-                    addGoneHolder(of: storeNameKey(Data(path.utf8), ofFile: key))
+                    for name in hubNames[key]?[model.rootPath] ?? [Data(path.utf8)] {
+                        addGoneHolder(of: key)
+                        addGoneHolder(of: storeNameKey(name, ofFile: key))
+                    }
                 }
             }
         }
@@ -505,8 +512,11 @@ public final class ProviderRegistry: Sendable {
                 if model.isInSharedStore(file) {
                     // The model, once for each name in the store, however many links it has to that name. The name goes with
                     // the last model that uses it.
-                    selectedHolders[key, default: SelectedHolders()].storeUsers[Data(path.utf8), default: []]
-                        .insert(Data(model.fullPath.utf8))
+                    let name = Data(path.utf8), user = Data(model.fullPath.utf8)
+                    selectedHolders[key, default: SelectedHolders()].storeUsers[name, default: []].insert(user)
+                    if model.providerId == .huggingFace {
+                        selectedHolders[key]?.namesByHub[model.rootPath, default: [:]][user, default: []].insert(name)
+                    }
                 } else {
                     // By path, because folders that overlap can list one name in two models.
                     selectedHolders[key, default: SelectedHolders()].names.insert(Data(path.utf8))
@@ -538,13 +548,23 @@ public final class ProviderRegistry: Sendable {
         var names: Set<Data> = []
         /// The models that use the file by a name in a shared store, by that name.
         var storeUsers: [Data: Set<Data>] = [:]
+        /// By hub folder and Hugging Face repo, the names in `storeUsers` that the repo uses.
+        var namesByHub: [String: [Data: Set<Data>]] = [:]
 
         /// How many of the holders that `refCounts` has for the file go with the selection.
         func count(of key: String, in refCounts: [String: Int]) -> Int {
             // A name in a shared store that goes with its folder is gone for every model that uses it, selected or not. Those
             // models hold the file by that one name, so they don't count again.
             let byName = names.reduce(0) { $0 + (refCounts[storeNameKey($1, ofFile: key)] ?? 1) }
-            return storeUsers.reduce(byName) { names.contains($1.key) ? $0 : $0 + $1.value.count }
+            let byUser = storeUsers.reduce(byName) { names.contains($1.key) ? $0 : $0 + $1.value.count }
+            // Cleanup of a repo keeps the file, by all its names, while another repo in the hub uses any of them. So
+            // `refCounts` has each repo for every name. The last repo removes only the names it uses itself, so the others
+            // count for every name only if one repo can remove them all. `archiveOrder` puts that one last.
+            return namesByHub.values.reduce(byUser) { count, namesByRepo in
+                let all = namesByRepo.values.reduce(into: Set<Data>()) { $0.formUnion($1) }
+                guard all.isDisjoint(with: names), namesByRepo.values.contains(all) else { return count }
+                return namesByRepo.values.reduce(count) { $0 + all.count - $1.count }
+            }
         }
     }
 }
