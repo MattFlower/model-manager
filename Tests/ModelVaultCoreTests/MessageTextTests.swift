@@ -132,6 +132,58 @@ struct MessageTextTests {
         ])
     }
 
+    @Test("Sleep-prevention reasons stay within IOKit's 128-character limit when escaping expands a name")
+    func sleepAssertionReasonsStayWithinIOKitLimit() async throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        let vault = VaultStore(rootURL: sandbox.vaultURL)
+        try vault.ensureInitialized()
+        let reasons = RecordedReasons()
+        let sleepAssertion = SleepAssertion(createAssertion: { reason in
+            reasons.append(reason)
+            return 1
+        })
+        let engine = TransferEngine(
+            vault: vault, database: try CatalogDatabase(path: sandbox.dbURL.path), sleepAssertion: sleepAssertion
+        )
+        let name = "weights" + String(repeating: "\u{202E}", count: 16)
+        let fileURL = try sandbox.writeFile(".omlx/models/weights/a.safetensors", data: Data([1]))
+        let rootPath = sandbox.homeURL.appendingPathComponent(".omlx/models").path
+        let model = LocalModel(
+            providerId: .omlx, displayName: name, rootPath: rootPath, relativePath: "weights",
+            fullPath: fileURL.deletingLastPathComponent().path, totalBytes: 1, allocatedBytes: 1, fileCount: 1,
+            files: [ModelFileRecord(relativePath: "a.safetensors", absolutePath: fileURL.path, sizeBytes: 1, allocatedBytes: 1)]
+        )
+        let options = TransferOptions(
+            nasSafetyBufferBytes: 0, localRestoreSafetyBufferBytes: 0,
+            restoreHomeDirectory: sandbox.homeURL.path, keepLocalCopyOnArchive: true
+        )
+
+        let manifest = try await engine.archive(model: model, options: options)
+        _ = try await engine.restore(manifest: manifest, options: options)
+        #expect(reasons.all.count == 2)
+        for (reason, prefix) in zip(reasons.all, ["ModelVault archiving weights", "ModelVault restoring weights"]) {
+            #expect(reason.hasPrefix(prefix))
+            #expect(reason.hasSuffix("…"))
+            #expect(reason.utf16.count <= SleepAssertion.maxReasonLength)
+            #expect(!reason.unicodeScalars.contains("\u{202E}"))
+        }
+    }
+
+    @Test("SleepAssertion.cappedReason leaves strings up to 128 UTF-16 code units alone and caps longer ones cleanly")
+    func sleepAssertionCappedReasonBoundaries() {
+        let exact = String(repeating: "a", count: 128)
+        #expect(SleepAssertion.cappedReason(exact) == exact)
+
+        let oneOver = String(repeating: "a", count: 129)
+        #expect(SleepAssertion.cappedReason(oneOver) == String(repeating: "a", count: 127) + "…")
+
+        let emojiAtBoundary = String(repeating: "a", count: 126) + "🦙b"
+        let cappedEmoji = SleepAssertion.cappedReason(emojiAtBoundary)
+        #expect(cappedEmoji == String(repeating: "a", count: 126) + "…")
+        #expect(cappedEmoji.utf16.count == 127)
+    }
+
     /// Finds one folder, which can't be scanned.
     private struct FailingProvider: ModelProvider {
         let id: ProviderID = .omlx
