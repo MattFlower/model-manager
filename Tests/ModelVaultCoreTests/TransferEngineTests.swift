@@ -2051,6 +2051,108 @@ struct TransferEngineTests {
         #expect(try archives.vault.loadAllManifests().map(\.archiveId) == [archives.kept.archiveId])
     }
 
+    @Test("Files in folders that macOS treats as packages are archived and restored with their model (MM-80)", arguments: [
+        "my-models/A", ".lmstudio/models/org/A", "Documents/ComfyUI/models/diffusers/A", "stray/A.mlmodelc"
+    ])
+    func filesInPackages(folder: String) async throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        let names = [
+            "model.safetensors", "encoder.mlpackage/Data/weights.bin", "decoder.mlmodelc/weights/weight.bin",
+            "decoder.mlmodelc/inner.mlpackage/Manifest.json", "extra.bundle/a.txt", "tool.app/Contents/Info.plist"
+        ]
+        let contents = Dictionary(uniqueKeysWithValues: names.enumerated().map { index, name in
+            (name, Data(repeating: UInt8(index + 1), count: 4096))
+        })
+        for (name, data) in contents { try sandbox.writeFile("\(folder)/\(name)", data: data) }
+
+        let env = sandbox.environment()
+        let models = folder.hasPrefix("stray/")
+            ? try await StrayModelScanner(claimedRoots: [], minimumSingleFileBytes: 1)
+                .scan(directory: sandbox.homeURL.appendingPathComponent("stray").path, env: env)
+            : await ProviderRegistry().scanAll(env: env, customFolders: ["~/my-models"]).models
+        try #require(models.count == 1)
+        #expect(Set(models[0].files.map(\.relativePath)) == Set(names))
+        #expect(models[0].totalBytes == Int64(names.count * 4096))
+
+        let engine = TransferEngine(vault: VaultStore(rootURL: sandbox.vaultURL), database: try CatalogDatabase(path: sandbox.dbURL.path))
+        let archive = try await engine.archive(model: models[0], options: testOptions(home: sandbox.homeURL))
+        #expect(!FileManager.default.fileExists(atPath: models[0].fullPath))
+        #expect(try await engine.verifyArchive(manifest: archive).verifiedFileCount == names.count)
+
+        _ = try await engine.restore(manifest: archive, options: testOptions(home: sandbox.homeURL))
+        for (name, data) in contents {
+            #expect(try Data(contentsOf: sandbox.homeURL.appendingPathComponent("\(folder)/\(name)")) == data)
+        }
+    }
+
+    @Test("A Hugging Face snapshot's links in a package are archived and restored (MM-80)")
+    func huggingFaceLinksInPackage() async throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        let repo = try sandbox.createHuggingFaceModel()
+        let weights = Data(repeating: 0x35, count: 4096)
+        try weights.write(to: repo.appendingPathComponent("blobs/encoder-weights"))
+        let link = repo.appendingPathComponent("snapshots/abc123def/Encoder.mlmodelc/weights/weight.bin")
+        let target = "../../../../blobs/encoder-weights"
+        try FileManager.default.createDirectory(at: link.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(atPath: link.path, withDestinationPath: target)
+
+        let model = try #require(await ProviderRegistry().scanAll(env: sandbox.environment()).models.first)
+        let engine = TransferEngine(vault: VaultStore(rootURL: sandbox.vaultURL), database: try CatalogDatabase(path: sandbox.dbURL.path))
+        let archive = try await engine.archive(model: model, options: testOptions(home: sandbox.homeURL))
+        #expect(!FileManager.default.fileExists(atPath: repo.path))
+        #expect(archive.symlinks.contains(SymlinkRecord(
+            linkPath: "snapshots/abc123def/Encoder.mlmodelc/weights/weight.bin", target: target
+        )))
+
+        _ = try await engine.restore(manifest: archive, options: testOptions(home: sandbox.homeURL))
+        #expect(try FileManager.default.destinationOfSymbolicLink(atPath: link.path) == target)
+        #expect(try Data(contentsOf: link) == weights)
+    }
+
+    @Test("A local copy stays if its archive lacks the files in a package, as one from an older version does (MM-80)")
+    func archiveWithoutFilesInPackage() async throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        let weights = Data(repeating: 0x35, count: 4096)
+        try sandbox.writeFile("my-models/A/model.safetensors", data: weights)
+        let packaged = try sandbox.writeFile("my-models/A/encoder.mlpackage/Data/weights.bin", data: weights)
+
+        func scan() async throws -> LocalModel {
+            try #require(await ProviderRegistry().scanAll(env: sandbox.environment(), customFolders: ["~/my-models"]).models.first)
+        }
+        let model = try await scan()
+        let seenByOlderVersion = model.files.filter { !$0.relativePath.contains(".mlpackage/") }
+        try #require(seenByOlderVersion.count == 1)
+        let olderScan = LocalModel(
+            providerId: model.providerId, displayName: model.displayName, rootPath: model.rootPath, relativePath: model.relativePath,
+            fullPath: model.fullPath, totalBytes: 4096, allocatedBytes: 4096, fileCount: 1, files: seenByOlderVersion
+        )
+
+        let vault = VaultStore(rootURL: sandbox.vaultURL)
+        let engine = TransferEngine(vault: vault, database: try CatalogDatabase(path: sandbox.dbURL.path))
+        var options = testOptions(home: sandbox.homeURL)
+        options.keepLocalCopyOnArchive = true
+        let older = try await engine.archive(model: olderScan, options: options)
+        try #require(older.files.map(\.relativePath) == ["model.safetensors"])
+
+        do {
+            _ = try await engine.freeLocalSpaceIfArchived(model: scan(), manifest: older)
+            Issue.record("Deleted a local copy whose archive lacks a file")
+        } catch TransferError.localContentChanged(_, let detail) {
+            #expect(detail == "new local file(s): encoder.mlpackage/Data/weights.bin")
+        }
+        #expect(try Data(contentsOf: packaged) == weights)
+
+        // Archiving it again replaces that archive with a complete one.
+        options.keepLocalCopyOnArchive = false
+        let newer = try await engine.archive(model: scan(), options: options)
+        #expect(newer.files.map(\.relativePath) == ["encoder.mlpackage/Data/weights.bin", "model.safetensors"])
+        #expect(try vault.loadAllManifests().map(\.archiveId) == [newer.archiveId])
+        #expect(!FileManager.default.fileExists(atPath: model.fullPath))
+    }
+
     @Test("ComfyUI single-file checkpoint archives and restores to exact original subfolder")
     func comfyUISingleFileRoundtrip() async throws {
         let sandbox = try SyntheticSandbox()
