@@ -1643,6 +1643,9 @@ public actor TransferEngine {
 
         let lacking = blobsLacking(inOllamaArchive: manifest, verifiedPaths: verifiedPaths)
         mismatches += lacking.unreadableManifests.map { "Can't be read: \($0), so files that it names may not be in the archive" }
+        if manifest.lacksOllamaManifest {
+            mismatches.append("Not in archive: \(manifest.originalRelativePath), without which Ollama can't find the model")
+        }
         let isIntact = mismatches.isEmpty
         mismatches += lacking.blobs.sorted { $0.key < $1.key }.map { blob, path in
             "Not in archive: blobs/\(blob), which \(path) needs"
@@ -1727,11 +1730,7 @@ public actor TransferEngine {
         let report = try await verifyArchive(manifest: manifest)
         // If an Ollama archive lacks a file that is on this Mac, the check of the local files below throws.
         guard report.isIntact else {
-            throw TransferError.verificationFailed(
-                file: model.displayName,
-                expected: "healthy archive",
-                actual: report.mismatches.joined(separator: "; ")
-            )
+            throw TransferError.archiveNotHealthy(model: model.displayName, problems: report.mismatches)
         }
         // CRITICAL (F2): Confirm live local content still matches the archived manifest before deleting!
         try await verifyLocalMatchesArchivedContent(

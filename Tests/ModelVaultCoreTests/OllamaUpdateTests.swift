@@ -271,11 +271,29 @@ struct OllamaUpdateTests {
         #expect(report.mismatches == [
             "Can't be read: \(model.relativePath), so files that it names may not be in the archive",
         ])
-        await #expect {
+        let error = try #require(await #expect(throws: TransferError.self) {
             _ = try await fixture.engine().freeLocalSpaceIfArchived(model: model, manifest: archive)
-        } throws: { error in
-            if case TransferError.verificationFailed = error { true } else { false }
-        }
+        })
+        #expect(error.localizedDescription == "The archive of llama3:8b has problems, so it can't stand in for the local copy: "
+            + "\(report.mismatches[0]). Local copy was NOT deleted.")
+        #expect(fixture.hasLocalCopy(of: model))
+    }
+
+    @Test("If files of the archive are missing, the error when freeing the local copy names them (MM-71)")
+    func freeingSpaceWithDamagedArchive() async throws {
+        let fixture = try Fixture()
+        defer { fixture.sandbox.cleanup() }
+        let model = try await fixture.scan()
+        let archive = try await fixture.engine().archive(model: model, options: fixture.options(keepLocalCopy: true))
+        try FileManager.default.removeItem(at: fixture.vault.payloadDirectoryURL(for: archive))
+        for blob in archive.archivedOllamaBlobNames { try FileManager.default.removeItem(at: fixture.vault.ollamaBlobURL(for: blob)) }
+
+        let error = try #require(await #expect(throws: TransferError.self) {
+            _ = try await fixture.engine().freeLocalSpaceIfArchived(model: model, manifest: archive)
+        })
+        let named = archive.files.map { "Missing file: \($0.relativePath)" }.joined(separator: "; ")
+        #expect(error.localizedDescription == "The archive of llama3:8b has problems, so it can't stand in for the local copy: "
+            + "\(named). Local copy was NOT deleted.")
         #expect(fixture.hasLocalCopy(of: model))
     }
 
