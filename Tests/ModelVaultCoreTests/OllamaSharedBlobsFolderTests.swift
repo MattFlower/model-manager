@@ -134,6 +134,30 @@ struct OllamaSharedBlobsFolderTests {
         #expect(report.sharedLocalBytesRetained == 0)
     }
 
+    @Test("A file still counts as shared with a model in another folder if the last model here is removed during a scan (MM-69)",
+          arguments: [false, true])
+    func lastModelRemovedDuringScan(linkIsInOther: Bool) async throws {
+        let fixture = try Fixture(linkIsInOther: linkIsInOther)
+        defer { fixture.sandbox.cleanup() }
+        let root = DiscoveredRoot(providerId: .ollama, path: fixture.root.path, label: "Ollama", source: "test")
+        let result = OllamaProvider().scanCountingBlobs(
+            root: root, env: fixture.sandbox.environment(extraEnv: ["OLLAMA_MODELS": fixture.otherRoot.path]),
+            installStatus: .installed
+        ) { path, otherFolders in
+            // Ollama deletes the folder too when it's empty.
+            try FileManager.default.removeItem(at: fixture.root.appendingPathComponent("manifests"))
+            return try OllamaProvider.liveLocalBlobs(in: path, otherFolders: otherFolders)
+        }
+
+        let model = try #require(result.models.first)
+        #expect(result.models.count == 1)
+        let shared = model.files.filter(\.isSharedBlob).map(\.relativePath)
+        #expect(shared == ["blobs/\(fixture.sharedBlob)"])
+        let counts = ProviderRegistry.holderCounts(for: [model], ollamaRefCounts: [root.path: try result.blobRefCounts.get()])
+        let batch = ProviderRegistry.computeBatchReclaimableBytes(selected: [model], sharedBlobRefCounts: counts)
+        #expect(batch == (model.reclaimableBytes, fixture.bytes(fixture.sharedBlob)))
+    }
+
     @Test("A file counts as shared if a manifest in another Ollama folder writes its digest in capitals")
     func capitalDigestInOtherFolder() async throws {
         let fixture = try Fixture()

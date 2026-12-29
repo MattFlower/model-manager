@@ -173,9 +173,7 @@ public struct OllamaProvider: ModelProvider {
         // In UTF-8, because some volumes can hold two names that are equal as strings but not as bytes.
         let otherFolders = possibleRoots(env: env).filter { Data($0.path.utf8) != Data(root.path.utf8) }
             .map { OtherOllamaFolder(path: $0.path, besides: root.path) }
-        // Without any folder for manifests, which Ollama deletes when they are empty, there are no models.
-        let liveBlobs = Self.manifestsFolders(in: root.path).allSatisfy(Self.isMissing)
-            ? .success([]) : Result { try readLiveBlobs(root.path, otherFolders) }
+        let liveBlobs = Result { try readLiveBlobs(root.path, otherFolders) }
         // Models may have been updated since step 1. Each one counts for its files as listed here and for those that it uses
         // now. Two totals can't be compared instead, because a file may have gone from one model to another.
         let listedBlobs = BlobsByModel(uniqueKeysWithValues: parsed.map { ($0.name, Set($0.digests.map { $0.lowercased() })) })
@@ -283,21 +281,20 @@ public struct OllamaProvider: ModelProvider {
     /// Also counts the models in those of `otherFolders` that have the same `blobs` now.
     /// Keyed by blob name in lower case, as in `BlobsByModel`, and without hard links, so these can't be used as
     /// `ScanResult.sharedBlobRefCounts`.
-    /// Throws if any manifest can't be read, because that model might use any blob.
+    /// Throws if any manifest can't be read, because that model might use any blob, or if `modelsRootPath` has no folder for
+    /// manifests, because then it may be the wrong folder.
     public static func liveLocalBlobRefCounts(
         in modelsRootPath: String, otherFolders: [OtherOllamaFolder] = []
     ) throws -> [String: Int] {
-        refCounts(of: try liveLocalBlobs(in: modelsRootPath, otherFolders: otherFolders))
+        let manifestsFolders = manifestsFolders(in: URL(fileURLWithPath: modelsRootPath).path)
+        guard !manifestsFolders.allSatisfy(isMissing) else { throw UnreadableOllamaManifest(path: manifestsFolders[0]) }
+        return refCounts(of: try liveLocalBlobs(in: modelsRootPath, otherFolders: otherFolders))
     }
 
     /// The blobs behind `liveLocalBlobRefCounts`: first those of the models in `modelsRootPath`, then those of each other
-    /// folder that counts.
+    /// folder that counts. Without any folder for manifests, which Ollama deletes when they are empty, there are no models.
     static func liveLocalBlobs(in modelsRootPath: String, otherFolders: [OtherOllamaFolder]) throws -> [BlobsByModel] {
         let rootPath = URL(fileURLWithPath: modelsRootPath).path
-        // Another folder may have neither, if it has no models.
-        let manifestsFolders = manifestsFolders(in: rootPath)
-        guard !manifestsFolders.allSatisfy(isMissing) else { throw UnreadableOllamaManifest(path: manifestsFolders[0]) }
-
         let otherPaths = try otherFolders.filter { try $0.sharesBlobs(with: rootPath) }.map { URL(fileURLWithPath: $0.path).path }
         var seenFolders: Set<FileIdentity> = []
         return try ([rootPath] + otherPaths).map { folder in
