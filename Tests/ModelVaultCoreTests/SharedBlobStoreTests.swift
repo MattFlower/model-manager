@@ -2346,6 +2346,68 @@ struct SharedBlobStoreTests {
         #expect(try await isBlocked("./blobs/etag"))
     }
 
+    @Test("A link to a missing file in a top-level folder whose name starts with an accent never replaces a local copy")
+    func missingFileInAccentedTopLevelFolder() async throws {
+        let fixture = try Fixture(repos: ["Solo"])
+        defer { fixture.sandbox.cleanup() }
+        let model = try #require(await fixture.scan().models.first)
+        let missing = "/\u{301}modelvault-test-\(UUID().uuidString)/weights"
+        let archive = try fixture.archiveLinksOnly(model, links: [SymlinkRecord(linkPath: "weights", target: missing)])
+        #expect(archive.unarchivedFiles(inRoot: fixture.hub.path).map(\.path) == [missing])
+        func severities() async -> [SafetyWarning.Severity] {
+            await fixture.engine.preflightRestore(manifests: [archive], options: fixture.options).warnings.map(\.severity)
+        }
+
+        #expect(await severities() == [.blocking])
+        var refused = false
+        do {
+            _ = try await fixture.engine.restore(manifest: archive, options: fixture.options)
+        } catch TransferError.preFlightBlocked {
+            refused = true
+        }
+        #expect(refused)
+        #expect(try fixture.snapshotContents("Solo") == Self.weights)
+
+        try FileManager.default.removeItem(atPath: model.fullPath)
+        #expect(await severities() == [.warning])
+    }
+
+    enum AccentedPath: CaseIterable {
+        case file, throughLocalCopy, relativeLink, absoluteLink
+        var works: Bool { [.file, .relativeLink].contains(self) }
+    }
+
+    @Test("Names that start with an accent don't hide where an archived link leads", arguments: AccentedPath.allCases)
+    func restoringLinkThroughAccentedNames(path: AccentedPath) async throws {
+        let fixture = try Fixture(repos: ["Solo"])
+        defer { fixture.sandbox.cleanup() }
+        let fm = FileManager.default
+        let model = try #require(await fixture.scan().models.first)
+        let folder = fixture.sandbox.homeURL.appendingPathComponent("elsewhere")
+        try fixture.sandbox.writeFile("elsewhere/\u{301}store/weights", data: Self.weights)
+        let target: String
+        switch path {
+        case .file: target = "\u{301}store/weights"
+        case .throughLocalCopy: // `alias` leads into the local copy, which restoring replaces.
+            target = "alias/\u{301}sub/weights"
+            let sub = URL(fileURLWithPath: model.fullPath).appendingPathComponent("\u{301}sub")
+            try fm.createDirectory(at: sub, withIntermediateDirectories: false)
+            try Self.weights.write(to: sub.appendingPathComponent("weights"))
+            try fm.createSymbolicLink(atPath: folder.path + "/alias", withDestinationPath: model.fullPath)
+        case .relativeLink:
+            target = "\u{301}link"
+            try fm.createSymbolicLink(atPath: folder.path + "/" + target, withDestinationPath: "\u{301}store/weights")
+        case .absoluteLink: // Leads to the top level of the disk, not to the folder with the same name next to the link.
+            target = "link"
+            try fm.createSymbolicLink(atPath: folder.path + "/link", withDestinationPath: "/\u{301}store/weights")
+        }
+
+        let link = SymlinkRecord(linkPath: "weights", target: folder.path + "/" + target)
+        let archive = try fixture.archiveLinksOnly(model, links: [link])
+        let report = await fixture.engine.preflightRestore(manifests: [archive], options: fixture.options)
+        #expect(report.hasBlockingIssues == !path.works)
+    }
+
     @Test("Pre-flight promises no shared bytes when the archive index can't be listed")
     func unlistableIndexKeepsBlobInPreflight() async throws {
         let fixture = try Fixture(repos: ["Solo"])
@@ -2976,6 +3038,7 @@ struct SharedBlobStoreTests {
         (.huggingFace, "snapshots/rev1/a.gguf", "../../../blobs/c3/\(xetHash)", true, false),
         (.huggingFace, "blobs/etag", "../../models--org--A2/blobs/etag", true, false),
         (.huggingFace, "blobs/etag", "/elsewhere/weights", true, false),
+        (.huggingFace, "blobs/etag", "/\u{301}store/weights", true, false), // The slash and the accent are one `Character`.
         (.omlx, "model.safetensors", "../../elsewhere/weights", false, false),
     ])
     func incompleteArchives(provider: ProviderID, link: String, target: String, incomplete: Bool, fixable: Bool) {

@@ -609,8 +609,8 @@ public actor TransferEngine {
         let avoidedItem = identity(avoidedURL)
         let avoidedParent = identity(avoidedURL.deletingLastPathComponent().resolvingSymlinksInPath())
         // The parts of a path, last one first. A slash at the end means the same as "/.": only a folder can be there.
-        func parts(_ path: String) -> [String] {
-            (path.hasSuffix("/") ? path + "." : path).split(separator: "/").map(String.init).reversed()
+        func parts(_ path: String) -> [Substring] {
+            PathHelpers.components(path.unicodeScalars.last == "/" ? path + "." : path).reversed()
         }
         var remaining = parts(path)
         var location = URL(fileURLWithPath: "/")
@@ -620,7 +620,7 @@ public actor TransferEngine {
             guard PathHelpers.isDirectory(at: location) else { return nil }
             if part == "." { continue }
             if part == ".." { location.deleteLastPathComponent(); continue }
-            let next = location.appendingPathComponent(part)
+            let next = location.appendingPathComponent(String(part))
             guard let item = identity(next), item != avoidedItem || identity(location) != avoidedParent else { return nil }
             guard PathHelpers.isSymlink(at: next) else {
                 location = next
@@ -630,7 +630,7 @@ public actor TransferEngine {
             guard linksFollowed <= Int(MAXSYMLINKS), let target = try? fm.destinationOfSymbolicLink(atPath: next.path) else {
                 return nil
             }
-            if target.hasPrefix("/") { location = URL(fileURLWithPath: "/") }
+            if PathHelpers.isAbsolute(target) { location = URL(fileURLWithPath: "/") }
             remaining += parts(target)
         }
         return location

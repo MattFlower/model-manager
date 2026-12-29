@@ -518,7 +518,7 @@ public struct ArchiveManifest: Codable, Sendable, Hashable, Identifiable {
         let repo = PathHelpers.componentsResolvedByName(repoPath)
         return symlinks.compactMap { link in
             let target = PathHelpers.componentsResolvedByName(
-                link.target.hasPrefix("/") ? link.target : "\(repoPath)/\(link.linkPath)/../\(link.target)"
+                PathHelpers.isAbsolute(link.target) ? link.target : "\(repoPath)/\(link.linkPath)/../\(link.target)"
             )
             return target.starts(with: repo) ? nil : (link, "/" + target.joined(separator: "/"))
         }
@@ -529,7 +529,7 @@ public struct ArchiveManifest: Codable, Sendable, Hashable, Identifiable {
     /// each ".." is at the start of the target, where it leaves folders that restoring creates.
     func leadsWhereItsNameSays(_ link: SymlinkRecord) -> Bool {
         let target = PathHelpers.components(link.target)
-        if link.target.hasPrefix("/") { return !target.contains("..") }
+        if PathHelpers.isAbsolute(link.target) { return !target.contains("..") }
         let folders = PathHelpers.components("\(originalRelativePath)/\(link.linkPath)").dropLast()
         guard PathHelpers.components(originalRelativePath).count == 1, !folders.contains(".."),
               !symlinks.contains(where: { link.linkPath.hasPrefix($0.linkPath + "/") }) else { return false }
