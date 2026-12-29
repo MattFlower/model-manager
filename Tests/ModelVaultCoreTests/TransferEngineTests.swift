@@ -1012,6 +1012,55 @@ struct TransferEngineTests {
         #expect(!archives.exists(staged))
     }
 
+    @Test("Discarding an unmarked deleted archive that fails halfway leaves a folder that can still be deleted", arguments: [true, false])
+    func discardingUnmarkedDeletedArchiveHalfwayCanBeFinished(discardAgain: Bool) async throws {
+        let archives = try await OllamaArchives(options: testOptions)
+        defer { archives.sandbox.cleanup() }
+        let vault = archives.vault
+        let staged = try vault.moveToStaging(vault.archiveDirectoryURL(for: archives.deleted), deleting: archives.deleted.archiveId)
+        try FileManager.default.removeItem(at: vault.indexFileURL(for: archives.deleted.archiveId))
+        try setPayloadLocked(true, in: staged)
+        defer { try? setPayloadLocked(false, in: staged) }
+
+        #expect(throws: (any Error).self) { try vault.removeStagingEntry(jobId: staged.lastPathComponent) }
+        #expect(!archives.exists(staged))
+        let left = try #require(vault.listStaleStagingEntries().first)
+        defer { try? setPayloadLocked(false, in: left.url) }
+        #expect(left.jobId != staged.lastPathComponent)
+        #expect(left.isDeletedArchive)
+        // Ensure the manifest is absent regardless of directory removal order.
+        try? FileManager.default.removeItem(at: left.url.appendingPathComponent("archive-manifest.json"))
+        #expect(vault.listStaleStagingEntries().map(\.isDeletedArchive) == [true])
+        #expect(try vault.everyArchive(index: vault.loadManifestIndex()).map(\.manifest.archiveId) == [archives.kept.archiveId])
+        #expect(try vault.ollamaArchiveBlobRefCounts()[archives.sharedBlob.lastPathComponent] == 1)
+
+        try setPayloadLocked(false, in: left.url)
+        if discardAgain {
+            try vault.removeStagingEntry(jobId: left.jobId)
+        } else {
+            vault.retryUnfinishedDeletions()
+        }
+        #expect(vault.listStaleStagingEntries().isEmpty)
+    }
+
+    @Test("Discarding an unmarked deleted archive keeps its manifest if .staging can't be renamed in")
+    func discardingUnmarkedDeletedArchiveKeepsManifestWhenStagingIsReadOnly() async throws {
+        let archives = try await OllamaArchives(options: testOptions)
+        defer { archives.sandbox.cleanup() }
+        let vault = archives.vault
+        let staged = try vault.moveToStaging(vault.archiveDirectoryURL(for: archives.deleted), deleting: archives.deleted.archiveId)
+        try FileManager.default.removeItem(at: vault.indexFileURL(for: archives.deleted.archiveId))
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: vault.stagingRootURL.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: vault.stagingRootURL.path) }
+
+        #expect(throws: (any Error).self) { try vault.removeStagingEntry(jobId: staged.lastPathComponent) }
+        #expect(archives.exists(staged.appendingPathComponent("archive-manifest.json")))
+
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: vault.stagingRootURL.path)
+        try vault.removeStagingEntry(jobId: staged.lastPathComponent)
+        #expect(vault.listStaleStagingEntries().isEmpty)
+    }
+
     /// Whether the files in an archive's payload can be deleted. Its folder can be moved either way.
     private func setPayloadLocked(_ isLocked: Bool, in folder: URL) throws {
         try FileManager.default.setAttributes(

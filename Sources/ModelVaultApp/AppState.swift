@@ -761,11 +761,12 @@ public final class AppState {
             if let db = database {
                 Task { try? await db.clearCheckpoints(jobId: jobId) }
             }
-            Task { await syncVaultIndex() }
             bannerMessage = "Cleaned temporary staging folder \(MessageText.singleLine(jobId, maxScalars: 8))."
         } catch {
             errorAlertMessage = MessageText.message(of: error)
         }
+        // Even on failure, the folder may have been marked as deleted or partly removed.
+        Task { await syncVaultIndex() }
     }
 
     /// Moves local metadata-only Hugging Face cache stubs (zero model weights) to macOS Trash.

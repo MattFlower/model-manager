@@ -710,13 +710,17 @@ public struct VaultStore: Sendable {
 
     /// Throws, and deletes nothing, if the folder may hold an archive that is still needed: see `moveToStaging`.
     public func removeStagingEntry(jobId: String) throws {
-        let url = stagingDirectoryURL(for: jobId)
+        var url = stagingDirectoryURL(for: jobId)
         if FileManager.default.fileExists(atPath: url.path) {
             if try mustKeepStagingFolder(jobId: jobId) {
                 let manifest = try? readManifest(at: url.appendingPathComponent(Self.archiveManifestFileName))
                 throw VaultStoreError.stagingFolderHoldsArchive(
                     folder: "\(stagingRootURL.lastPathComponent)/\(jobId)", archiveFolder: manifest?.archiveFolderRelativePath
                 )
+            }
+            if Self.deletedArchiveId(inStagingFolderName: jobId) != nil {
+                // Rename before removing so that if removal stops after deleting the manifest, the rest can still be deleted.
+                url = try markAsDeleted(url)
             }
             try FileManager.default.removeItem(at: url)
         }
