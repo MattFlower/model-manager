@@ -498,13 +498,54 @@ struct ProviderTests {
         #expect(Set(strays.map(\.displayName)) == [shard.lastPathComponent, "Whole"])
     }
 
+    @Test(
+        "A stray scan doesn't list a folder as one model if the way to another location enters it and leaves it with '..' (MM-66)",
+        arguments: [
+            "provider", "Absolute", "Chain", "Scratch/A/../managed", "Scratch/a/../managed", "Scratch/A/sub/../../managed",
+            "ToSub/../../managed",
+        ]
+    )
+    func strayFolderOnTheWayToClaimedLocation(location: String) async throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        let shard = try writeStrayFile("Scratch/A/model-00001-of-00001.safetensors", in: sandbox)
+        try sandbox.writeFile("Scratch/A/model.safetensors.index.json", data: Data("{}".utf8))
+        try sandbox.writeFile("Scratch/A/sub/note.txt", data: Data("{}".utf8))
+        _ = try writeStrayFile("Scratch/managed/B/weights.gguf", in: sandbox)
+        // A model beside it that isn't on the way is still one model.
+        _ = try writeStrayFile("Scratch/Whole/model-00001-of-00001.safetensors", in: sandbox)
+        try sandbox.writeFile("Scratch/Whole/model.safetensors.index.json", data: Data("{}".utf8))
+        for (link, target) in [
+            ("provider", "Scratch/A/../managed"), ("Absolute", sandbox.homeURL.path + "/Scratch/A/../managed"),
+            ("Chain", "provider"), ("ToSub", "Scratch/A/sub"),
+        ] {
+            try FileManager.default.createSymbolicLink(
+                atPath: sandbox.homeURL.appendingPathComponent(link).path, withDestinationPath: target
+            )
+        }
+        // As a string, because a URL may resolve the `..` by name.
+        let path = sandbox.homeURL.path + "/" + location
+        // Only volumes that ignore case have the folder by the other spelling.
+        guard FileManager.default.fileExists(atPath: path) else { return }
+
+        let scan = await ProviderRegistry().scanAll(
+            env: sandbox.environment(), customFolders: ["~/" + location], includeStrayScanIn: ["~/Scratch"]
+        )
+        #expect(scan.models.filter { $0.providerId == .custom }.map(\.displayName) == ["B"])
+        let strays = scan.models.filter { $0.providerId == .stray }
+        #expect(Set(strays.map(\.displayName)) == [shard.lastPathComponent, "Whole"])
+
+        for stray in strays { try FileManager.default.removeItem(atPath: stray.fullPath) }
+        #expect(FileManager.default.fileExists(atPath: path + "/B/weights.gguf"))
+    }
+
     @Test("The links in a relative path are looked for from the working directory")
     func linksInRelativePath() {
         // `/tmp` is a link. Nothing is there by the other name.
         let path = "tmp/\(UUID().uuidString)"
         let folder = FileManager.default.currentDirectoryPath
-        #expect(PathHelpers.foldersOfLinks(on: "/" + path) == ["/"])
-        #expect(PathHelpers.foldersOfLinks(on: path) == PathHelpers.foldersOfLinks(on: folder + "/" + path))
+        #expect(PathHelpers.foldersNeeded(toFollow: "/" + path) == ["/"])
+        #expect(PathHelpers.foldersNeeded(toFollow: path) == PathHelpers.foldersNeeded(toFollow: folder + "/" + path))
     }
 
     @Test("Following a loop of links ends")
@@ -513,7 +554,7 @@ struct ProviderTests {
         defer { sandbox.cleanup() }
         let link = sandbox.homeURL.appendingPathComponent("loop").path
         try FileManager.default.createSymbolicLink(atPath: link, withDestinationPath: "loop")
-        #expect(PathHelpers.foldersOfLinks(on: link).count == 32)
+        #expect(PathHelpers.foldersNeeded(toFollow: link).count == 32)
     }
 
     @Test("A stray scan doesn't list a folder with a config file, or a Core ML model, as one model if another location is inside it")

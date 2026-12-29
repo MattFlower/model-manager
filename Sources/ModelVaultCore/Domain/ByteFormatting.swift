@@ -181,26 +181,30 @@ public enum PathHelpers {
         return URL(fileURLWithPath: String(cString: path), isDirectory: true)
     }
 
-    /// The folder of each link that is followed to get to `path`, including links that other links lead to. A relative path starts
-    /// at the working directory.
-    static func foldersOfLinks(on path: String) -> [String] {
+    /// The folders, other than those that `path` ends up in, that must stay for it to lead where it does: the folder of each
+    /// link that is followed, including links that other links lead to, and each folder that a `..` leaves. A relative path
+    /// starts at the working directory.
+    static func foldersNeeded(toFollow path: String) -> [String] {
         var folders: [String] = []
+        var linksFollowed = 0
         var folder = URL(fileURLWithPath: "/")
         let absolutePath = isAbsolute(path) ? path : FileManager.default.currentDirectoryPath + "/" + path
         var remaining = Array(components(absolutePath).reversed())
         while let part = remaining.popLast() {
             if part == "." { continue }
             if part == ".." {
+                folders.append(folder.path)
                 folder.deleteLastPathComponent()
                 continue
             }
             let next = folder.appendingPathComponent(String(part))
             // The system gives up after 32 links too, so a loop of links leads nowhere.
-            guard folders.count < 32,
+            guard linksFollowed < 32,
                   let target = try? FileManager.default.destinationOfSymbolicLink(atPath: next.path) else {
                 folder = next
                 continue
             }
+            linksFollowed += 1
             folders.append(folder.path)
             remaining += components(target).reversed()
             if isAbsolute(target) { folder = URL(fileURLWithPath: "/") }
