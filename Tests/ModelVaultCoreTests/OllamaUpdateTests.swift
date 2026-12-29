@@ -73,7 +73,7 @@ struct OllamaUpdateTests {
             let path = archive.originalRelativePath
             try data.write(to: vault.payloadDirectoryURL(for: archive).appendingPathComponent(path))
             let changed = ArchiveManifest(
-                archiveId: archive.archiveId, modelKey: archive.modelKey, providerId: archive.providerId,
+                archiveId: archive.archiveId, providerId: archive.providerId,
                 displayName: archive.displayName, metadata: archive.metadata, originalRoot: archive.originalRoot,
                 originalRelativePath: path, archiveFolderRelativePath: archive.archiveFolderRelativePath,
                 archivedAt: archive.archivedAt, totalBytes: archive.totalBytes,

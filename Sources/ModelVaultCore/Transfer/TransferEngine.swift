@@ -1114,7 +1114,6 @@ public actor TransferEngine {
             let isSingleFile = !PathHelpers.isDirectory(at: URL(fileURLWithPath: model.fullPath))
             let manifest = ArchiveManifest(
                 archiveId: archiveId,
-                modelKey: model.id,
                 providerId: model.providerId,
                 displayName: model.displayName,
                 metadata: model.metadata,
@@ -2307,7 +2306,6 @@ public actor TransferEngine {
         let unlistedHardLinks = PathHelpers.isDirectory(at: folderURL)
             ? try? PathHelpers.walkModelFolder(rootURL: folderURL).unlistedHardLinks : nil
         return LocalModel(
-            id: model.id,
             providerId: model.providerId,
             displayName: model.displayName,
             rootPath: model.rootPath,

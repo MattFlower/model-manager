@@ -190,32 +190,63 @@ struct TransferEngineTests {
         return try JSONDecoder().decode(ArchiveManifest.self, from: JSONSerialization.data(withJSONObject: json))
     }
 
-    @Test("A model's ID tells its folder from its path, and matches keys that older versions saved (MM-64)", arguments: [
+    @Test("A model's ID tells its folder from its path, and its archive has that ID whatever key was saved (MM-64)", arguments: [
         ("/A", "B:C.gguf", "/A:B:C.gguf"), ("/A:B", "C.gguf", "/A%3AB:C.gguf"), ("/A%3AB", "C.gguf", "/A%253AB:C.gguf"),
         ("/A%", "%:C.gguf", "/A%25:%:C.gguf"), ("/A:", "C.gguf", "/A%3A:C.gguf"), ("/A", ":C.gguf", "/A::C.gguf"),
         ("/A:\u{301}B", "\u{301}C.gguf", "/A%3A\u{301}B:\u{301}C.gguf"), ("/A:B:", "C:D.gguf", "/A%3AB%3A:C:D.gguf"),
         ("/A", "C.gguf", "/A:C.gguf"), ("/Caf\u{E9}:B", "C.gguf", "/Caf\u{E9}%3AB:C.gguf")
     ])
     func idsOfPathsWithColons(root: String, path: String, expected: String) throws {
-        let id = LocalModel.defaultID(providerId: .stray, rootPath: root, relativePath: path)
-        #expect(Array(id.utf8) == Array("stray:\(expected)".utf8))
+        let (model, archive) = modelAndArchive(.stray, root: root, path: path)
+        #expect(Array(model.id.utf8) == Array("stray:\(expected)".utf8))
+        #expect(archive.modelKey == model.id)
+        // As older versions saved it, as the first version with escaped IDs did, and the ID of another model.
+        for key in ["stray:\(root):\(path)", model.id, "stray:/Cafe\u{301}:B:other.gguf"] {
+            #expect(try Array(withStoredKey(key, archive).modelKey.utf8) == Array(model.id.utf8))
+        }
+    }
 
-        func matchedKey(_ key: String, originalRoot: String, originalRelativePath: String) -> String {
-            ArchiveManifest(
-                archiveId: "id", modelKey: key, providerId: .stray, displayName: "C", metadata: ModelMetadata(),
-                originalRoot: originalRoot, originalRelativePath: originalRelativePath, archiveFolderRelativePath: "archives/a",
-                archivedAt: Date(), totalBytes: 0, files: []
-            ).modelKey
-        }
-        for key in [id, "stray:\(root):\(path)"] {
-            // An Ollama model in `manifests-v2` has another path in its ID than its own.
-            for ownPath in [path, "manifests-v2/C"] {
-                #expect(Array(matchedKey(key, originalRoot: root, originalRelativePath: ownPath).utf8) == Array(id.utf8))
-            }
-            // IDs are compared as strings, so an accent may be encoded in another way.
-            let decomposed = root.decomposedStringWithCanonicalMapping
-            #expect(matchedKey(key, originalRoot: decomposed, originalRelativePath: path) == id)
-        }
+    @Test("An older version, which doesn't escape IDs, can't take an archive for one of another model (MM-64)", arguments: [
+        (.stray, "/A", "C.gguf", nil), (.stray, "/A", "100%.gguf", nil), (.stray, "/A:B", "C.gguf", "v2:stray:/A%3AB:C.gguf"),
+        (.stray, "/A", "B:C.gguf", "v2:stray:/A:B:C.gguf"), (.stray, "/A%", "C.gguf", "v2:stray:/A%25:C.gguf"),
+        (.stray, "/A", "B/:\u{301}C.gguf", "v2:stray:/A:B/:\u{301}C.gguf"),
+        (.ollama, "~/m", "manifests/registry.ollama.ai/library/a/b", nil),
+        (.ollama, "~/m", "manifests-v2/host%3A5000/library/a/b", "v2:ollama:~/m:manifests/host:5000/library/a/b"),
+    ] as [(ProviderID, String, String, String?)])
+    func keysForOlderVersions(provider: ProviderID, root: String, path: String, expected: String?) throws {
+        let archive = modelAndArchive(provider, root: root, path: path).archive
+        let json = try #require(try JSONSerialization.jsonObject(with: JSONEncoder().encode(archive)) as? [String: Any])
+        let key = try #require(json["modelKey"] as? String)
+        // If the ID can't be another model's, older versions still find the archive of this one.
+        #expect(Array(key.utf8) == Array((expected ?? "\(provider.rawValue):\(root):\(path)").utf8))
+        // Every ID in an older version starts with a provider.
+        #expect(ProviderID.allCases.contains { key.hasPrefix($0.rawValue + ":") } == (expected == nil))
+    }
+
+    @Test("An Ollama model has the same ID in both folders for manifests, but not in another folder (MM-64)", arguments: [
+        ("manifests/host/library/a/latest", "manifests/host/library/a/latest"),
+        ("manifests-v2/host/library/a/latest", "manifests/host/library/a/latest"),
+        ("MANIFESTS-V2/host/library/a/latest", "manifests/host/library/a/latest"),
+        ("manifests-v2/ollama.com/library/a/latest", "manifests/registry.ollama.ai/library/a/latest"),
+        ("manifests/ollama.com/library/a/latest", "manifests/ollama.com/library/a/latest"),
+        ("manifests-v2/a/latest", "manifests-v2/a/latest"), ("backup/host/library/a/latest", "backup/host/library/a/latest"),
+    ])
+    func idsOfOllamaModels(path: String, expected: String) {
+        let (model, archive) = modelAndArchive(.ollama, root: "/m", path: path)
+        #expect(model.id == "ollama:/m:\(expected)")
+        #expect(archive.modelKey == model.id)
+    }
+
+    private func modelAndArchive(_ provider: ProviderID, root: String, path: String) -> (model: LocalModel, archive: ArchiveManifest) {
+        let model = LocalModel(
+            providerId: provider, displayName: "C", rootPath: root, relativePath: path, fullPath: "\(root)/\(path)", totalBytes: 0,
+            allocatedBytes: 0, fileCount: 0, files: []
+        )
+        let archive = ArchiveManifest(
+            archiveId: "id", providerId: provider, displayName: "C", metadata: ModelMetadata(), originalRoot: root,
+            originalRelativePath: path, archiveFolderRelativePath: "archives/a", archivedAt: Date(), totalBytes: 0, files: []
+        )
+        return (model, archive)
     }
 
     @Test("Relative paths compare whole names, and treat /private/var as /var", arguments: [

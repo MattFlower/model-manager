@@ -236,10 +236,10 @@ public struct SafetyWarning: Codable, Sendable, Hashable, Identifiable {
     }
 }
 
-public struct LocalModel: Codable, Sendable, Hashable, Identifiable {
-    /// Deterministic key across rescans: "<providerId>:<originalRootTilde>:<relativePath>", with the root as in `idPrefix`.
-    /// For Ollama, the path is the one that the model has or that Ollama would give it in `manifests`, even if it's only in
-    /// `manifests-v2`.
+/// Can't be decoded, because the ID always has to come from `makeID`.
+public struct LocalModel: Encodable, Sendable, Hashable, Identifiable {
+    /// Deterministic key across rescans, made by `makeID`. Archiving a model again replaces the archives with the same one, so
+    /// it can't be set to anything else.
     public let id: String
     public let providerId: ProviderID
     public let displayName: String
@@ -275,7 +275,6 @@ public struct LocalModel: Codable, Sendable, Hashable, Identifiable {
     }
 
     public init(
-        id: String? = nil,
         providerId: ProviderID,
         displayName: String,
         rootPath: String,
@@ -299,7 +298,9 @@ public struct LocalModel: Codable, Sendable, Hashable, Identifiable {
         hasIncompleteFiles: Bool = false,
         isMetadataStub: Bool = false
     ) {
-        self.id = id ?? Self.defaultID(providerId: providerId, rootPath: rootPath, relativePath: relativePath)
+        self.id = Self.makeID(
+            providerId: providerId, abbreviatedRoot: PathHelpers.abbreviateHome(rootPath), relativePath: relativePath
+        )
         self.providerId = providerId
         self.displayName = displayName
         self.rootPath = rootPath
@@ -325,13 +326,10 @@ public struct LocalModel: Codable, Sendable, Hashable, Identifiable {
         self.isMetadataStub = isMetadataStub
     }
 
-    static func defaultID(providerId: ProviderID, rootPath: String, relativePath: String) -> String {
-        idPrefix(providerId: providerId, abbreviatedRoot: PathHelpers.abbreviateHome(rootPath)) + relativePath
-    }
-
-    /// What comes before the relative path in an ID. A colon in the root is escaped, so that the first one after the provider
-    /// is where the root ends. Otherwise `B:C` in `/A` and `C` in `/A:B` would have the same ID.
-    static func idPrefix(providerId: ProviderID, abbreviatedRoot: String) -> String {
+    /// "<providerId>:<abbreviatedRoot>:<relativePath>", with the root escaped, so that the first colon after the provider is
+    /// where it ends. Otherwise `B:C` in `/A` and `C` in `/A:B` would have the same ID. For Ollama, the path is
+    /// `OllamaModelName.pathInID`.
+    static func makeID(providerId: ProviderID, abbreviatedRoot: String, relativePath: String) -> String {
         // By scalar, because a colon and an accent after it are one character.
         let root = abbreviatedRoot.unicodeScalars.map { scalar in
             switch scalar {
@@ -340,7 +338,8 @@ public struct LocalModel: Codable, Sendable, Hashable, Identifiable {
             default: String(scalar)
             }
         }.joined()
-        return "\(providerId.rawValue):\(root):"
+        let path = providerId == .ollama ? OllamaModelName.pathInID(ofManifestAt: relativePath) : relativePath
+        return "\(providerId.rawValue):\(root):\(path)"
     }
 
     /// The manifests of an Ollama model that aren't links to a blob, relative to the models folder. The others are in
@@ -379,8 +378,8 @@ public struct ArchiveManifest: Codable, Sendable, Hashable, Identifiable {
     public var id: String { archiveId }
     public let schemaVersion: Int
     public let archiveId: String
-    /// `modelKey` as the manifest file has it. Older versions didn't escape the root in it.
-    private let storedModelKey: String
+    /// `modelKey` in the manifest file. Only older versions use it, see `makeKeyForOlderVersions`.
+    private let keyForOlderVersions: String
     public let providerId: ProviderID
     public let displayName: String
     public let metadata: ModelMetadata
@@ -397,14 +396,13 @@ public struct ArchiveManifest: Codable, Sendable, Hashable, Identifiable {
     public let isSingleFile: Bool
 
     private enum CodingKeys: String, CodingKey {
-        case schemaVersion, archiveId, storedModelKey = "modelKey", providerId, displayName, metadata, originalRoot
+        case schemaVersion, archiveId, keyForOlderVersions = "modelKey", providerId, displayName, metadata, originalRoot
         case originalRelativePath, archiveFolderRelativePath, archivedAt, totalBytes, files, symlinks, ollamaBlobDigests, isSingleFile
     }
 
     public init(
         schemaVersion: Int = ArchiveManifest.currentSchemaVersion,
         archiveId: String,
-        modelKey: String,
         providerId: ProviderID,
         displayName: String,
         metadata: ModelMetadata,
@@ -420,7 +418,9 @@ public struct ArchiveManifest: Codable, Sendable, Hashable, Identifiable {
     ) {
         self.schemaVersion = schemaVersion
         self.archiveId = archiveId
-        self.storedModelKey = modelKey
+        self.keyForOlderVersions = Self.makeKeyForOlderVersions(
+            providerId: providerId, originalRoot: originalRoot, originalRelativePath: originalRelativePath
+        )
         self.providerId = providerId
         self.displayName = displayName
         self.metadata = metadata
@@ -437,16 +437,19 @@ public struct ArchiveManifest: Codable, Sendable, Hashable, Identifiable {
 
     /// Matches LocalModel.id for automatic correlation between local and archived copies.
     public var modelKey: String {
-        // A key with an escaped root never starts with the root as it is, unless there was nothing to escape. The rest of the
-        // key can't be taken from `originalRelativePath`, because an Ollama model's ID may have another path.
-        let unescaped = "\(providerId.rawValue):\(originalRoot)"
-        let partCount = unescaped.unicodeScalars.count { $0 == ":" } + 1
-        let parts = storedModelKey.unicodeScalars.split(separator: ":", maxSplits: partCount, omittingEmptySubsequences: false)
-        // As strings, like the IDs themselves, so that it doesn't matter how an accent is encoded.
-        guard parts.count > partCount, parts.prefix(partCount).map({ String($0) }).joined(separator: ":") == unescaped else {
-            return storedModelKey
-        }
-        return LocalModel.idPrefix(providerId: providerId, abbreviatedRoot: originalRoot) + String(parts[partCount])
+        LocalModel.makeID(providerId: providerId, abbreviatedRoot: originalRoot, relativePath: originalRelativePath)
+    }
+
+    /// Older versions take an archive with this key for one of the model that has the key as its ID, and delete it when they
+    /// archive that model. They don't escape the root, so where there is more than one place that it could end, or something
+    /// was escaped, the ID could be another model's there. The key then starts with something that no ID does, so that they
+    /// list the archive separately.
+    private static func makeKeyForOlderVersions(
+        providerId: ProviderID, originalRoot: String, originalRelativePath: String
+    ) -> String {
+        let id = LocalModel.makeID(providerId: providerId, abbreviatedRoot: originalRoot, relativePath: originalRelativePath)
+        let isEscaped = originalRoot.unicodeScalars.contains { $0 == "%" || $0 == ":" }
+        return isEscaped || id.unicodeScalars.count { $0 == ":" } > 2 ? "v2:" + id : id
     }
 
     /// The names of the files in `ollama-blobs/` that this Ollama archive uses. The manifest lists them in both
@@ -602,8 +605,8 @@ public struct ScanResult: Sendable {
     }
 
     private static func allocatedBytes(of models: [LocalModel]) -> Int64 {
-        // A stray model is listed twice if both it and the folder it is in were scanned. The path counts too, because whoever
-        // creates a model can give it any ID. In UTF-8, as in `computeBatchReclaimableBytes`.
+        // A stray model is listed twice if both it and the folder it is in were scanned. The path counts too, because Ollama
+        // manifests in `manifests` and `manifests-v2` have the same ID. In UTF-8, as in `computeBatchReclaimableBytes`.
         var seen: Set<[Data]> = []
         let distinct = models.filter { seen.insert([Data($0.id.utf8), Data($0.relativePath.utf8)]).inserted }
         // What removing all of these models would free if nothing else used their files.

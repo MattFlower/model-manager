@@ -39,6 +39,17 @@ struct OllamaModelName: Hashable {
     /// The path that Ollama gives the model's manifest in `manifests`, relative to the models folder.
     var defaultManifestPath: String { "\(folder ?? Self.manifestsFolder)/\(path)" }
 
+    /// The path that a model's ID has for the manifest at `manifestPath`. Both are relative to the models folder.
+    ///
+    /// Ollama can move a model from `manifests` to `manifests-v2`. The ID stays the same, so that its archive does too. It does
+    /// change if the model was in `manifests/ollama.com`, where a link doesn't tell that it was. Older archives have that path
+    /// in their ID.
+    static func pathInID(ofManifestAt manifestPath: String) -> String {
+        // In any case, because most disks ignore it, and the path can be from an edited archive.
+        guard manifestPath.lowercased().hasPrefix(manifestsV2Folder + "/") else { return manifestPath }
+        return OllamaModelName(manifestPath: manifestPath).defaultManifestPath
+    }
+
     /// Where Ollama looks for the model's manifest, relative to the models folder. Empty if it doesn't look for one with this
     /// name. The name can be from a damaged archive, so these never lead out of the folders for manifests.
     var usualManifestPaths: [String] {

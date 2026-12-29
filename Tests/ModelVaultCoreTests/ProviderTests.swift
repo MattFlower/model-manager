@@ -359,15 +359,19 @@ struct ProviderTests {
         try #require(scan.models.count == 2 && Set(scan.models.map(\.id)).count == 2)
         #expect(scan.localAllocatedBytes(for: .stray) == bytes)
         #expect(scan.totalLocalAllocatedBytes == bytes)
+    }
 
-        // Also if they were created with the same ID.
-        let models = scan.models.map { model in
-            LocalModel(
-                id: "stray:A:B:C.gguf", providerId: .stray, displayName: model.displayName, rootPath: model.rootPath,
-                relativePath: model.relativePath, fullPath: model.fullPath, totalBytes: model.totalBytes,
-                allocatedBytes: model.allocatedBytes, fileCount: model.fileCount, files: model.files
+    @Test("Disk usage counts the files of two Ollama models with the same ID")
+    func ollamaModelsWithSameID() {
+        let models = ["manifests", "manifests-v2"].map { folder in
+            let path = "\(folder)/host/library/a/latest"
+            let file = ModelFileRecord(relativePath: path, absolutePath: "/m/\(path)", sizeBytes: 4096, allocatedBytes: 4096)
+            return LocalModel(
+                providerId: .ollama, displayName: "a", rootPath: "/m", relativePath: path, fullPath: "/m/\(path)", totalBytes: 4096,
+                allocatedBytes: 4096, fileCount: 1, files: [file]
             )
         }
-        #expect(ScanResult(models: models, roots: [], installStatuses: [:], sharedBlobRefCounts: [:]).totalLocalAllocatedBytes == bytes)
+        #expect(models[0].id == models[1].id)
+        #expect(ScanResult(models: models, roots: [], installStatuses: [:], sharedBlobRefCounts: [:]).totalLocalAllocatedBytes == 8192)
     }
 }

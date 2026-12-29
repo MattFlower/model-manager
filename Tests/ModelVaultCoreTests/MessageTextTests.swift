@@ -256,7 +256,7 @@ struct MessageTextTests {
         archiveId: String = UUID().uuidString, displayName: String, originalRelativePath: String = "Solo", file: String = "a.safetensors"
     ) -> ArchiveManifest {
         ArchiveManifest(
-            archiveId: archiveId, modelKey: "omlx:Solo", providerId: .omlx, displayName: displayName,
+            archiveId: archiveId, providerId: .omlx, displayName: displayName,
             metadata: ModelMetadata(), originalRoot: "~/.omlx/models", originalRelativePath: originalRelativePath,
             archiveFolderRelativePath: "archives/omlx/solo", archivedAt: Date(), totalBytes: 1,
             files: [ModelFileRecord(relativePath: file, sizeBytes: 1, allocatedBytes: 1)]

@@ -240,14 +240,7 @@ public struct OllamaProvider: ModelProvider {
             meta.format = meta.format ?? "Ollama GGUF"
             meta.ollamaManifestRelativePath = mainEntry.relativePath
 
-            // Ollama can move a model from `manifests` to `manifests-v2`. The ID stays the same, so that its archive does too.
-            // It does change if the model was in `manifests/ollama.com`, where a link doesn't tell that it was. Older archives
-            // have that path in their ID.
             models.append(LocalModel(
-                id: LocalModel.defaultID(
-                    providerId: .ollama, rootPath: root.path,
-                    relativePath: mainEntry.isInManifestsFolder ? mainEntry.relativePath : item.name.defaultManifestPath
-                ),
                 providerId: .ollama,
                 displayName: displayName,
                 rootPath: root.path,
