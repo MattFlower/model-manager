@@ -76,16 +76,17 @@ enum HuggingFaceSharedBlobStore {
     private static func attributesAndHardLinkID(
         ofFileAt url: URL
     ) -> (attrs: (size: Int64, allocated: Int64, modified: Date?, accessed: Date?), hardLinkID: String?) {
+        func hardLinkID(_ file: stat) -> String? { file.st_nlink > 1 ? FileIdentity(file).text : nil }
         var before = try? fileStatus(url.path, followLinks: false)
         var attemptsLeft = 3
         while true {
             // A new URL each time, because a URL can keep the attributes it has read.
             let attrs = PathHelpers.fileAttributes(at: URL(fileURLWithPath: url.path))
-            // If the file is gone by now, reading again would lose what was just read.
-            guard let after = try? fileStatus(url.path, followLinks: false) else { return (attrs, nil) }
+            // If the file is gone or can't be read by now, reading again could lose what was just read.
+            guard let after = try? fileStatus(url.path, followLinks: false) else { return (attrs, before.flatMap(hardLinkID)) }
             attemptsLeft -= 1
             if before.map(FileIdentity.init) == FileIdentity(after) || attemptsLeft == 0 {
-                return (attrs, after.st_nlink > 1 ? FileIdentity(after).text : nil)
+                return (attrs, hardLinkID(after))
             }
             before = after
         }
