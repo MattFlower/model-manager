@@ -1897,10 +1897,13 @@ public actor TransferEngine {
         var link: Link?
 
         struct Link {
-            /// The path that it leads to: as written in the link if that is broken, otherwise the full path of the folder.
+            /// The path that it leads to: as written in the link if nothing is found there, otherwise the full path of the folder.
             let target: String
-            let isBroken: Bool
+            let found: Found
         }
+
+        /// What is where a link leads.
+        enum Found { case nothing, emptyFolder, files }
     }
 
     /// Moves the folder of an archive that is being deleted into `.staging/`, and returns its new location. If there is only
@@ -1960,7 +1963,15 @@ public actor TransferEngine {
             // The full path, because a relative one doesn't tell the user where to look. If the folder's disk was just
             // disconnected, this is still `moved`.
             let target = PathHelpers.canonicalFolder(moved)
-            return MovedFolder(url: moved, link: .init(target: target == moved ? linkTarget : target.path, isBroken: false))
+            // If it can't be listed, there may be files in it.
+            let names = try? FileManager.default.contentsOfDirectory(atPath: target.path)
+            // A folder counts whatever its name, because there may be other files in it.
+            let isEmpty = names?.allSatisfy {
+                PathHelpers.isIgnoredSystemFile(name: $0) && !PathHelpers.isDirectory(at: target.appendingPathComponent($0))
+            } == true
+            return MovedFolder(url: moved, link: .init(
+                target: target == moved ? linkTarget : target.path, found: isEmpty ? .emptyFolder : .files
+            ))
         }
         try await moveBack(moved, of: manifest)
         guard !wasSwapped else {
@@ -1995,7 +2006,7 @@ public actor TransferEngine {
             throw notDeleted("couldn't be deleted. (\(MessageText.message(of: error)))")
         }
         if let target = vault.linkTarget(hidden), (try? vault.exists(hidden)) == false {
-            return MovedFolder(url: hidden, link: .init(target: target, isBroken: true))
+            return MovedFolder(url: hidden, link: .init(target: target, found: .nothing))
         }
         try await moveBack(hidden, of: manifest)
         throw notDeleted("was replaced or works again now. Try again.")
@@ -2005,21 +2016,35 @@ public actor TransferEngine {
     /// hidden, so it doesn't keep the app from reading the other archives. If it isn't found, it may still exist, such as on a
     /// share that was disconnected, so the message leaves that open.
     private func deleteLink(_ hidden: URL, _ link: MovedFolder.Link, of manifest: ArchiveManifest) async -> String {
-        let intro = "Its folder \(MessageText.singleLine(manifest.archiveFolderRelativePath)) was a link to \(MessageText.singleLine(link.target))"
-            + (link.isBroken ? ", which can't be found" : "")
+        var intro = "Its folder \(MessageText.singleLine(manifest.archiveFolderRelativePath)) was a link to \(MessageText.singleLine(link.target))"
+        // An empty folder can stay behind where a disk was mounted, so the files may still exist then too.
+        let whereFilesAre: (ifLinkStays: String, ifLinkIsGone: String)
+        switch link.found {
+        case .nothing:
+            intro += ", which can't be found"
+            whereFilesAre = (
+                "If the archive's files still exist, such as on a disk that isn't connected, they still use space",
+                "if the archive's files are still there, such as on a disk that isn't connected, they still use space"
+            )
+        case .emptyFolder:
+            intro += ", which was an empty folder when it was checked"
+            whereFilesAre = (
+                "If the archive's files are somewhere else, such as on a disk that isn't connected, they still use space",
+                "if the archive's files are somewhere else, such as on a disk that isn't connected, they still use space"
+            )
+        case .files:
+            whereFilesAre = (
+                "The files in the folder that it leads to were kept and still use space",
+                "the files in the folder that it led to are still there and still use space"
+            )
+        }
         do {
             try await faultHook.beforeDeleteLink(at: hidden)
             guard unlink(hidden.path) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
         } catch {
-            return "\(intro). The link couldn't be deleted. (\(MessageText.message(of: error))) If it's still on the share, it is hidden as \(MessageText.singleLine(pathInVault(hidden))), and the app ignores it. "
-                + (link.isBroken
-                    ? "If the archive's files still exist, such as on a disk that isn't connected, they still use space"
-                    : "The files in the folder that it leads to were kept and still use space")
+            return "\(intro). The link couldn't be deleted. (\(MessageText.message(of: error))) If it's still on the share, it is hidden as \(MessageText.singleLine(pathInVault(hidden))), and the app ignores it. \(whereFilesAre.ifLinkStays)"
         }
-        return "\(intro). Only the link was deleted, so "
-            + (link.isBroken
-                ? "if the archive's files are still there, such as on a disk that isn't connected, they still use space"
-                : "the files in the folder that it led to are still there and still use space")
+        return "\(intro). Only the link was deleted, so \(whereFilesAre.ifLinkIsGone)"
     }
 
     /// The path of `url` in the vault, for messages.
