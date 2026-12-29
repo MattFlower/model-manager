@@ -159,6 +159,11 @@ public enum PathHelpers {
         path.unicodeScalars.split(separator: "/").map(Substring.init)
     }
 
+    /// Whether `path` starts with a slash. `hasPrefix` would miss that slash if the first name starts with a combining accent.
+    static func isAbsolute(_ path: String) -> Bool {
+        path.unicodeScalars.first == "/"
+    }
+
     /// The components of the absolute path `path` without `.`, `..` and repeated slashes. Doesn't look at the disk, so if a
     /// link comes before a `..`, this isn't where the path leads. `standardizedFileURL` follows such a link if it can.
     static func componentsResolvedByName(_ path: String) -> [Substring] {
@@ -181,8 +186,7 @@ public enum PathHelpers {
     static func foldersOfLinks(on path: String) -> [String] {
         var folders: [String] = []
         var folder = URL(fileURLWithPath: "/")
-        let isAbsolute = path.unicodeScalars.first == "/"
-        let absolutePath = isAbsolute ? path : FileManager.default.currentDirectoryPath + "/" + path
+        let absolutePath = isAbsolute(path) ? path : FileManager.default.currentDirectoryPath + "/" + path
         var remaining = Array(components(absolutePath).reversed())
         while let part = remaining.popLast() {
             if part == "." { continue }
@@ -199,7 +203,7 @@ public enum PathHelpers {
             }
             folders.append(folder.path)
             remaining += components(target).reversed()
-            if target.unicodeScalars.first == "/" { folder = URL(fileURLWithPath: "/") }
+            if isAbsolute(target) { folder = URL(fileURLWithPath: "/") }
         }
         return folders
     }
