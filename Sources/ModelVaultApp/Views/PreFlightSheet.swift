@@ -106,7 +106,7 @@ struct PreFlightSheet: View {
                                     .frame(width: 95, alignment: .leading)
                                 VStack(alignment: .leading, spacing: 1) {
                                     if let dest = op.destination {
-                                        Text(dest)
+                                        Text(MessageText.singleLine(dest))
                                             .font(.caption2.monospaced())
                                             .lineLimit(1)
                                             .truncationMode(.middle)

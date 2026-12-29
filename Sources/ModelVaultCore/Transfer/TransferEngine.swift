@@ -592,10 +592,11 @@ public actor TransferEngine {
                     primaryFreeAfter = freeAfter
                 }
                 if avail < req.bytes + buffer {
+                    let shownVolume = MessageText.singleLine(volumeMount)
                     warnings.append(SafetyWarning(
                         severity: .blocking,
-                        title: "Insufficient disk space on \(volumeMount) to restore",
-                        detail: "Need \(ByteFormatting.format(req.bytes)) plus \(ByteFormatting.format(buffer)) safety buffer on \(volumeMount), but only \(ByteFormatting.format(avail)) is available."
+                        title: "Insufficient disk space on \(shownVolume) to restore",
+                        detail: "Need \(ByteFormatting.format(req.bytes)) plus \(ByteFormatting.format(buffer)) safety buffer on \(shownVolume), but only \(ByteFormatting.format(avail)) is available."
                     ))
                 }
             }

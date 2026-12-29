@@ -132,6 +132,19 @@ struct MessageTextTests {
         ])
     }
 
+    @Test("The insufficient-space warning during restore stays on one line even if the mount point has line breaks")
+    func insufficientSpaceWarningEscapesVolumeName() async throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        var (engine, options) = try makeEngine(in: sandbox)
+        // Request more space than any disk has so the warning always fires.
+        options.localRestoreSafetyBufferBytes = Int64.max / 2
+        let archive = makeArchive(displayName: "Solo")
+        let report = await engine.preflightRestore(manifests: [archive], options: options)
+        let spaceWarning = try #require(report.warnings.first { $0.title.hasPrefix("Insufficient disk space on ") })
+        #expect(spaceWarning.title.rangeOfCharacter(from: .newlines) == nil)
+        #expect(spaceWarning.detail.rangeOfCharacter(from: .newlines) == nil)
+    }
     /// Finds one folder, which can't be scanned.
     private struct FailingProvider: ModelProvider {
         let id: ProviderID = .omlx
