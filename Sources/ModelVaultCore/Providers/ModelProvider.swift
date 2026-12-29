@@ -351,12 +351,17 @@ public final class ProviderRegistry: Sendable {
             return $0.displayName.localizedCaseInsensitiveCompare($1.displayName) == .orderedAscending
         }
 
-        var ollamaRefCounts: [String: [String: Int]] = [:]
+        // By models folder and then by blob name. The models are told apart by path, as in `computeBatchReclaimableBytes`,
+        // because two models folders can have the same manifests.
+        var ollamaBlobUsers: [String: [String: Set<Data>]] = [:]
         for model in allModels where model.providerId == .ollama {
-            for blobName in Set(model.ollamaBlobDigests) {
-                ollamaRefCounts[model.rootPath, default: [:]][blobName, default: 0] += 1
+            for folder in [model.rootPath] + model.otherOllamaFolders.filter(\.mayHaveSharedBlobsInScan).map(\.path) {
+                for blobName in model.ollamaBlobDigests {
+                    ollamaBlobUsers[folder, default: [:]][blobName.lowercased(), default: []].insert(Data(model.fullPath.utf8))
+                }
             }
         }
+        let ollamaRefCounts = ollamaBlobUsers.mapValues { $0.mapValues(\.count) }
 
         return ScanResult(
             models: allModels,
@@ -371,9 +376,10 @@ public final class ProviderRegistry: Sendable {
     /// `ScanResult.sharedBlobRefCounts`. `Int.max` when that can't be established. For each name of a file in a shared store,
     /// this also has how many of those are models that use the file by that name, under `storeNameKey`.
     ///
-    /// `ollamaRefCounts` says how many models use each Ollama blob, by models folder and then by blob name. A blob that is
-    /// missing from its folder's counts has no users. `storeHolders` is what the scan found in each Hugging Face hub folder.
-    /// A hub folder that isn't in it is read now.
+    /// `ollamaRefCounts` says how many models use each Ollama blob, by models folder and then by blob name in lower
+    /// case, including the models in other folders with the same `blobs`. A blob that is missing from its folder's counts has
+    /// no users.
+    /// `storeHolders` is what the scan found in each Hugging Face hub folder. A hub folder that isn't in it is read now.
     static func holderCounts(
         for models: [LocalModel],
         ollamaRefCounts: [String: [String: Int]],
@@ -407,7 +413,7 @@ public final class ProviderRegistry: Sendable {
                         storeHolders[model.rootPath] = ofHub
                         holders = ofHub.count(of: url)
                     } else {
-                        holders = names - 1 + (ollamaRefCounts[model.rootPath].map { $0[url.lastPathComponent] ?? 0 } ?? 1)
+                        holders = names - 1 + (ollamaRefCounts[model.rootPath].map { $0[url.lastPathComponent.lowercased()] ?? 0 } ?? 1)
                     }
                     if holders != .max { counts[storeNameKey(Data(path.utf8), ofFile: key)] = holders - (names - 1) }
                 }

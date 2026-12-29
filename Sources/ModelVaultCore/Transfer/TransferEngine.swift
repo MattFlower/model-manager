@@ -364,14 +364,15 @@ public actor TransferEngine {
         let modelsByRoot = Dictionary(grouping: models.filter { $0.providerId == .ollama }, by: \.rootPath)
         for (rootPath, models) in modelsByRoot.sorted(by: { $0.key < $1.key }) {
             do {
-                refCounts[rootPath] = try OllamaProvider.liveLocalBlobRefCounts(in: rootPath)
+                refCounts[rootPath] = try OllamaProvider.liveLocalBlobRefCounts(
+                    in: rootPath, otherFolders: models[0].otherOllamaFolders
+                )
             } catch {
                 keptPaths.formUnion(models.flatMap { model in model.files.filter(model.isInSharedStore).compactMap(\.absolutePath) })
-                warnings.append(SafetyWarning(
-                    severity: .warning,
-                    title: "Ollama files will stay on Mac",
-                    detail: "\(error.localizedDescription) A model there might need the same files as this selection, so those will stay on disk. To free the space, first repair or delete what can't be read."
-                ))
+                let detail = "\(error.localizedDescription) A model there might need the same files as this selection, so those will stay on disk. To free the space, first repair or delete what can't be read."
+                // Folders with the same `blobs` have the same problem.
+                guard !warnings.contains(where: { $0.detail == detail }) else { continue }
+                warnings.append(SafetyWarning(severity: .warning, title: "Ollama files will stay on Mac", detail: detail))
             }
         }
         return (refCounts, keptPaths, warnings)
@@ -2210,14 +2211,16 @@ public actor TransferEngine {
                 guard fm.fileExists(atPath: blobURL.path) else { continue }
                 let liveRefs: [String: Int]
                 do {
-                    liveRefs = try OllamaProvider.liveLocalBlobRefCounts(in: model.rootPath)
+                    liveRefs = try OllamaProvider.liveLocalBlobRefCounts(
+                        in: model.rootPath, otherFolders: model.otherOllamaFolders
+                    )
                 } catch {
                     // Without the counts, any blob might still be needed.
                     return LocalCleanupResult(
                         reclaimedBytes: reclaimed, blobsKeptBecause: error, deletedOtherBlobs: deletedAnyBlob
                     )
                 }
-                guard !liveRefs.keys.contains(where: { $0.lowercased() == digest.lowercased() }) else { continue }
+                guard liveRefs[digest.lowercased()] == nil else { continue }
                 let freed = freesSpaceImmediately ? Self.bytesFreedByDeletingFile(at: blobURL) : 0
                 try removeOrTrash(url: blobURL, mode: mode)
                 reclaimed += freed
