@@ -573,7 +573,16 @@ public actor TransferEngine {
                     detail: "It holds only links to \(unarchived.count) file(s). Those are still on this Mac, so the restored model will work.\(advice)"
                 ))
             }
-            if let localCopyPath, !wouldReplaceWithIncomplete {
+            let unarchivedLocalPaths = (try? Self.localPathsLost(byReplacing: resolvedDestURL, with: manifest)) ?? []
+            if !unarchivedLocalPaths.isEmpty {
+                let examples = unarchivedLocalPaths.prefix(3).map(MessageText.singleLine).joined(separator: ", ")
+                warnings.append(SafetyWarning(
+                    severity: .blocking,
+                    title: "Restoring \(name) would delete local files that its archive lacks",
+                    detail: "The local copy has \(unarchivedLocalPaths.count) file(s) or link(s) that aren't in the archive, such as \(examples). To restore this archive and keep them, first move the local copy somewhere else. Archiving the model again would save them on the share, but replaces this archive, along with any files that only it has."
+                ))
+            }
+            if let localCopyPath, !wouldReplaceWithIncomplete, unarchivedLocalPaths.isEmpty {
                 warnings.append(SafetyWarning(
                     severity: .warning,
                     title: "Local copy already exists for \(name)",
@@ -832,6 +841,33 @@ public actor TransferEngine {
             let needsFolder = endsLikeFolder && archive.leadsWhereItsNameSays(link)
             return !willWork(link, leadingTo: needsFolder ? path + "/" : path, afterReplacing: repoPaths)
         }.map(\.path)
+    }
+
+    /// The files and working links in the folder at `url`, the local copy of a model, that would be lost if `archive` replaced
+    /// it, because the archive has nothing at their paths. Older versions left out files in packages such as `.mlpackage`.
+    /// Leaves out empty files and unfinished downloads, so that a damaged copy can be replaced. An Ollama model isn't a folder,
+    /// and restoring one keeps files that the archive lacks.
+    private static func localPathsLost(byReplacing url: URL, with archive: ArchiveManifest) throws -> [String] {
+        guard archive.providerId != .ollama, PathHelpers.isDirectory(at: url) else { return [] }
+        let walk = try PathHelpers.walkDirectory(rootURL: url)
+        let files = walk.files.filter { $0.sizeBytes > 0 }.map(\.relativePath)
+        let links = walk.symlinks.map(\.linkPath).filter { FileManager.default.fileExists(atPath: url.path + "/" + $0) }
+        // An edited manifest can have paths such as `./<name>`. A path with `..` matches nothing, because it can lead out of the
+        // folder or, after a link, to another place than its name says.
+        let archivedPaths = (archive.files.map(\.relativePath) + archive.symlinks.map(\.linkPath))
+            .map { PathHelpers.components($0).filter { $0 != "." }.joined(separator: "/") }
+        let unarchived = Set(files + links).subtracting(archivedPaths)
+            // An unfinished download can also be a folder, such as Safari's `.download`.
+            .filter { path in !PathHelpers.components(path).contains { PathHelpers.isIncompleteFile(name: String($0)) } }
+        guard !unarchived.isEmpty else { return [] }
+        // On a volume that ignores case, an archived path that differs only in case is the same file. If the folder lists both
+        // paths, they are two names, even if those are hard links to one file.
+        let listedPaths = Set(walk.files.map(\.relativePath) + walk.symlinks.map(\.linkPath))
+        let spellings = Dictionary(grouping: archivedPaths.filter { !listedPaths.contains($0) }, by: VaultStore.ignoringCase)
+        return unarchived.filter { path in
+            itemIdentities(of: spellings[VaultStore.ignoringCase(path)] ?? [], in: url)
+                .isDisjoint(with: itemIdentities(of: [path], in: url))
+        }.sorted()
     }
 
     /// Whether an archived link will work once the local copy at `repoPaths` has been replaced. It must lead to a file
@@ -1761,8 +1797,8 @@ public actor TransferEngine {
                                 byRepoAt: repoEntryURL, files: replaced.files, archives: vault.loadEveryManifest
                             )
                         }
-                        // Pre-flight checked this too, but a linked file may have been deleted since. Keep this check right
-                        // before the removal, after anything slow.
+                        // Pre-flight checked this too, but a linked file may have been deleted since, or a local one added.
+                        // Keep these checks right before the removal, after anything slow.
                         let aliasPaths = throughLeafLink ? [
                             finalDestURL.path,
                             PathHelpers.canonicalFolder(finalDestURL.deletingLastPathComponent()).appendingPathComponent(finalDestURL.lastPathComponent).path
@@ -1774,6 +1810,12 @@ public actor TransferEngine {
                             among: unarchived, of: manifest, afterReplacing: [finalDestURL.path, resolvedDestURL.path]
                         ).first {
                             throw TransferError.linkedFileMissing(model: manifest.displayName, path: missing)
+                        }
+                        let added = try Self.localPathsLost(byReplacing: resolvedDestURL, with: manifest)
+                        guard added.isEmpty else {
+                            throw TransferError.localContentChanged(
+                                model: manifest.displayName, detail: "new local file(s): \(added.prefix(3).joined(separator: ", "))"
+                            )
                         }
                         try fm.removeItem(at: resolvedDestURL)
                     }

@@ -181,6 +181,14 @@ struct SharedBlobStoreTests {
             return manifest
         }
 
+        /// Whether restoring `archive` is blocked because its links wouldn't all work. An archive with other links than the repo's
+        /// own is also blocked for another reason: the local copy has links that it lacks.
+        func linksBlockRestore(of archive: ArchiveManifest) async -> Bool {
+            await engine.preflightRestore(manifests: [archive], options: options).warnings.contains {
+                $0.severity == .blocking && $0.title.hasSuffix("would replace the local copy with an incomplete one")
+            }
+        }
+
         func knownArchives() -> KnownArchives { KnownArchives(in: vault, index: vault.loadManifestIndex) }
 
         func snapshotContents(_ repo: String) throws -> Data {
@@ -387,8 +395,7 @@ struct SharedBlobStoreTests {
         let archive = try fixture.archiveLinksOnly(
             model, links: [SymlinkRecord(linkPath: "weights.safetensors", target: externalMissing)]
         )
-        let report = await fixture.engine.preflightRestore(manifests: [archive], options: fixture.options)
-        #expect(report.hasBlockingIssues)
+        #expect(await fixture.linksBlockRestore(of: archive))
     }
 
     @Test("Restoring over a linked repo allows an absolute link to an archived file via the hub alias, and blocks one to an unarchived local file (MM-58)")
@@ -412,8 +419,7 @@ struct SharedBlobStoreTests {
             links: [SymlinkRecord(linkPath: "snapshots/rev1/ref", target: hubEntry.appendingPathComponent("refs/main").path)],
             folder: "archives/huggingface/self-contained"
         )
-        let allowedReport = await fixture.engine.preflightRestore(manifests: [selfContained], options: fixture.options)
-        #expect(!allowedReport.hasBlockingIssues)
+        #expect(await !fixture.linksBlockRestore(of: selfContained))
 
         // 2. Archive has only a symlink to `renamed/local.safetensors` without archiving that file: must block!
         let unarchivedLocal = try fixture.archiveLinksOnly(
@@ -421,8 +427,7 @@ struct SharedBlobStoreTests {
             links: [SymlinkRecord(linkPath: "weights.safetensors", target: localOnly.path)],
             folder: "archives/huggingface/unarchived-local"
         )
-        let blockedReport = await fixture.engine.preflightRestore(manifests: [unarchivedLocal], options: fixture.options)
-        #expect(blockedReport.hasBlockingIssues)
+        #expect(await fixture.linksBlockRestore(of: unarchivedLocal))
         await #expect(throws: TransferError.self) {
             _ = try await fixture.engine.restore(manifest: unarchivedLocal, options: fixture.options)
         }
@@ -2807,7 +2812,7 @@ struct SharedBlobStoreTests {
         func isBlocked(_ linkPath: String) async throws -> Bool {
             let archive = try fixture.archiveLinksOnly(model, links: [SymlinkRecord(linkPath: linkPath, target: folder.path)])
             defer { try? fm.removeItem(at: fixture.vault.archiveDirectoryURL(for: archive)) }
-            return await fixture.engine.preflightRestore(manifests: [archive], options: fixture.options).hasBlockingIssues
+            return await fixture.linksBlockRestore(of: archive)
         }
         #expect(try await isBlocked("snapshots/rev1") == !contents.works)
         #expect(try await isBlocked("blobs/etag")) // Hugging Face keeps only files there.
@@ -2826,7 +2831,8 @@ struct SharedBlobStoreTests {
             await fixture.engine.preflightRestore(manifests: [archive], options: fixture.options).warnings.map(\.severity)
         }
 
-        #expect(await severities() == [.blocking])
+        #expect(await fixture.linksBlockRestore(of: archive))
+        #expect(await severities() == [.blocking, .blocking]) // The archive also lacks the local copy's own links.
         var refused = false
         do {
             _ = try await fixture.engine.restore(manifest: archive, options: fixture.options)
@@ -2855,7 +2861,7 @@ struct SharedBlobStoreTests {
         func isBlocked(_ target: String) async throws -> Bool {
             let archive = try fixture.archiveLinksOnly(model, links: [SymlinkRecord(linkPath: "link", target: target)])
             defer { try? FileManager.default.removeItem(at: fixture.vault.archiveDirectoryURL(for: archive)) }
-            return await fixture.engine.preflightRestore(manifests: [archive], options: fixture.options).hasBlockingIssues
+            return await fixture.linksBlockRestore(of: archive)
         }
 
         for folder in [file.deletingLastPathComponent().path, "../elsewhere/rev1"] {
@@ -2897,8 +2903,7 @@ struct SharedBlobStoreTests {
 
         let link = SymlinkRecord(linkPath: "weights", target: folder.path + "/" + target)
         let archive = try fixture.archiveLinksOnly(model, links: [link])
-        let report = await fixture.engine.preflightRestore(manifests: [archive], options: fixture.options)
-        #expect(report.hasBlockingIssues == !path.works)
+        #expect(await fixture.linksBlockRestore(of: archive) == !path.works)
     }
 
     @Test("Pre-flight promises no shared bytes when the archive index can't be listed")

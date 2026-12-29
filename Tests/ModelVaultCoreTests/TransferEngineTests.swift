@@ -2143,6 +2143,8 @@ struct TransferEngineTests {
         } catch TransferError.localContentChanged(_, let detail) {
             #expect(detail == "new local file(s): encoder.mlpackage/Data/weights.bin")
         }
+        #expect(await engine.preflightRestore(manifests: [older], options: options).hasBlockingIssues)
+        await #expect(throws: TransferError.self) { _ = try await engine.restore(manifest: older, options: options) }
         #expect(try Data(contentsOf: packaged) == weights)
 
         // Archiving it again replaces that archive with a complete one.
@@ -2151,6 +2153,172 @@ struct TransferEngineTests {
         #expect(newer.files.map(\.relativePath) == ["encoder.mlpackage/Data/weights.bin", "model.safetensors"])
         #expect(try vault.loadAllManifests().map(\.archiveId) == [newer.archiveId])
         #expect(!FileManager.default.fileExists(atPath: model.fullPath))
+    }
+
+    @Test("Links in a stray Core ML model are archived and restored (MM-80)")
+    func linksInStrayPackage() async throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        let fm = FileManager.default
+        let weights = Data(repeating: 0x35, count: 4096)
+        let links = ["weights/alias.bin": "weight.bin", "inner.mlpackage/Data/alias.bin": "../../weights/weight.bin"]
+        try sandbox.writeFile("stray/A.mlmodelc/weights/weight.bin", data: weights)
+        let folder = sandbox.homeURL.appendingPathComponent("stray/A.mlmodelc")
+        for (path, target) in links {
+            let link = folder.appendingPathComponent(path)
+            try fm.createDirectory(at: link.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try fm.createSymbolicLink(atPath: link.path, withDestinationPath: target)
+        }
+
+        let scanner = StrayModelScanner(claimedRoots: [], minimumSingleFileBytes: 1)
+        let model = try #require(await scanner.scan(
+            directory: folder.deletingLastPathComponent().path, env: sandbox.environment()
+        ).first)
+        let engine = TransferEngine(vault: VaultStore(rootURL: sandbox.vaultURL), database: try CatalogDatabase(path: sandbox.dbURL.path))
+        let archive = try await engine.archive(model: model, options: testOptions(home: sandbox.homeURL))
+        #expect(!fm.fileExists(atPath: folder.path))
+
+        _ = try await engine.restore(manifest: archive, options: testOptions(home: sandbox.homeURL))
+        for (path, target) in links {
+            let link = folder.appendingPathComponent(path)
+            #expect(try fm.destinationOfSymbolicLink(atPath: link.path) == target)
+            #expect(try Data(contentsOf: link) == weights)
+        }
+    }
+
+    /// An engine, and a complete archive of `my-models/A`, whose only file is `model.safetensors`. The local copy is still there.
+    private func archivedModelWithLocalCopy(
+        in sandbox: SyntheticSandbox, weights: Data
+    ) async throws -> (engine: TransferEngine, archive: ArchiveManifest, folder: URL) {
+        let file = try sandbox.writeFile("my-models/A/model.safetensors", data: weights)
+        let engine = TransferEngine(vault: VaultStore(rootURL: sandbox.vaultURL), database: try CatalogDatabase(path: sandbox.dbURL.path))
+        var options = testOptions(home: sandbox.homeURL)
+        options.keepLocalCopyOnArchive = true
+        let model = try #require(await ProviderRegistry().scanAll(env: sandbox.environment(), customFolders: ["~/my-models"]).models.first)
+        return (engine, try await engine.archive(model: model, options: options), file.deletingLastPathComponent())
+    }
+
+    @Test("Restoring is blocked if it would delete a local file or link that the archive lacks (MM-80)", arguments: [
+        ("encoder.mlpackage/Data/weights.bin", false), ("line\nbreak.txt", false), ("linked.safetensors", true)
+    ])
+    func restoreKeepsUnarchivedLocalFiles(path: String, isLink: Bool) async throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        let weights = Data(repeating: 0x35, count: 4096), extra = Data(repeating: 0x36, count: 4096)
+        let (engine, archive, folder) = try await archivedModelWithLocalCopy(in: sandbox, weights: weights)
+        let options = testOptions(home: sandbox.homeURL)
+        let added = folder.appendingPathComponent(path)
+        if isLink {
+            try FileManager.default.createSymbolicLink(at: added, withDestinationURL: sandbox.writeFile("elsewhere/extra", data: extra))
+        } else {
+            try sandbox.writeFile("my-models/A/" + path, data: extra)
+        }
+
+        let report = await engine.preflightRestore(manifests: [archive], options: options)
+        let warning = try #require(report.warnings.first)
+        #expect(report.warnings.count == 1)
+        #expect(warning.severity == .blocking)
+        #expect(warning.title == "Restoring A would delete local files that its archive lacks")
+        #expect(warning.detail.contains("has 1 file(s) or link(s) that aren't in the archive, such as \(MessageText.singleLine(path)). "))
+        #expect(warning.detail.contains("replaces this archive, along with any files that only it has"))
+        do {
+            _ = try await engine.restore(manifest: archive, options: options)
+            Issue.record("Deleted a local file that the archive lacks")
+        } catch TransferError.preFlightBlocked {}
+        #expect(try Data(contentsOf: added) == extra)
+
+        // The way out that the warning names.
+        try FileManager.default.moveItem(at: folder, to: sandbox.homeURL.appendingPathComponent("moved"))
+        _ = try await engine.restore(manifest: archive, options: options)
+        #expect(try Data(contentsOf: folder.appendingPathComponent("model.safetensors")) == weights)
+    }
+
+    @Test("Restoring replaces a damaged local copy whose other files hold nothing to lose (MM-80)")
+    func restoreReplacesDamagedLocalCopy() async throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        let fm = FileManager.default
+        let weights = Data(repeating: 0x35, count: 4096)
+        let (engine, archive, folder) = try await archivedModelWithLocalCopy(in: sandbox, weights: weights)
+        for (name, size) in [
+            ("model.safetensors", 100), ("model-2.safetensors.incomplete", 100), ("encoder.zip.download/encoder.zip", 100),
+            ("model.lock", 0), (".DS_Store", 100)
+        ] {
+            try sandbox.writeFile("my-models/A/" + name, data: Data(repeating: 0, count: size))
+        }
+        try fm.createSymbolicLink(atPath: folder.path + "/broken.safetensors", withDestinationPath: "missing")
+
+        let options = testOptions(home: sandbox.homeURL)
+        let report = await engine.preflightRestore(manifests: [archive], options: options)
+        #expect(report.warnings.map(\.title) == ["Local copy already exists for A"])
+        _ = try await engine.restore(manifest: archive, options: options)
+        #expect(try fm.contentsOfDirectory(atPath: folder.path) == ["model.safetensors"])
+        #expect(try Data(contentsOf: folder.appendingPathComponent("model.safetensors")) == weights)
+    }
+
+    @Test("Restoring replaces a local file that was renamed only in case, unless the volume can hold both (MM-80)", arguments: [false, true])
+    func restoreOverFileRenamedInCase(isCaseSensitive: Bool) async throws {
+        let volume = isCaseSensitive ? try CaseSensitiveVolume() : nil
+        defer { volume?.cleanup() }
+        let sandbox = if let volume { try SyntheticSandbox(in: volume.url) } else { try SyntheticSandbox() }
+        defer { sandbox.cleanup() }
+        let fm = FileManager.default
+        let weights = Data(repeating: 0x35, count: 4096)
+        let (engine, archive, folder) = try await archivedModelWithLocalCopy(in: sandbox, weights: weights)
+        try fm.moveItem(atPath: folder.path + "/model.safetensors", toPath: folder.path + "/Model.safetensors")
+        try #require(fm.contentsOfDirectory(atPath: folder.path) == ["Model.safetensors"])
+        let ignoresCase = fm.fileExists(atPath: folder.path + "/model.safetensors") // The Mac's own volume may not.
+
+        let options = testOptions(home: sandbox.homeURL)
+        #expect(await engine.preflightRestore(manifests: [archive], options: options).hasBlockingIssues == !ignoresCase)
+        if ignoresCase {
+            _ = try await engine.restore(manifest: archive, options: options)
+            #expect(try fm.contentsOfDirectory(atPath: folder.path) == ["model.safetensors"])
+        } else {
+            // Two names of one file, and the archive has only one of them.
+            try fm.linkItem(atPath: folder.path + "/Model.safetensors", toPath: folder.path + "/model.safetensors")
+            #expect(await engine.preflightRestore(manifests: [archive], options: options).hasBlockingIssues)
+        }
+    }
+
+    /// A `..` can lead out of the model's folder or, after a link, to another place in it than its name says.
+    @Test("Restoring is blocked if an archived path matches a local file only without its `..`, but not without its `.` (MM-80)",
+          arguments: ["./", ".//", "../", "sub/../"], [false, true])
+    func restoreWithRoundaboutPath(prefix: String, isLink: Bool) async throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        let (engine, saved, _) = try await archivedModelWithLocalCopy(in: sandbox, weights: Data(repeating: 0x35, count: 4096))
+        let archive = ArchiveManifest(
+            archiveId: saved.archiveId, providerId: saved.providerId, displayName: saved.displayName, metadata: saved.metadata,
+            originalRoot: saved.originalRoot, originalRelativePath: saved.originalRelativePath,
+            archiveFolderRelativePath: saved.archiveFolderRelativePath, archivedAt: saved.archivedAt, totalBytes: saved.totalBytes,
+            files: isLink ? [] : saved.files.map {
+                ModelFileRecord(relativePath: prefix + $0.relativePath, sizeBytes: $0.sizeBytes, sha256: $0.sha256)
+            },
+            symlinks: isLink ? saved.files.map { SymlinkRecord(linkPath: prefix + $0.relativePath, target: "elsewhere") } : []
+        )
+        let report = await engine.preflightRestore(manifests: [archive], options: testOptions(home: sandbox.homeURL))
+        let isBlocked = report.warnings.contains { $0.title == "Restoring A would delete local files that its archive lacks" }
+        #expect(isBlocked == prefix.contains(".."))
+    }
+
+    @Test("Restoring keeps the local copy if a file that the archive lacks appears in it meanwhile (MM-80)")
+    func restoreKeepsFileAddedMeanwhile() async throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        let weights = Data(repeating: 0x35, count: 4096)
+        let (engine, archive, folder) = try await archivedModelWithLocalCopy(in: sandbox, weights: weights)
+        let added = folder.appendingPathComponent("added.safetensors")
+        do {
+            _ = try await engine.restore(manifest: archive, options: testOptions(home: sandbox.homeURL), onProgress: { progress in
+                if progress.phase == .committing { try? weights.write(to: added) }
+            })
+            Issue.record("Deleted a local file that the archive lacks")
+        } catch TransferError.localContentChanged(_, let detail) {
+            #expect(detail == "new local file(s): added.safetensors")
+        }
+        #expect(try Data(contentsOf: added) == weights)
+        #expect(try FileManager.default.contentsOfDirectory(atPath: folder.deletingLastPathComponent().path) == ["A"])
     }
 
     @Test("ComfyUI single-file checkpoint archives and restores to exact original subfolder")
