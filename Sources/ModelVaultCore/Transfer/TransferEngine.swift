@@ -1167,7 +1167,7 @@ public actor TransferEngine {
                     expectedFiles: verifiedRecords,
                     expectedSymlinks: model.symlinks
                 )
-                let cleanup = try await performLocalCleanup(model: model, mode: options.cleanupMode)
+                let cleanup = try await performLocalCleanup(model: model, archivedFiles: verifiedRecords, mode: options.cleanupMode)
                 totalReclaimed = cleanup.reclaimedBytes
                 cleanupResultNote = cleanup.note
                 auditId = cleanup.auditId
@@ -1737,14 +1737,14 @@ public actor TransferEngine {
             expectedFiles: manifest.files,
             expectedSymlinks: manifest.symlinks
         )
-        let cleanup = try await performLocalCleanup(model: model, mode: cleanupMode)
+        let cleanup = try await performLocalCleanup(model: model, archivedFiles: manifest.files, mode: cleanupMode)
         let reclaimed = cleanup.reclaimedBytes
         let shortId = MessageText.singleLine(String(manifest.archiveId.prefix(8)))
         let detail = cleanupMode == .moveToTrash
             ? "Moved local copy to macOS Trash after verifying archive \(shortId) (empty Trash to reclaim space)"
             : "Freed \(ByteFormatting.format(reclaimed)) after verifying archive \(shortId)"
         let lacking = report.isHealthy
-            ? "" : ". Like the local copy, the archive lacks \(report.mismatches.count) file(s) that the model needs"
+            ? "" : ". The archive lacks \(report.mismatches.count) file(s) that the model needs, and so did the local copy when it was checked"
         try? await database.appendAudit(AuditRecord(
             id: cleanup.auditId,
             action: "delete_local",
@@ -2120,8 +2120,10 @@ public actor TransferEngine {
         var separatelyTrashed: [URL] = []
         /// Why an Ollama model's blobs stayed, if they did because it can't be told whether another model needs them.
         var blobsKeptBecause: (any Error)?
-        /// Whether some of the blobs had already been removed before that.
+        /// Whether any of an Ollama model's blobs were removed.
         var deletedOtherBlobs = false
+        /// An Ollama model's blobs that stayed because the archive lacks them.
+        var unarchivedBlobs: Set<String> = []
         /// The ID for the audit record of the finished cleanup. It replaces the record that `recordTrashStart` saved, if
         /// any. If it can't be saved, that one still lists the files that went to the Trash separately.
         var auditId = UUID().uuidString
@@ -2129,13 +2131,20 @@ public actor TransferEngine {
         /// For the end of an audit message: which files stayed on the Mac, or what "Put Back" on the repo folder alone would
         /// leave in the Trash.
         var note: String {
+            var note = ""
+            if !unarchivedBlobs.isEmpty {
+                let names = unarchivedBlobs.map(MessageText.singleLine).sorted().joined(separator: ", ")
+                note += ". \(unarchivedBlobs.count) file(s) in blobs/ stayed on the Mac, because the archive lacks them: \(names)"
+            }
             if let blobsKeptBecause {
                 let files = deletedOtherBlobs ? "Some of its files" : "Its files"
-                return ". \(files) in blobs/ stayed on the Mac, because another Ollama model might need them. (\(blobsKeptBecause.localizedDescription))"
+                note += ". \(files) in blobs/ stayed on the Mac, because another Ollama model might need them. (\(blobsKeptBecause.localizedDescription))"
             }
-            guard !separatelyTrashed.isEmpty else { return "" }
-            return ". \(separatelyTrashed.count) weight file(s) went to the Trash as separate items. "
-                + "To use this copy again, put these back along with the model's folder: \(TransferEngine.auditNames(of: separatelyTrashed))"
+            if !separatelyTrashed.isEmpty {
+                note += ". \(separatelyTrashed.count) weight file(s) went to the Trash as separate items. "
+                    + "To use this copy again, put these back along with the model's folder: \(TransferEngine.auditNames(of: separatelyTrashed))"
+            }
+            return note
         }
     }
 
@@ -2176,7 +2185,10 @@ public actor TransferEngine {
         )
     }
 
-    private func performLocalCleanup(model: LocalModel, mode: LocalCleanupMode) async throws -> LocalCleanupResult {
+    /// `archivedFiles` are the files that the archive has. `verifyLocalMatchesArchivedContent` must have compared them.
+    private func performLocalCleanup(
+        model: LocalModel, archivedFiles: [ModelFileRecord], mode: LocalCleanupMode
+    ) async throws -> LocalCleanupResult {
         let fm = FileManager.default
         var reclaimed: Int64 = 0
         let freesSpaceImmediately = (mode == .deleteImmediatelyAfterVerify)
@@ -2199,12 +2211,15 @@ public actor TransferEngine {
                 )
             }
 
-            // 2. Delete ONLY blobs that no local model uses, also under a name in other case. Count the LIVE uses on disk
-            // again right before each deletion, because Ollama may have added a model by then. It has no lock to take, so
-            // a model that it adds between a count and that deletion can still lose the blob.
+            // 2. Delete ONLY blobs that the archive has and that no local model uses, also under a name in other case. Count
+            // the LIVE uses on disk again right before each deletion, because Ollama may have added a model by then. It has
+            // no lock to take, so a model that it adds between a count and that deletion can still lose the blob.
             let blobsRoot = rootURL.appendingPathComponent("blobs")
-            var deletedAnyBlob = false
-            for digest in Set(model.ollamaBlobDigests) {
+            let archivedPaths = Set(archivedFiles.map(\.relativePath))
+            let blobNames = Set(model.ollamaBlobDigests)
+            let archivedBlobs = blobNames.filter { archivedPaths.contains("blobs/\($0)") }
+            var result = LocalCleanupResult()
+            for digest in archivedBlobs {
                 let blobURL = blobsRoot.appendingPathComponent(digest)
                 guard fm.fileExists(atPath: blobURL.path) else { continue }
                 let liveRefs: [String: Int]
@@ -2214,17 +2229,20 @@ public actor TransferEngine {
                     )
                 } catch {
                     // Without the counts, any blob might still be needed.
-                    return LocalCleanupResult(
-                        reclaimedBytes: reclaimed, blobsKeptBecause: error, deletedOtherBlobs: deletedAnyBlob
-                    )
+                    result.blobsKeptBecause = error
+                    break
                 }
                 guard liveRefs[digest.lowercased()] == nil else { continue }
                 let freed = freesSpaceImmediately ? Self.bytesFreedByDeletingFile(at: blobURL) : 0
                 try removeOrTrash(url: blobURL, mode: mode)
                 reclaimed += freed
-                deletedAnyBlob = true
+                result.deletedOtherBlobs = true
             }
-            return LocalCleanupResult(reclaimedBytes: reclaimed)
+            // The model lacked these at the last check, so any that are here now finished downloading after it.
+            result.unarchivedBlobs = blobNames.subtracting(archivedBlobs)
+                .filter { fm.fileExists(atPath: blobsRoot.appendingPathComponent($0).path) }
+            result.reclaimedBytes = reclaimed
+            return result
         }
 
         // Standard directory or single-file local cleanup
