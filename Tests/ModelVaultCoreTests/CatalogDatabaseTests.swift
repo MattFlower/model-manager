@@ -93,6 +93,179 @@ struct CatalogDatabaseTests {
         #expect(try await names(in: vaultB).isEmpty)
     }
 
+    @Test("Archives whose IDs differ only after a null character are separate")
+    func idsWithNullCharacters() async throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        let database = try CatalogDatabase(path: sandbox.dbURL.path)
+        let ids = ["run\0copy", "run\0other", "run"]
+        let archives = ids.enumerated().map { archive($1, archivedAt: TimeInterval(-$0)) }
+        try await database.replaceManifests(archives, of: vaultA, vaultId: "id\0A")
+        #expect(try await database.fetchManifests(of: vaultA).map(\.archiveId) == ids)
+        #expect(try await database.fetchList(of: vaultA).vaultId == "id\0A")
+
+        try await database.upsertManifest(archive("run", name: "again", archivedAt: -2), of: vaultA)
+        try await database.deleteManifest(archiveId: "run\0copy", of: vaultA)
+        #expect(try await database.fetchManifests(of: vaultA).map(\.displayName) == ["model", "again"])
+    }
+
+    @Test("A list says which vault it's from, for when another share is mounted at the same path")
+    func listHasIdOfItsVault() async throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        let database = try CatalogDatabase(path: sandbox.dbURL.path)
+        func list(of vault: VaultStore) async throws -> [String?] {
+            let list = try await database.fetchList(of: vault)
+            return [list.vaultId] + list.manifests.map(\.archiveId)
+        }
+        #expect(try await list(of: vaultA) == [nil])
+        try await database.replaceManifests([archive("other")], of: vaultB, vaultId: "B")
+        try await database.replaceManifests([], of: vaultA, vaultId: "first")
+        #expect(try await list(of: vaultA) == [nil])
+        try await database.upsertManifest(archive("a", archivedAt: 3), of: vaultA, vaultId: "first")
+        try await database.upsertManifest(archive("b", archivedAt: 2), of: vaultA) // As if the metadata couldn't be read.
+        #expect(try await list(of: vaultA) == ["first", "a", "b"])
+
+        // Archiving to another share before it was read.
+        try await database.upsertManifest(archive("c"), of: vaultA, vaultId: "second")
+        #expect(try await list(of: vaultA) == ["second", "c"])
+        try await database.replaceManifests([archive("d")], of: vaultA, vaultId: "third")
+        #expect(try await list(of: vaultA) == ["third", "d"])
+        try await database.replaceManifests([archive("e", archivedAt: 1)], of: vaultA)
+        #expect(try await list(of: vaultA) == [nil, "e"])
+
+        // It's not known that this list is from another vault.
+        try await database.upsertManifest(archive("f"), of: vaultA, vaultId: "third")
+        #expect(try await list(of: vaultA) == [nil, "e", "f"])
+        #expect(try await list(of: vaultB) == ["B", "other"])
+    }
+
+    @Test("The first archive in a vault that was never read says which vault it's in")
+    func firstArchiveHasIdOfItsVault() async throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        let database = try CatalogDatabase(path: sandbox.dbURL.path)
+        try await database.upsertManifest(archive("a"), of: vaultA, vaultId: "A")
+        let list = try await database.fetchList(of: vaultA)
+        #expect(list.vaultId == "A")
+        #expect(list.manifests.map(\.archiveId) == ["a"])
+    }
+
+    @Test("Adding an archive keeps what a newer version saved in a way that this one can't read")
+    func unreadableRowsAreKept() async throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        let database = try CatalogDatabase(path: sandbox.dbURL.path)
+        try await database.replaceManifests([archive("newer")], of: vaultA, vaultId: "A")
+        var db: OpaquePointer?
+        defer { sqlite3_close(db) }
+        try #require(sqlite3_open(sandbox.dbURL.path, &db) == SQLITE_OK)
+        try #require(sqlite3_exec(db, "UPDATE vault_manifests SET manifest_json = '{}';", nil, nil, nil) == SQLITE_OK)
+
+        try await database.upsertManifest(archive("added"), of: vaultA, vaultId: "A")
+        #expect(try await database.fetchManifests(of: vaultA).map(\.archiveId) == ["added"])
+        var stmt: OpaquePointer?
+        defer { sqlite3_finalize(stmt) }
+        try #require(sqlite3_prepare_v2(db, "SELECT group_concat(archive_id) FROM vault_manifests;", -1, &stmt, nil) == SQLITE_OK)
+        try #require(sqlite3_step(stmt) == SQLITE_ROW)
+        #expect(Set(String(cString: sqlite3_column_text(stmt, 0)).split(separator: ",")) == ["newer", "added"])
+    }
+
+    @Test("Another vault at the same path is told by its ID, but not while the share is offline")
+    func anotherVaultAtSamePath() throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        let fm = FileManager.default
+        let vault = VaultStore(rootURL: sandbox.homeURL.appendingPathComponent("Share/ModelVault"))
+        #expect(!vault.isAnotherVault(than: "first"))
+
+        try fm.createDirectory(at: vault.rootURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        #expect(!vault.isAnotherVault(than: "first"))
+        let first = try vault.ensureInitialized().vaultId
+        #expect(!vault.isAnotherVault(than: first))
+        #expect(vault.isAnotherVault(than: "another"))
+
+        try Data("damaged".utf8).write(to: vault.metadataURL)
+        #expect(!vault.isAnotherVault(than: first))
+        try fm.removeItem(at: vault.metadataURL)
+        #expect(vault.isAnotherVault(than: first))
+        #expect(try vault.ensureInitialized().vaultId != first)
+        #expect(vault.isAnotherVault(than: first))
+    }
+
+    @Test("An index that is read while another share is mounted at the same path isn't taken for the other vault's")
+    func indexIsFromVaultWithId() throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        let fm = FileManager.default
+        let vault = VaultStore(rootURL: sandbox.homeURL.appendingPathComponent("Share/ModelVault"))
+        let others = ["B", "C", "D"].map { VaultStore(rootURL: sandbox.homeURL.appendingPathComponent("\($0)/ModelVault")) }
+        var ids: [String] = []
+        for (store, archiveId) in zip([vault] + others, ["first", "second", "third", "fourth"]) {
+            try fm.createDirectory(at: store.rootURL, withIntermediateDirectories: true)
+            ids.append(try store.ensureInitialized().vaultId)
+            try store.writeManifestAtomically(archive(archiveId))
+        }
+
+        let undisturbed = try vault.loadManifestIndexWithVaultId()
+        #expect(undisturbed.vaultId == ids[0])
+        #expect(undisturbed.index.manifests.map(\.archiveId) == ["first"])
+
+        func mount(_ store: VaultStore) throws {
+            try fm.moveItem(at: vault.rootURL, to: sandbox.homeURL.appendingPathComponent("Ejected-\(UUID().uuidString)"))
+            try fm.moveItem(at: store.rootURL, to: vault.rootURL)
+        }
+        var next = [others[0]]
+        let disturbed = try vault.loadManifestIndexWithVaultId {
+            if let store = next.popLast() { try mount(store) }
+        }
+        #expect(disturbed.vaultId == ids[1])
+        #expect(disturbed.index.manifests.map(\.archiveId) == ["second"])
+
+        // The index is that of the third, but the fourth is there by the time that its ID is read again.
+        next = [others[2], others[1]]
+        #expect {
+            try vault.loadManifestIndexWithVaultId { if let store = next.popLast() { try mount(store) } }
+        } throws: {
+            if case VaultStoreError.vaultReplaced = $0 { true } else { false }
+        }
+
+        // That the metadata can't be read for a moment doesn't mean that another share was mounted.
+        let metadata = try Data(contentsOf: vault.metadataURL)
+        let unreadable = try vault.loadManifestIndexWithVaultId {
+            let isReadable = (try? vault.readMetadata()) != nil
+            try (isReadable ? Data("damaged".utf8) : metadata).write(to: vault.metadataURL)
+        }
+        #expect(unreadable.vaultId == nil)
+        #expect(unreadable.index.manifests.map(\.archiveId) == ["fourth"])
+
+        try fm.removeItem(at: vault.metadataURL)
+        let unknown = try vault.loadManifestIndexWithVaultId()
+        #expect(unknown.vaultId == nil)
+        #expect(unknown.index.manifests.map(\.archiveId) == ["fourth"])
+    }
+
+    @Test("Two vault paths are the same if they have the same list, whatever `==` says about their accents")
+    func samePath() async throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        let database = try CatalogDatabase(path: sandbox.dbURL.path)
+        func check(_ path: String, _ other: String, areSame expected: Bool) async throws {
+            let vault = VaultStore(rootPath: path), otherVault = VaultStore(rootPath: other)
+            #expect(vault.hasSamePath(as: otherVault) == expected)
+            try await database.replaceManifests([archive("a")], of: vault)
+            #expect(try await database.fetchManifests(of: otherVault).isEmpty != expected)
+        }
+        try await check("/Volumes/A/ModelVault", "/Volumes/A/ModelVault/", areSame: true)
+        try await check("/Volumes/A/ModelVault", "/Volumes/B/ModelVault", areSame: false)
+        // A URL spells most accents in one way, so both lead to the same folder.
+        try await check("/Volumes/Caf\u{e9}/ModelVault", "/Volumes/Cafe\u{301}/ModelVault", areSame: true)
+        // But not that of the ångström sign.
+        let sign = "/Volumes/\u{212b}/ModelVault", letter = "/Volumes/\u{c5}/ModelVault"
+        #expect(sign == letter)
+        try await check(sign, letter, areSame: false)
+    }
+
     @Test("Archiving to a vault and deleting from it change only that vault's list")
     func transfersChangeOnlyTheirVault() async throws {
         let sandbox = try SyntheticSandbox()
@@ -111,6 +284,7 @@ struct CatalogDatabaseTests {
 
         let manifest = try await engine.archive(model: model, options: options)
         #expect(try await database.fetchManifests(of: vault).map(\.archiveId) == [manifest.archiveId])
+        #expect(try await database.fetchList(of: vault).vaultId == vault.readMetadata().vaultId)
         // As if vault A were a copy of this one.
         try await database.upsertManifest(manifest, of: vaultA)
         try await engine.deleteArchive(manifest: manifest)
