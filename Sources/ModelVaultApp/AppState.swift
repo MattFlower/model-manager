@@ -68,14 +68,20 @@ public final class AppState {
     public var scanResult: ScanResult?
     public var archivedManifests: [ArchiveManifest] = []
     /// The archives as they were when the vault was last read. Unlike `archivedManifests`, may have some that its index lacks.
-    private var knownArchives = KnownArchives.none
+    private var knownArchives = KnownArchives.none { didSet { knownArchivesVersion += 1 } }
+    @ObservationIgnored private var knownArchivesVersion = 0
     /// Shared files of `scanResult` that cleanup may keep, mostly for one of `knownArchives`, so they don't count as
     /// reclaimable.
     private var neededByArchives = SharedFilesNeededByArchives.none
-    /// True while the vault, or what was saved of it, is being read. Its archives may have changed, so until then no shared Hugging Face file counts
-    /// as reclaimable.
+    /// True while the vault, or what was saved of it, is being read. Its archives may have changed, so until then no shared
+    /// Hugging Face file counts as reclaimable.
     public private(set) var isCheckingArchives = false
+    /// The number of the last sync that started. Reading what was saved of the vault counts as one too.
     @ObservationIgnored private var vaultSyncCount = 0
+    /// The sync that found `archivedManifests`. What an earlier one finds after that is out of date, or from another vault.
+    @ObservationIgnored private var listedSync = 0
+    /// The ID of the vault that `archivedManifests` is from, if it's known.
+    @ObservationIgnored private var listedVaultId: String?
     public var auditRecords: [AuditRecord] = []
     public var staleStagingEntries: [StaleStagingEntry] = []
     public var scannedStrayFolders: [String] = []
@@ -349,24 +355,42 @@ public final class AppState {
         return VaultStore(rootPath: vaultPath)
     }
 
-    /// Lists the archives that the configured vault had when it was last read, for until it's read again. Call
-    /// `syncVaultIndex` after this, because a sync that is already running then ignores what it finds.
+    /// Lists the archives that the configured vault had when it was last read, for until it's read again. Lists none if the
+    /// vault that is there now is another one.
     private func loadSavedArchives() async {
-        let vaultPath = config.vaultPath
         // Until it's known what these archives need, as in a sync.
         vaultSyncCount += 1
         let thisSync = vaultSyncCount
         isCheckingArchives = true
         defer { if thisSync == vaultSyncCount { isCheckingArchives = false } }
 
-        guard let db = database, let vault = configuredVault, let manifests = try? await db.fetchManifests(of: vault),
-              config.vaultPath == vaultPath else { return }
-        let known = KnownArchives(manifests: manifests)
+        guard let db = database, let vault = configuredVault, let (manifests, vaultId) = try? await db.fetchList(of: vault),
+              await !isAnotherVault(vault, than: vaultId), thisSync > listedSync else { return }
+        listedSync = thisSync
         archivedManifests = manifests
+        listedVaultId = vaultId
+        let known = KnownArchives(manifests: manifests)
         knownArchives = known
         let needed = await sharedFilesNeeded(of: scanResult?.models ?? [], by: known)
-        guard config.vaultPath == vaultPath, thisSync == vaultSyncCount else { return }
+        guard thisSync == vaultSyncCount else { return }
         neededByArchives = needed
+    }
+
+    private func isAnotherVault(_ vault: VaultStore, than vaultId: String?) async -> Bool {
+        guard let vaultId else { return false }
+        return await Task.detached(priority: .userInitiated) { vault.isAnotherVault(than: vaultId) }.value
+    }
+
+    /// For when another vault takes the place of the one that is listed. Its archives aren't in the new one, what they need
+    /// doesn't matter for that, and neither do its leftover transfers. Syncs up to `sync` are ignored from now on, because
+    /// they may have read the old one.
+    private func forgetVault(readBySyncsUpTo sync: Int) {
+        listedSync = sync
+        archivedManifests = []
+        listedVaultId = nil
+        knownArchives = .none
+        neededByArchives = neededByArchives.withoutArchives
+        staleStagingEntries = []
     }
 
     public func refreshAll(includeStrayScanIn: [String] = []) async {
@@ -385,11 +409,15 @@ public final class AppState {
             await registry.scanAll(customFolders: customFolders, includeStrayScanIn: strayFolders)
         }.value
         // Set together, so that no total is shown for new models without what the known archives need of them.
-        let vaultPath = config.vaultPath
-        let needed = await sharedFilesNeeded(of: result.models, by: knownArchives)
+        var needed: SharedFilesNeededByArchives
+        var version: Int
+        repeat { // Again if other archives are known by then, such as because another vault was chosen.
+            version = knownArchivesVersion
+            needed = await sharedFilesNeeded(of: result.models, by: knownArchives)
+        } while version != knownArchivesVersion
         scanResult = result
         scanWarningMessage = result.warnings.isEmpty ? nil : result.warnings.map(\.text).joined(separator: "\n")
-        neededByArchives = config.vaultPath == vaultPath ? needed : needed.withoutArchives
+        neededByArchives = needed
 
         await syncVaultIndex()
         await refreshAuditLog()
@@ -409,27 +437,34 @@ public final class AppState {
         isCheckingArchives = true
         defer { if thisSync == vaultSyncCount { isCheckingArchives = false } }
 
+        // Another share may have been mounted at the same path.
+        if await isAnotherVault(store, than: listedVaultId), thisSync == vaultSyncCount {
+            forgetVault(readBySyncsUpTo: thisSync - 1)
+        }
+
         // Walk .staging and read index/*.json off the main actor so SMB latency never freezes UI (F8)
         let stagingResult = await Task.detached(priority: .utility) {
             store.listStaleStagingEntries()
         }.value
-        guard config.vaultPath == vaultPath else { return } // Another vault was chosen, and this isn't in it.
-        staleStagingEntries = stagingResult
+        if thisSync == vaultSyncCount { staleStagingEntries = stagingResult } // Otherwise, a later sync sets them.
 
         let indexResult = await Task.detached(priority: .utility) {
-            Result { try store.loadManifestIndex() }
+            Result { try store.loadManifestIndexWithVaultId() }
         }.value
-        guard config.vaultPath == vaultPath else { return }
+        guard thisSync > listedSync else { return }
         do {
-            let index = try indexResult.get()
+            let (index, vaultId) = try indexResult.get()
+            listedSync = thisSync
             archivedManifests = index.manifests
+            listedVaultId = vaultId
             if !index.corruptFiles.isEmpty {
                 bannerMessage = "Warning: \(index.corruptFiles.count) unreadable archive index file(s) on share."
             }
             if let db = database {
-                try? await db.replaceManifests(index.manifests, of: store)
+                try? await db.replaceManifests(index.manifests, of: store, vaultId: vaultId)
             }
         } catch VaultStoreError.vaultNotMounted {
+            listedSync = thisSync
             archivedManifests = []
         } catch {
             bannerMessage = "Could not read share index: \(MessageText.message(of: error))"
@@ -440,12 +475,11 @@ public final class AppState {
         let manifests = archivedManifests
         let known = knownArchives
         let archives = await Task.detached(priority: .utility) {
-            usesSharedStore ? KnownArchives(in: store, index: indexResult.get) : known.updated(withIndex: manifests, of: store)
+            usesSharedStore ? KnownArchives(in: store) { try indexResult.get().index } : known.updated(withIndex: manifests, of: store)
         }.value
         if case VaultStoreError.vaultNotMounted? = archives.error { return } // Keep what is known from before.
         let needed = await sharedFilesNeeded(of: scanResult?.models ?? [], by: archives)
-        // Another vault may have been chosen, or a sync that started later may already be done.
-        guard config.vaultPath == vaultPath, thisSync == vaultSyncCount else { return }
+        guard thisSync == vaultSyncCount else { return } // Otherwise, a later sync sets these.
         knownArchives = archives
         neededByArchives = needed
     }
@@ -482,17 +516,16 @@ public final class AppState {
         } else {
             targetPath = url.appendingPathComponent("ModelVault").path
         }
-        let isOtherVault = config.vaultPath != targetPath
-        if isOtherVault { // The other vault's archives aren't in this one, and what they need doesn't matter for it.
-            archivedManifests = []
-            knownArchives = .none
-            neededByArchives = neededByArchives.withoutArchives
-            isCheckingArchives = false
+        let store = VaultStore(rootPath: targetPath)
+        let isOtherVault = configuredVault?.hasSamePath(as: store) != true
+        if isOtherVault {
+            vaultSyncCount += 1 // So that no sync of the old vault is the last one.
+            forgetVault(readBySyncsUpTo: vaultSyncCount)
+            isCheckingArchives = true // Until `loadSavedArchives` below is done.
         }
         config.vaultPath = targetPath
         saveConfig()
 
-        let store = VaultStore(rootPath: targetPath)
         do {
             try store.ensureInitialized()
             bannerMessage = "Connected to vault at \(targetPath)"

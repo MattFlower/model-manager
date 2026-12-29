@@ -116,6 +116,11 @@ public actor CatalogDatabase {
             PRIMARY KEY (vault_path, archive_id)
         );
 
+        CREATE TABLE IF NOT EXISTS vault_ids (
+            vault_path TEXT NOT NULL PRIMARY KEY,
+            vault_id TEXT NOT NULL
+        );
+
         CREATE TABLE IF NOT EXISTS transfer_checkpoints (
             job_id TEXT NOT NULL,
             relative_path TEXT NOT NULL,
@@ -154,20 +159,48 @@ public actor CatalogDatabase {
     // MARK: - Archived Manifest Mirror
 
     // Each vault has its own list, so that one vault's archives are never shown for another. A copy of a vault has archives
-    // with the same IDs.
+    // with the same IDs. A list is for a path, because that is all that's known of a vault while it's offline. Another share
+    // may be mounted at that path later, so a list also says which vault it's from.
 
-    /// Saves what a read of `vault` found. A list that an older version saved is obsolete then: see `adoptListWithoutVault`.
-    public func replaceManifests(_ manifests: [ArchiveManifest], of vault: VaultStore) throws {
+    /// Saves what a read of `vault` found. `vaultId` is the ID in its metadata, or nil if that couldn't be read. A list that
+    /// an older version saved is obsolete then: see `adoptListWithoutVault`.
+    public func replaceManifests(_ manifests: [ArchiveManifest], of vault: VaultStore, vaultId: String? = nil) throws {
         try inTransaction {
             try Self.exec(db, sql: "DROP TABLE IF EXISTS archived_manifests;")
-            try run("DELETE FROM vault_manifests WHERE vault_path = ?;", binding: [Self.key(of: vault)])
+            try startList(of: vault, vaultId: vaultId)
             for m in manifests {
-                try upsertManifest(m, of: vault)
+                try insert(m, of: vault)
             }
         }
     }
 
-    public func upsertManifest(_ manifest: ArchiveManifest, of vault: VaultStore) throws {
+    /// Adds a new archive to the list of `vault`. If the list is from another vault, which was at the same path before, this
+    /// starts a new one. `vaultId` is as in `replaceManifests`.
+    public func upsertManifest(_ manifest: ArchiveManifest, of vault: VaultStore, vaultId: String? = nil) throws {
+        try inTransaction {
+            if let vaultId {
+                let key = Self.key(of: vault)
+                // If it's not known where the list is from, it most likely is from this vault.
+                let isFromOther = try hasRow("SELECT 1 FROM vault_ids WHERE vault_path = ? AND vault_id <> ?;", binding: [key, vaultId])
+                if try isFromOther || !hasRow("SELECT 1 FROM vault_manifests WHERE vault_path = ?;", binding: [key]) {
+                    try startList(of: vault, vaultId: vaultId)
+                }
+            }
+            try insert(manifest, of: vault)
+        }
+    }
+
+    /// Makes the list of `vault` an empty one.
+    private func startList(of vault: VaultStore, vaultId: String?) throws {
+        let key = Self.key(of: vault)
+        try run("DELETE FROM vault_manifests WHERE vault_path = ?;", binding: [key])
+        try run("DELETE FROM vault_ids WHERE vault_path = ?;", binding: [key])
+        if let vaultId {
+            try run("INSERT INTO vault_ids (vault_path, vault_id) VALUES (?, ?);", binding: [key, vaultId])
+        }
+    }
+
+    private func insert(_ manifest: ArchiveManifest, of vault: VaultStore) throws {
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         let data = try encoder.encode(manifest)
@@ -183,10 +216,10 @@ public actor CatalogDatabase {
         }
         defer { sqlite3_finalize(stmt) }
 
-        sqlite3_bind_text(stmt, 1, Self.key(of: vault), -1, SQLITE_TRANSIENT)
-        sqlite3_bind_text(stmt, 2, manifest.archiveId, -1, SQLITE_TRANSIENT)
+        try bind(Self.key(of: vault), at: 1, of: stmt)
+        try bind(manifest.archiveId, at: 2, of: stmt)
         sqlite3_bind_double(stmt, 3, manifest.archivedAt.timeIntervalSince1970)
-        sqlite3_bind_text(stmt, 4, jsonStr, -1, SQLITE_TRANSIENT)
+        try bind(jsonStr, at: 4, of: stmt)
 
         guard sqlite3_step(stmt) == SQLITE_DONE else {
             throw CatalogDatabaseError.sqlError(lastError())
@@ -202,18 +235,30 @@ public actor CatalogDatabase {
 
     /// The archives that `vault` had when it was last read, with those archived or deleted since. Empty if it was never read.
     public func fetchManifests(of vault: VaultStore) throws -> [ArchiveManifest] {
-        let sql = "SELECT manifest_json FROM vault_manifests WHERE vault_path = ? ORDER BY archived_at DESC;"
+        try fetchList(of: vault).manifests
+    }
+
+    /// `fetchManifests` with the ID of the vault that they are from. That isn't `vault` if another vault was at the same path
+    /// when the list was saved: see `VaultStore.isAnotherVault`. The ID is nil if it isn't known or if there are no archives.
+    public func fetchList(of vault: VaultStore) throws -> (manifests: [ArchiveManifest], vaultId: String?) {
+        // In one statement, because another process, such as the CLI, may save another list at any time.
+        let sql = """
+        SELECT manifest_json, (SELECT vault_id FROM vault_ids WHERE vault_path = ?1)
+        FROM vault_manifests WHERE vault_path = ?1 ORDER BY archived_at DESC;
+        """
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
             throw CatalogDatabaseError.sqlError(lastError())
         }
         defer { sqlite3_finalize(stmt) }
-        sqlite3_bind_text(stmt, 1, Self.key(of: vault), -1, SQLITE_TRANSIENT)
+        try bind(Self.key(of: vault), at: 1, of: stmt)
 
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         var results: [ArchiveManifest] = []
+        var vaultId: String?
         while sqlite3_step(stmt) == SQLITE_ROW {
+            vaultId = Self.text(at: 1, of: stmt)
             if let cStr = sqlite3_column_text(stmt, 0) {
                 let str = String(cString: cStr)
                 if let data = str.data(using: .utf8),
@@ -222,7 +267,7 @@ public actor CatalogDatabase {
                 }
             }
         }
-        return results
+        return (results, vaultId)
     }
 
     /// Older versions of the app saved a single list, in `archived_manifests`, without its vault. Most likely it's from the
@@ -248,13 +293,23 @@ public actor CatalogDatabase {
     }
 
     private func hasTable(_ name: String) throws -> Bool {
+        try hasRow("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?;", binding: [name])
+    }
+
+    private func hasRow(_ sql: String, binding values: [String]) throws -> Bool {
         var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?;", -1, &stmt, nil) == SQLITE_OK else {
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
             throw CatalogDatabaseError.sqlError(lastError())
         }
         defer { sqlite3_finalize(stmt) }
-        sqlite3_bind_text(stmt, 1, name, -1, SQLITE_TRANSIENT)
-        return sqlite3_step(stmt) == SQLITE_ROW
+        for (index, value) in values.enumerated() {
+            try bind(value, at: Int32(index + 1), of: stmt)
+        }
+        switch sqlite3_step(stmt) {
+        case SQLITE_ROW: return true
+        case SQLITE_DONE: return false
+        default: throw CatalogDatabaseError.sqlError(lastError())
+        }
     }
 
     private func inTransaction(_ body: () throws -> Void) throws {
@@ -276,11 +331,25 @@ public actor CatalogDatabase {
         }
         defer { sqlite3_finalize(stmt) }
         for (index, value) in values.enumerated() {
-            sqlite3_bind_text(stmt, Int32(index + 1), value, -1, SQLITE_TRANSIENT)
+            try bind(value, at: Int32(index + 1), of: stmt)
         }
         guard sqlite3_step(stmt) == SQLITE_DONE else {
             throw CatalogDatabaseError.sqlError(lastError())
         }
+    }
+
+    /// With an explicit length, because SQLite would otherwise cut a name or an ID from the share short at a NUL character.
+    /// Throws if the text is too long for SQLite.
+    private func bind(_ text: String, at index: Int32, of stmt: OpaquePointer?) throws {
+        let length = sqlite3_uint64(text.utf8.count)
+        guard sqlite3_bind_text64(stmt, index, text, length, SQLITE_TRANSIENT, UInt8(SQLITE_UTF8)) == SQLITE_OK else {
+            throw CatalogDatabaseError.sqlError(lastError())
+        }
+    }
+
+    private static func text(at column: Int32, of stmt: OpaquePointer?) -> String? {
+        guard let text = sqlite3_column_text(stmt, column) else { return nil }
+        return String(decoding: UnsafeBufferPointer(start: text, count: Int(sqlite3_column_bytes(stmt, column))), as: UTF8.self)
     }
 
     // MARK: - Transfer Checkpoints
@@ -359,19 +428,15 @@ public actor CatalogDatabase {
         }
         defer { sqlite3_finalize(stmt) }
 
-        // With an explicit length, because SQLite would otherwise cut a name from the share short at a NUL character.
-        func bind(_ text: String, at i: Int32) {
-            sqlite3_bind_text(stmt, i, text, Int32(text.utf8.count), SQLITE_TRANSIENT)
-        }
-        bind(record.id, at: 1)
+        try bind(record.id, at: 1, of: stmt)
         sqlite3_bind_double(stmt, 2, record.timestamp.timeIntervalSince1970)
-        bind(record.action, at: 3)
-        bind(record.modelName, at: 4)
-        bind(record.providerId, at: 5)
+        try bind(record.action, at: 3, of: stmt)
+        try bind(record.modelName, at: 4, of: stmt)
+        try bind(record.providerId, at: 5, of: stmt)
         sqlite3_bind_int64(stmt, 6, record.bytesTransferred)
         sqlite3_bind_int64(stmt, 7, record.bytesReclaimed)
-        bind(record.status, at: 8)
-        bind(record.detail, at: 9)
+        try bind(record.status, at: 8, of: stmt)
+        try bind(record.detail, at: 9, of: stmt)
 
         guard sqlite3_step(stmt) == SQLITE_DONE else {
             throw CatalogDatabaseError.sqlError(lastError())
@@ -392,10 +457,7 @@ public actor CatalogDatabase {
 
         var rows: [AuditRecord] = []
         while sqlite3_step(stmt) == SQLITE_ROW {
-            func col(_ i: Int32) -> String {
-                guard let text = sqlite3_column_text(stmt, i) else { return "" }
-                return String(decoding: UnsafeBufferPointer(start: text, count: Int(sqlite3_column_bytes(stmt, i))), as: UTF8.self)
-            }
+            func col(_ i: Int32) -> String { Self.text(at: i, of: stmt) ?? "" }
             rows.append(AuditRecord(
                 id: col(0),
                 timestamp: Date(timeIntervalSince1970: sqlite3_column_double(stmt, 1)),

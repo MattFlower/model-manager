@@ -76,6 +76,7 @@ struct VaultArchive: Sendable {
 public enum VaultStoreError: Error, LocalizedError {
     case vaultNotMounted(String)
     case vaultNotWritable(String)
+    case vaultReplaced(String)
     case invalidManifest(String)
     case stagingFolderHoldsArchive(folder: String, archiveFolder: String?)
 
@@ -84,6 +85,7 @@ public enum VaultStoreError: Error, LocalizedError {
         switch self {
         case .vaultNotMounted(let path): return "Network share vault is not mounted or accessible: \(MessageText.singleLine(path))"
         case .vaultNotWritable(let path): return "Network share vault is not writable: \(MessageText.singleLine(path))"
+        case .vaultReplaced(let path): return "Another network share was mounted at \(MessageText.singleLine(path)) while it was being read. Scan again to list its archives."
         case .invalidManifest(let msg): return "Invalid archive manifest: \(MessageText.singleLine(msg))"
         case .stagingFolderHoldsArchive(let folder, let archiveFolder):
             let destination = archiveFolder.map(MessageText.singleLine) ?? "its folder in archives"
@@ -172,6 +174,26 @@ public struct VaultStore: Sendable {
         return try decoder.decode(VaultMetadata.self, from: data)
     }
 
+    /// Whether the vault that is here now isn't the one with the ID `vaultId`, such as because another share is mounted at the
+    /// same path. False if that can't be told, such as while the share is offline. Reads a file on the share.
+    public func isAnotherVault(than vaultId: String) -> Bool {
+        do {
+            return try readMetadata().vaultId != vaultId
+        } catch CocoaError.fileReadNoSuchFile {
+            // Without its folder, the vault is most likely offline.
+            return FileManager.default.fileExists(atPath: rootURL.path)
+        } catch {
+            return false
+        }
+    }
+
+    /// Whether `other` has the same path, so that both have the same list in `CatalogDatabase`. Doesn't compare with `==`,
+    /// because that ignores how a path spells its accents, and the share may not. A URL spells most of them in one way, but not
+    /// all.
+    public func hasSamePath(as other: VaultStore) -> Bool {
+        rootURL.path.utf8.elementsEqual(other.rootURL.path.utf8)
+    }
+
     /// Fast index scan over SMB: reads only the small JSON files in `index/` and surfaces corrupt entries.
     public func loadManifestIndex() throws -> VaultIndexLoadResult {
         guard isInitialized || FileManager.default.fileExists(atPath: indexRootURL.path) else {
@@ -201,6 +223,27 @@ public struct VaultStore: Sendable {
         manifests.sort { $0.archivedAt > $1.archivedAt }
         corrupt.sort { $0.fileName < $1.fileName }
         return VaultIndexLoadResult(manifests: manifests, corruptFiles: corrupt)
+    }
+
+    /// `loadManifestIndex` with the ID of the vault that the index is from, or nil if its metadata can't be read. Throws if
+    /// other shares keep being mounted here meanwhile.
+    public func loadManifestIndexWithVaultId() throws -> (index: VaultIndexLoadResult, vaultId: String?) {
+        try loadManifestIndexWithVaultId(afterReadingIndex: {})
+    }
+
+    /// `afterReadingIndex` lets tests change the vault in the middle of this.
+    func loadManifestIndexWithVaultId(afterReadingIndex: () throws -> Void) throws -> (index: VaultIndexLoadResult, vaultId: String?) {
+        func currentId() -> String? { try? readMetadata().vaultId }
+        var vaultId = currentId()
+        for _ in 0..<2 {
+            let index = try loadManifestIndex()
+            try afterReadingIndex()
+            let idAfterwards = currentId()
+            if idAfterwards == vaultId { return (index, vaultId) }
+            guard vaultId != nil, idAfterwards != nil else { return (index, nil) }
+            vaultId = idAfterwards // Another share was mounted here meanwhile, and the index may be from either.
+        }
+        throw VaultStoreError.vaultReplaced(rootURL.path)
     }
 
     /// Loads valid manifests from `index/`. Throws if the vault is missing or not initialized.

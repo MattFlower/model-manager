@@ -738,7 +738,7 @@ public actor TransferEngine {
         do {
             // PHASE 1: Pre-Flight
             emit(phase: .preFlight, message: "Checking mount, space, and file safety")
-            try vault.ensureInitialized()
+            let vaultId = try vault.ensureInitialized().vaultId
 
             let preflight = await preflightArchive(
                 models: [model],
@@ -1142,7 +1142,7 @@ public actor TransferEngine {
             )
 
             try vault.writeManifestAtomically(manifest)
-            try await database.upsertManifest(manifest, of: vault)
+            try await database.upsertManifest(manifest, of: vault, vaultId: vaultId)
 
             vault.retryUnfinishedDeletions()
             // Safely supersede any older archive for the same modelKey now that the new archive is committed (F4)
