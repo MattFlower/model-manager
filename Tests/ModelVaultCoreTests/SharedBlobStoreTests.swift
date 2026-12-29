@@ -1415,6 +1415,31 @@ struct SharedBlobStoreTests {
         }
     }
 
+    @Test("A stored file counts as held if one of its names in the store was replaced by another file during the scan (MM-35)")
+    func storeNameReplacedDuringScan() throws {
+        let fixture = try Fixture(repos: ["A"])
+        defer { fixture.sandbox.cleanup() }
+        let fm = FileManager.default
+        let link = fixture.hub.appendingPathComponent("models--org--A/blobs/\(SyntheticSandbox.sha256Hex(Self.weights))")
+        // `addStoredFile` moves the repo's link, so make another one to the first file.
+        let secondName = try fixture.addStoredFile(usedOnlyBy: "A").file
+        try fixture.addLink("models--org--A/blobs/second-etag", to: "../../blobs/c3/\(Self.xetHash)")
+        try #require(fm.fileExists(atPath: link.path))
+        func isHeld() -> Bool {
+            HuggingFaceSharedBlobStore.StoreHolders(hubURL: fixture.hub)
+                .isHeld([fixture.storeBlob, secondName], outsideRepoAt: fixture.hub.appendingPathComponent("models--org--A"))
+        }
+
+        // The scan read both as names of one file. By now they are two, and the first has a hard link elsewhere.
+        try fm.linkItem(at: fixture.storeBlob, to: fixture.sandbox.homeURL.appendingPathComponent("elsewhere.gguf"))
+        #expect(isHeld())
+
+        try fm.removeItem(at: secondName)
+        try fm.removeItem(at: fixture.sandbox.homeURL.appendingPathComponent("elsewhere.gguf"))
+        try fm.linkItem(at: fixture.storeBlob, to: secondName)
+        #expect(!isHeld())
+    }
+
     @Test("A link in .refs that isn't in a repo keeps the stored file, even if it is a hard link to a repo's own link")
     func linkInRefsOutsideRepos() async throws {
         let fixture = try Fixture(repos: ["Solo"])

@@ -34,19 +34,20 @@ enum HuggingFaceSharedBlobStore {
         lazy var holdersInHub = holders ?? StoreHolders(hubURL: hubURL)
         let filesInFolder = walk.files.indices
         // Two names in the store can be hard links to one file, whose disk space counts once.
-        let blobsByFile = Dictionary(grouping: linksByBlob.keys) { PathHelpers.hardLinkID(ofFileAt: $0) ?? $0.path }
-        for blobURLs in blobsByFile.values {
-            let attrs = PathHelpers.fileAttributes(at: blobURLs[0])
-            let hardLinkID = PathHelpers.hardLinkID(ofFileAt: blobURLs[0])
+        let blobs = linksByBlob.map { blobURL, links in
+            (url: blobURL, links: links, attrs: PathHelpers.fileAttributes(at: blobURL), hardLinkID: PathHelpers.hardLinkID(ofFileAt: blobURL))
+        }
+        for names in Dictionary(grouping: blobs, by: { $0.hardLinkID ?? $0.url.path }).values {
+            let (attrs, hardLinkID) = (names[0].attrs, names[0].hardLinkID)
             // The repo folder can also hold hard links to the stored file, such as when `replaceStoreLinks` could replace
             // only some of the links. They are names of the same file, so its disk space is counted for the links below.
             let hardLinks = hardLinkID == nil ? [] : filesInFolder.filter { walk.files[$0].hardLinkID == hardLinkID }
-            let isShared = holdersInHub.isHeld(blobURLs, outsideRepoAt: repoURL)
+            let isShared = holdersInHub.isHeld(names.map(\.url), outsideRepoAt: repoURL)
             for index in hardLinks {
                 walk.allocatedBytes -= walk.files[index].allocatedBytes
                 walk.files[index] = walk.files[index].hardLink(hardLinkID, allocatedBytes: 0, isShared: isShared)
             }
-            let links = blobURLs.flatMap { blobURL in (linksByBlob[blobURL] ?? []).map { (blobURL, $0) } }
+            let links = names.flatMap { name in name.links.map { (name.url, $0) } }
             for (index, (blobURL, link)) in links.enumerated() {
                 walk.files.append(ModelFileRecord(
                     relativePath: link.linkPath,
@@ -312,12 +313,16 @@ enum HuggingFaceSharedBlobStore {
             let hasHardLinks = blobURLs.contains { PathHelpers.hardLinkID(ofFileAt: $0) != nil }
             let namesInRepo = hasHardLinks ? PathHelpers.hardLinkNames(in: repoURL) : [:]
             guard let repo = try? fileStatus(repoURL.path, followLinks: false) else { return true }
-            return blobURLs.contains { blobURL in
+            var files: Set<FileIdentity> = []
+            for blobURL in blobURLs {
                 // Each name has its own `.refs`, which may list other repos.
                 guard let users = users(of: blobURL), let file = try? fileStatus(blobURL.path, followLinks: false),
-                      Int(file.st_nlink) - blobURLs.count <= namesInRepo[FileIdentity(file)]?.count ?? 0 else { return true }
-                return users.contains { $0 != FileIdentity(repo) } || !items(linkingTo: blobURL, throughRepoAt: repoURL).isEmpty
+                      Int(file.st_nlink) - blobURLs.count <= namesInRepo[FileIdentity(file)]?.count ?? 0,
+                      users.allSatisfy({ $0 == FileIdentity(repo) }),
+                      items(linkingTo: blobURL, throughRepoAt: repoURL).isEmpty else { return true }
+                files.insert(FileIdentity(file))
             }
+            return files.count != 1 // A name may have been replaced since the scan read it.
         }
 
         /// The other items in the hub that link to a hard link to this file in this repo. While there are any, cleanup of the
