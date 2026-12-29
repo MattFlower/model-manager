@@ -163,7 +163,13 @@ struct OllamaSharedBlobsFolderTests {
         try Data("{".utf8).write(to: fixture.otherManifest)
 
         let kept = fixture.bytes(fixture.sharedBlob, fixture.unsharedBlob)
-        #expect(try find("llama3:8b", in: await fixture.scan()).sharedBytes == kept)
+        let now = await fixture.scan()
+        #expect(try find("llama3:8b", in: now).sharedBytes == kept)
+        #expect(ProviderRegistry.computeBatchReclaimableBytes(
+            selected: now.models, sharedBlobRefCounts: now.sharedBlobRefCounts
+        ) == (removed.allocatedBytes - kept, kept))
+        #expect(now.warnings.count == 1)
+        #expect(now.warnings.first?.detail.contains("other-ollama/" + Fixture.manifests + "/llama3-coder/8b") == true)
         let report = await fixture.preview([removed])
         #expect(report.sharedLocalBytesRetained == kept)
         #expect(report.reclaimableLocalBytes == removed.allocatedBytes - kept)

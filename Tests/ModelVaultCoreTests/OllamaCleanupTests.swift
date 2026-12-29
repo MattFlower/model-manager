@@ -2,7 +2,8 @@ import Foundation
 import Testing
 @testable import ModelVaultCore
 
-/// Removing an Ollama model when it can't be told which files the other models use (MM-41).
+/// Removing an Ollama model when it can't be told which files the other models use (MM-41), and the sizes that scans show then
+/// (MM-45).
 @Suite("Ollama Cleanup With Unreadable Manifests")
 struct OllamaCleanupTests {
     /// Two models that share a file. `other` is the one whose manifest gets damaged.
@@ -46,6 +47,8 @@ struct OllamaCleanupTests {
         func options(cleanupMode: LocalCleanupMode = .deleteImmediatelyAfterVerify) -> TransferOptions {
             TransferOptions(cleanupMode: cleanupMode, nasSafetyBufferBytes: 1024 * 1024)
         }
+
+        func scan() async -> ScanResult { await ProviderRegistry().scanAll(env: sandbox.environment()) }
 
         func preview(_ models: [LocalModel]) async -> PreFlightReport {
             await engine.preflightArchive(models: models, options: options(), checkProcesses: false)
@@ -236,6 +239,13 @@ struct OllamaCleanupTests {
         let counts = try OllamaProvider.liveLocalBlobRefCounts(in: fixture.root.path)
         #expect(counts[fixture.sharedBlob.lastPathComponent] == 2)
         #expect(counts[fixture.unsharedBlob.lastPathComponent] == 1)
+        // Scans count it too, even if they don't list the model.
+        let scan = await fixture.scan()
+        #expect(scan.warnings.isEmpty)
+        let removed = try #require(scan.models.first { $0.id == fixture.removed.id })
+        let sharedBytes = PathHelpers.fileAttributes(at: fixture.sharedBlob).allocated
+        #expect(removed.sharedBytes == sharedBytes)
+        #expect(batch([removed], in: scan) == (removed.allocatedBytes - sharedBytes, sharedBytes))
         _ = try await fixture.engine.archive(model: fixture.removed, options: fixture.options())
         #expect(fixture.exists(fixture.sharedBlob))
         #expect(!fixture.exists(fixture.unsharedBlob))
@@ -262,6 +272,14 @@ struct OllamaCleanupTests {
         #expect(report.sharedLocalBytesRetained == kept)
         #expect(report.reclaimableLocalBytes == all - kept)
         #expect(report.warnings.filter { $0.title == "Ollama files will stay on Mac" }.count == 1)
+
+        let scan = await ProviderRegistry().scanAll(env: environment)
+        try #require(scan.models.count == 3)
+        #expect(scan.warnings.count == 1)
+        for model in scan.models where model.rootPath == second.path {
+            #expect(model.reclaimableBytes == models.first { $0.id == model.id }?.reclaimableBytes)
+        }
+        #expect(batch(scan.models, in: scan).remainingSharedBytes == fixture.blobBytes)
     }
 
     @Test("Counting the users of Ollama files fails if there is no manifests folder to read")
@@ -269,5 +287,64 @@ struct OllamaCleanupTests {
         let sandbox = try SyntheticSandbox()
         defer { sandbox.cleanup() }
         #expect(throws: (any Error).self) { try OllamaProvider.liveLocalBlobRefCounts(in: sandbox.homeURL.path) }
+    }
+
+    // MARK: - Sizes in scans (MM-45)
+
+    private func batch(_ models: [LocalModel], in scan: ScanResult) -> (reclaimableBytes: Int64, remainingSharedBytes: Int64) {
+        ProviderRegistry.computeBatchReclaimableBytes(selected: models, sharedBlobRefCounts: scan.sharedBlobRefCounts)
+    }
+
+    @Test("If a manifest can't be read, a scan counts no file of the other Ollama models as reclaimable, and says why",
+          arguments: Damage.allCases)
+    func scanWithUnreadableManifest(damage: Damage) async throws {
+        let fixture = try await Fixture()
+        defer { fixture.sandbox.cleanup() }
+        let blobBytes = fixture.blobBytes
+        let manifestBytes = fixture.removed.allocatedBytes - blobBytes
+        let repair = try damage.apply(to: fixture.otherManifest)
+
+        let scan = await fixture.scan()
+        #expect(scan.models.map(\.id) == [fixture.removed.id])
+        let model = try #require(scan.models.first)
+        #expect(model.reclaimableBytes == manifestBytes)
+        #expect(model.sharedBytes == blobBytes)
+        #expect(batch([model], in: scan) == (manifestBytes, blobBytes))
+        #expect(await fixture.preview([model]).reclaimableLocalBytes == manifestBytes)
+        #expect(scan.totalLocalAllocatedBytes == model.allocatedBytes)
+        #expect(scan.warnings.count == 1)
+        #expect(scan.warnings.first?.detail.contains("manifests/registry.ollama.ai/library/llama3-coder") == true)
+
+        try repair()
+        let repaired = await fixture.scan()
+        #expect(repaired.warnings.isEmpty)
+        #expect(repaired.models.first { $0.id == model.id }?.reclaimableBytes == fixture.removed.reclaimableBytes)
+        #expect(fixture.removed.reclaimableBytes > manifestBytes)
+        #expect(batch(repaired.models, in: repaired) == (repaired.totalLocalAllocatedBytes, 0))
+    }
+
+    @Test("A scan says so if the only Ollama manifest can't be read, although it lists no model")
+    func onlyManifestIsUnreadable() async throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        let manifest = try sandbox.writeFile(".ollama/models/manifests/registry.ollama.ai/library/llama3/8b", data: Data())
+        let scan = await ProviderRegistry().scanAll(env: sandbox.environment())
+        #expect(scan.models.isEmpty)
+        #expect(scan.warnings.count == 1)
+        #expect(scan.warnings.first?.detail.contains(manifest.path) == true)
+    }
+
+    @Test("An Ollama folder without models isn't reported as unreadable", arguments: [nil, "manifests", "manifests-v2"])
+    func noModels(folder: String?) async throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        let root = sandbox.homeURL.appendingPathComponent(".ollama/models")
+        try FileManager.default.createDirectory(
+            at: folder.map(root.appendingPathComponent) ?? root, withIntermediateDirectories: true
+        )
+        let scan = await ProviderRegistry().scanAll(env: sandbox.environment())
+        #expect(scan.roots.contains { $0.providerId == .ollama })
+        #expect(scan.models.isEmpty)
+        #expect(scan.warnings.isEmpty)
     }
 }

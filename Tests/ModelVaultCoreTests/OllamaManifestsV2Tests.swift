@@ -290,9 +290,27 @@ struct OllamaManifestsV2Tests {
 
         let report = await fixture.engine.preflightArchive(models: [pulled], options: fixture.options(), checkProcesses: false)
         #expect(report.warnings.contains { $0.detail.contains("manifests-v2/ollama.com/library/derived/latest") })
+        let scan = await fixture.scan()
+        #expect(scan.warnings.contains { $0.detail.contains("manifests-v2/ollama.com/library/derived/latest") })
+        #expect(scan.models.map(\.id) == [pulled.id])
+        #expect(scan.models.first?.reclaimableBytes == report.reclaimableLocalBytes)
         _ = try await fixture.engine.archive(model: pulled, options: fixture.options())
         #expect(!fixture.hasEntry(Fixture.pulled, in: .legacy) && !fixture.hasEntry(Fixture.pulled, in: .v2))
         #expect(fixture.store.blobs == before)
+    }
+
+    @Test("If one of a model's two manifests can't be read, a scan lists the model but counts none of its files as reclaimable (MM-45)")
+    func oneOfTwoManifestsIsUnreadable() async throws {
+        let fixture = try Fixture()
+        defer { fixture.sandbox.cleanup() }
+        try Data().write(to: fixture.store.entry(Fixture.pulled, in: .legacy))
+        let scan = await fixture.scan()
+        #expect(scan.models.map(\.displayName).sorted() == ["all-minilm:latest", "derived:latest"])
+        #expect(scan.models.allSatisfy { $0.allocatedBytes > 0 && $0.reclaimableBytes == 0 })
+        #expect(ProviderRegistry.computeBatchReclaimableBytes(
+            selected: scan.models, sharedBlobRefCounts: scan.sharedBlobRefCounts
+        ) == (0, scan.totalLocalAllocatedBytes))
+        #expect(scan.warnings.count == 1)
     }
 
     @Test("A link to a manifest that is gone doesn't keep the files of other models")
@@ -303,6 +321,7 @@ struct OllamaManifestsV2Tests {
         let gone = "sha256-" + String(repeating: "0", count: 64)
         try fixture.store.link("library/gone/latest", to: gone)
         #expect(await fixture.names() == ["all-minilm:latest", "derived:latest"])
+        #expect(await fixture.scan().warnings.isEmpty)
         let pulled = try await fixture.model("all-minilm:latest")
         let report = await fixture.engine.preflightArchive(models: [pulled], options: fixture.options(), checkProcesses: false)
         #expect(!report.warnings.contains { $0.title == "Ollama files will stay on Mac" })

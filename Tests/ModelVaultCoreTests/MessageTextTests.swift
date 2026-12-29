@@ -45,6 +45,31 @@ struct MessageTextTests {
         #expect(report.dryRunOperations.first?.destination?.hasSuffix("/.omlx/models/\(Self.name)") == true)
     }
 
+    /// Finds one folder, which can't be scanned.
+    private struct FailingProvider: ModelProvider {
+        let id: ProviderID = .omlx
+        let displayName = "Failing"
+        let runningProcessNames: [String] = []
+
+        func discoverRoots(env: ProviderEnvironment) async -> [DiscoveredRoot] {
+            [DiscoveredRoot(providerId: id, path: "/models/\(name)", label: "Custom (\(name))", source: "test")]
+        }
+        func detectInstallStatus(env: ProviderEnvironment) async -> AppInstallStatus { .unknown }
+        func scan(root: DiscoveredRoot, env: ProviderEnvironment, installStatus: AppInstallStatus) async throws -> [LocalModel] {
+            throw NSError(domain: "Test", code: 1, userInfo: [NSLocalizedDescriptionKey: "“\(name)” couldn’t be opened."])
+        }
+    }
+
+    @Test("The warning that a folder can't be scanned is on one line")
+    func unreadableFolderIsOnOneLine() async throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        let scan = await ProviderRegistry(providers: [FailingProvider()]).scanAll(env: sandbox.environment())
+        #expect(scan.warnings.map(\.text) == [
+            "Could not scan Custom (\(Self.shownName)). /models/\(Self.shownName): “\(Self.shownName)” couldn’t be opened."
+        ])
+    }
+
     @Test("Invisible characters in a name are shown, so that it doesn't look like another name", arguments: [
         (name: "model\u{34F}A", shown: #"model\u{034F}A"#), // An accent to Unicode
         ("model\u{200B}A", #"model\u{200B}A"#), // A format character

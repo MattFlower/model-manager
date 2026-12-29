@@ -13,23 +13,14 @@ struct ContentView: View {
         } detail: {
             VStack(spacing: 0) {
                 if let banner = state.bannerMessage {
-                    HStack(spacing: 8) {
-                        Image(systemName: "info.circle.fill")
-                            .foregroundStyle(.blue)
-                        Text(banner)
-                            .font(.callout)
-                        Spacer()
-                        Button {
-                            state.bannerMessage = nil
-                        } label: {
-                            Image(systemName: "xmark")
-                                .font(.caption)
-                        }
-                        .buttonStyle(.plain)
+                    messageBanner(banner, systemImage: "info.circle.fill", color: .blue) { state.bannerMessage = nil }
+                    Divider()
+                }
+
+                if let warning = state.scanWarningMessage {
+                    messageBanner(warning, systemImage: "exclamationmark.triangle.fill", color: .orange) {
+                        state.scanWarningMessage = nil
                     }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 8)
-                    .background(.blue.opacity(0.1))
                     Divider()
                 }
 
@@ -288,6 +279,24 @@ struct ContentView: View {
         }
         .padding(12)
         .background(.background.opacity(0.6))
+    }
+
+    private func messageBanner(_ text: String, systemImage: String, color: Color, onClose: @escaping () -> Void) -> some View {
+        HStack(spacing: 8) {
+            Image(systemName: systemImage)
+                .foregroundStyle(color)
+            Text(text)
+                .font(.callout)
+            Spacer()
+            Button(action: onClose) {
+                Image(systemName: "xmark")
+                    .font(.caption)
+            }
+            .buttonStyle(.plain)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background(color.opacity(0.1))
     }
 
     private func activeTransferBanner(_ progress: TransferProgress) -> some View {
