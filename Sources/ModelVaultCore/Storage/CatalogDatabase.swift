@@ -108,16 +108,13 @@ public actor CatalogDatabase {
 
     private static func createTables(_ db: OpaquePointer?) throws {
         let schema = """
-        CREATE TABLE IF NOT EXISTS archived_manifests (
-            archive_id TEXT PRIMARY KEY,
-            model_key TEXT NOT NULL,
-            provider_id TEXT NOT NULL,
-            display_name TEXT NOT NULL,
+        CREATE TABLE IF NOT EXISTS vault_manifests (
+            vault_path TEXT NOT NULL,
+            archive_id TEXT NOT NULL,
             archived_at REAL NOT NULL,
-            total_bytes INTEGER NOT NULL,
-            manifest_json TEXT NOT NULL
+            manifest_json TEXT NOT NULL,
+            PRIMARY KEY (vault_path, archive_id)
         );
-        CREATE INDEX IF NOT EXISTS idx_archived_model_key ON archived_manifests(model_key);
 
         CREATE TABLE IF NOT EXISTS transfer_checkpoints (
             job_id TEXT NOT NULL,
@@ -156,34 +153,29 @@ public actor CatalogDatabase {
 
     // MARK: - Archived Manifest Mirror
 
-    public func replaceAllManifests(_ manifests: [ArchiveManifest]) throws {
-        try Self.exec(db, sql: "BEGIN IMMEDIATE TRANSACTION;")
-        do {
-            try Self.exec(db, sql: "DELETE FROM archived_manifests;")
+    // Each vault has its own list, so that one vault's archives are never shown for another. A copy of a vault has archives
+    // with the same IDs.
+
+    /// Saves what a read of `vault` found. A list that an older version saved is obsolete then: see `adoptListWithoutVault`.
+    public func replaceManifests(_ manifests: [ArchiveManifest], of vault: VaultStore) throws {
+        try inTransaction {
+            try Self.exec(db, sql: "DROP TABLE IF EXISTS archived_manifests;")
+            try run("DELETE FROM vault_manifests WHERE vault_path = ?;", binding: [Self.key(of: vault)])
             for m in manifests {
-                try upsertManifestUnwrapped(m)
+                try upsertManifest(m, of: vault)
             }
-            try Self.exec(db, sql: "COMMIT;")
-        } catch {
-            try? Self.exec(db, sql: "ROLLBACK;")
-            throw error
         }
     }
 
-    public func upsertManifest(_ manifest: ArchiveManifest) throws {
-        try upsertManifestUnwrapped(manifest)
-    }
-
-    private func upsertManifestUnwrapped(_ manifest: ArchiveManifest) throws {
+    public func upsertManifest(_ manifest: ArchiveManifest, of vault: VaultStore) throws {
         let encoder = JSONEncoder()
         encoder.dateEncodingStrategy = .iso8601
         let data = try encoder.encode(manifest)
         let jsonStr = String(data: data, encoding: .utf8) ?? "{}"
 
         let sql = """
-        INSERT OR REPLACE INTO archived_manifests
-            (archive_id, model_key, provider_id, display_name, archived_at, total_bytes, manifest_json)
-        VALUES (?, ?, ?, ?, ?, ?, ?);
+        INSERT OR REPLACE INTO vault_manifests (vault_path, archive_id, archived_at, manifest_json)
+        VALUES (?, ?, ?, ?);
         """
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
@@ -191,39 +183,32 @@ public actor CatalogDatabase {
         }
         defer { sqlite3_finalize(stmt) }
 
-        sqlite3_bind_text(stmt, 1, manifest.archiveId, -1, SQLITE_TRANSIENT)
-        sqlite3_bind_text(stmt, 2, manifest.modelKey, -1, SQLITE_TRANSIENT)
-        sqlite3_bind_text(stmt, 3, manifest.providerId.rawValue, -1, SQLITE_TRANSIENT)
-        sqlite3_bind_text(stmt, 4, manifest.displayName, -1, SQLITE_TRANSIENT)
-        sqlite3_bind_double(stmt, 5, manifest.archivedAt.timeIntervalSince1970)
-        sqlite3_bind_int64(stmt, 6, manifest.totalBytes)
-        sqlite3_bind_text(stmt, 7, jsonStr, -1, SQLITE_TRANSIENT)
+        sqlite3_bind_text(stmt, 1, Self.key(of: vault), -1, SQLITE_TRANSIENT)
+        sqlite3_bind_text(stmt, 2, manifest.archiveId, -1, SQLITE_TRANSIENT)
+        sqlite3_bind_double(stmt, 3, manifest.archivedAt.timeIntervalSince1970)
+        sqlite3_bind_text(stmt, 4, jsonStr, -1, SQLITE_TRANSIENT)
 
         guard sqlite3_step(stmt) == SQLITE_DONE else {
             throw CatalogDatabaseError.sqlError(lastError())
         }
     }
 
-    public func deleteManifest(archiveId: String) throws {
-        let sql = "DELETE FROM archived_manifests WHERE archive_id = ?;"
-        var stmt: OpaquePointer?
-        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
-            throw CatalogDatabaseError.sqlError(lastError())
-        }
-        defer { sqlite3_finalize(stmt) }
-        sqlite3_bind_text(stmt, 1, archiveId, -1, SQLITE_TRANSIENT)
-        guard sqlite3_step(stmt) == SQLITE_DONE else {
-            throw CatalogDatabaseError.sqlError(lastError())
-        }
+    public func deleteManifest(archiveId: String, of vault: VaultStore) throws {
+        try run(
+            "DELETE FROM vault_manifests WHERE vault_path = ? AND archive_id = ?;",
+            binding: [Self.key(of: vault), archiveId]
+        )
     }
 
-    public func fetchAllManifests() throws -> [ArchiveManifest] {
-        let sql = "SELECT manifest_json FROM archived_manifests ORDER BY archived_at DESC;"
+    /// The archives that `vault` had when it was last read, with those archived or deleted since. Empty if it was never read.
+    public func fetchManifests(of vault: VaultStore) throws -> [ArchiveManifest] {
+        let sql = "SELECT manifest_json FROM vault_manifests WHERE vault_path = ? ORDER BY archived_at DESC;"
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
             throw CatalogDatabaseError.sqlError(lastError())
         }
         defer { sqlite3_finalize(stmt) }
+        sqlite3_bind_text(stmt, 1, Self.key(of: vault), -1, SQLITE_TRANSIENT)
 
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
@@ -238,6 +223,64 @@ public actor CatalogDatabase {
             }
         }
         return results
+    }
+
+    /// Older versions of the app saved a single list, in `archived_manifests`, without its vault. Most likely it's from the
+    /// vault that is configured when this version first runs, so this makes it the list of `vault`. Not if `vault` has a list
+    /// or any vault was read since, because then it's obsolete. Deletes the old list, so that it can't become the list of a
+    /// vault that is chosen later.
+    public func adoptListWithoutVault(for vault: VaultStore?) throws {
+        try inTransaction {
+            guard try hasTable("archived_manifests") else { return }
+            if let vault {
+                try run("""
+                    INSERT OR IGNORE INTO vault_manifests (vault_path, archive_id, archived_at, manifest_json)
+                    SELECT ?1, archive_id, archived_at, manifest_json FROM archived_manifests
+                    WHERE NOT EXISTS (SELECT 1 FROM vault_manifests WHERE vault_path = ?1);
+                    """, binding: [Self.key(of: vault)])
+            }
+            try Self.exec(db, sql: "DROP TABLE archived_manifests;")
+        }
+    }
+
+    private static func key(of vault: VaultStore) -> String {
+        vault.rootURL.path
+    }
+
+    private func hasTable(_ name: String) throws -> Bool {
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?;", -1, &stmt, nil) == SQLITE_OK else {
+            throw CatalogDatabaseError.sqlError(lastError())
+        }
+        defer { sqlite3_finalize(stmt) }
+        sqlite3_bind_text(stmt, 1, name, -1, SQLITE_TRANSIENT)
+        return sqlite3_step(stmt) == SQLITE_ROW
+    }
+
+    private func inTransaction(_ body: () throws -> Void) throws {
+        try Self.exec(db, sql: "BEGIN IMMEDIATE TRANSACTION;")
+        do {
+            try body()
+            try Self.exec(db, sql: "COMMIT;")
+        } catch {
+            try? Self.exec(db, sql: "ROLLBACK;")
+            throw error
+        }
+    }
+
+    /// Runs a statement that returns no rows.
+    private func run(_ sql: String, binding values: [String]) throws {
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            throw CatalogDatabaseError.sqlError(lastError())
+        }
+        defer { sqlite3_finalize(stmt) }
+        for (index, value) in values.enumerated() {
+            sqlite3_bind_text(stmt, Int32(index + 1), value, -1, SQLITE_TRANSIENT)
+        }
+        guard sqlite3_step(stmt) == SQLITE_DONE else {
+            throw CatalogDatabaseError.sqlError(lastError())
+        }
     }
 
     // MARK: - Transfer Checkpoints

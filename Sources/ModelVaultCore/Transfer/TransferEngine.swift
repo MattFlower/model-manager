@@ -1129,7 +1129,7 @@ public actor TransferEngine {
             )
 
             try vault.writeManifestAtomically(manifest)
-            try await database.upsertManifest(manifest)
+            try await database.upsertManifest(manifest, of: vault)
 
             vault.retryUnfinishedDeletions()
             // Safely supersede any older archive for the same modelKey now that the new archive is committed (F4)
@@ -1851,7 +1851,7 @@ public actor TransferEngine {
         if let linkNote {
             await onWarning?("The archive of \(MessageText.singleLine(manifest.displayName)) was deleted. \(linkNote).")
         }
-        try await database.deleteManifest(archiveId: manifest.archiveId)
+        try await database.deleteManifest(archiveId: manifest.archiveId, of: vault)
         if let leftover {
             throw TransferError.archivePartlyDeleted(
                 model: manifest.displayName,

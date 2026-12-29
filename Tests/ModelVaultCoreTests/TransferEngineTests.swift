@@ -48,7 +48,7 @@ struct TransferEngineTests {
         #expect(scrub.verifiedFileCount == 3)
 
         // Verify offline catalog mirror contains the manifest
-        let cached = try await db.fetchAllManifests()
+        let cached = try await db.fetchManifests(of: vault)
         #expect(cached.count == 1)
         #expect(cached[0].archiveId == manifest.archiveId)
 
@@ -168,9 +168,9 @@ struct TransferEngineTests {
         let saved = try await engine.archive(model: models[1], options: options)
         let older = try withStoredKey("stray:\(saved.originalRoot):\(saved.originalRelativePath)", saved)
         try vault.writeManifestAtomically(older)
-        try await database.upsertManifest(older)
+        try await database.upsertManifest(older, of: vault)
         #expect(try vault.loadAllManifests().map(\.modelKey) == [models[1].id])
-        #expect(try await database.fetchAllManifests().map(\.modelKey) == [models[1].id])
+        #expect(try await database.fetchManifests(of: vault).map(\.modelKey) == [models[1].id])
 
         // Its old key is the first model's ID.
         #expect(await engine.preflightArchive(models: [models[0]], options: options, checkProcesses: false).warnings.isEmpty)
@@ -448,7 +448,7 @@ struct TransferEngineTests {
         #expect(archives.exists(archives.sharedBlob))
         #expect(!archives.exists(vault.archiveDirectoryURL(for: archives.deleted)))
         #expect(!archives.exists(vault.indexFileURL(for: archives.deleted.archiveId)))
-        #expect(try await archives.database.fetchAllManifests().map(\.archiveId) == [archives.kept.archiveId])
+        #expect(try await archives.database.fetchManifests(of: archives.vault).map(\.archiveId) == [archives.kept.archiveId])
 
         // Files that no archive needs are deleted too, unless the app can't tell. It then says so.
         let canCount = damage != .entryIsUnreadable && damage != .indexAndMetadataAreLost
@@ -658,7 +658,7 @@ struct TransferEngineTests {
         try fm.moveItem(at: archives.vault.rootURL, to: unmounted)
 
         await #expect(throws: VaultStoreError.self) { try await archives.engine.deleteArchive(manifest: archives.deleted) }
-        #expect(try await archives.database.fetchAllManifests().count == 2)
+        #expect(try await archives.database.fetchManifests(of: archives.vault).count == 2)
 
         try fm.moveItem(at: unmounted, to: archives.vault.rootURL)
         try await archives.engine.deleteArchive(manifest: archives.deleted)
@@ -685,7 +685,7 @@ struct TransferEngineTests {
         try await archives.engine.deleteArchive(manifest: manifest)
         #expect(!archives.exists(archives.vault.archivesRootURL))
         #expect(archives.exists(archives.sharedBlob))
-        #expect(try await archives.database.fetchAllManifests().map(\.archiveId) == [archives.kept.archiveId])
+        #expect(try await archives.database.fetchManifests(of: archives.vault).map(\.archiveId) == [archives.kept.archiveId])
     }
 
     /// Runs `action` before an archive folder is moved into `.staging/` or back, and `beforeDeleteLink` before the broken link
@@ -937,7 +937,7 @@ struct TransferEngineTests {
 
         // It isn't offered as an archive any more, and the files in `ollama-blobs/` that only it used are gone.
         #expect(try vault.loadAllManifests().map(\.archiveId) == [archives.kept.archiveId])
-        #expect(try await archives.database.fetchAllManifests().map(\.archiveId) == [archives.kept.archiveId])
+        #expect(try await archives.database.fetchManifests(of: archives.vault).map(\.archiveId) == [archives.kept.archiveId])
         #expect(!archives.exists(archives.unsharedBlob))
         #expect(archives.exists(archives.sharedBlob))
 
@@ -1159,7 +1159,7 @@ struct TransferEngineTests {
         #expect(try FileManager.default.contentsOfDirectory(atPath: link.deletingLastPathComponent().path).count == 1)
         #expect(archives.exists(moved.appendingPathComponent("archive-manifest.json")))
         #expect(try vault.loadAllManifests().map(\.archiveId) == [archives.kept.archiveId])
-        #expect(try await archives.database.fetchAllManifests().map(\.archiveId) == [archives.kept.archiveId])
+        #expect(try await archives.database.fetchManifests(of: archives.vault).map(\.archiveId) == [archives.kept.archiveId])
         #expect(vault.listStaleStagingEntries().isEmpty)
         // The other archives can be read again, so files that only this one used are deleted.
         #expect(!archives.exists(archives.unsharedBlob))
@@ -1219,7 +1219,7 @@ struct TransferEngineTests {
         defer { sqlite3_close(db) }
         try #require(sqlite3_open(archives.sandbox.dbURL.path, &db) == SQLITE_OK)
         try #require(sqlite3_exec(db, """
-            CREATE TRIGGER refuse_delete BEFORE DELETE ON archived_manifests BEGIN SELECT RAISE(ABORT, 'refused'); END
+            CREATE TRIGGER refuse_delete BEFORE DELETE ON vault_manifests BEGIN SELECT RAISE(ABORT, 'refused'); END
             """, nil, nil, nil) == SQLITE_OK)
         let warnings = Warnings()
 
@@ -1361,7 +1361,7 @@ struct TransferEngineTests {
             #expect(text.contains("hidden as archives/ollama/\(hidden),"))
         }
         // The archive is still gone, and the hidden link doesn't keep the app from reading the other one.
-        #expect(try await archives.database.fetchAllManifests().map(\.archiveId) == [archives.kept.archiveId])
+        #expect(try await archives.database.fetchManifests(of: archives.vault).map(\.archiveId) == [archives.kept.archiveId])
         #expect(try archives.vault.loadAllManifests().map(\.archiveId) == [archives.kept.archiveId])
         #expect(archives.exists(archives.unsharedBlob) == (obstacle == .shareIsDisconnected))
         #expect(archives.exists(archives.sharedBlob))
@@ -1403,7 +1403,7 @@ struct TransferEngineTests {
         #expect(try fm.contentsOfDirectory(atPath: link.deletingLastPathComponent().path).count == 2)
         #expect(await warnings.messages.isEmpty)
         #expect(try archives.vault.loadAllManifests().count == 2)
-        #expect(try await archives.database.fetchAllManifests().count == 2)
+        #expect(try await archives.database.fetchManifests(of: archives.vault).count == 2)
         #expect(archives.exists(archives.unsharedBlob))
 
         // The archive works again once the disk is back.

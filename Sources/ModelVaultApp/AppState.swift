@@ -72,7 +72,7 @@ public final class AppState {
     /// Shared files of `scanResult` that cleanup may keep, mostly for one of `knownArchives`, so they don't count as
     /// reclaimable.
     private var neededByArchives = SharedFilesNeededByArchives.none
-    /// True while the vault is being read. Its archives may have changed, so until then no shared Hugging Face file counts
+    /// True while the vault, or what was saved of it, is being read. Its archives may have changed, so until then no shared Hugging Face file counts
     /// as reclaimable.
     public private(set) var isCheckingArchives = false
     @ObservationIgnored private var vaultSyncCount = 0
@@ -335,13 +335,36 @@ public final class AppState {
 
     public func loadOfflineCache() async {
         guard let db = database else { return }
-        if let manifests = try? await db.fetchAllManifests() {
-            archivedManifests = manifests
-            knownArchives = KnownArchives(manifests: manifests)
-        }
+        try? await db.adoptListWithoutVault(for: configuredVault)
+        await loadSavedArchives()
         if let audits = try? await db.fetchAuditLog(limit: 200) {
             auditRecords = audits
         }
+    }
+
+    private var configuredVault: VaultStore? {
+        guard let vaultPath = config.vaultPath, !vaultPath.isEmpty else { return nil }
+        return VaultStore(rootPath: vaultPath)
+    }
+
+    /// Lists the archives that the configured vault had when it was last read, for until it's read again. Call
+    /// `syncVaultIndex` after this, because a sync that is already running then ignores what it finds.
+    private func loadSavedArchives() async {
+        let vaultPath = config.vaultPath
+        // Until it's known what these archives need, as in a sync.
+        vaultSyncCount += 1
+        let thisSync = vaultSyncCount
+        isCheckingArchives = true
+        defer { if thisSync == vaultSyncCount { isCheckingArchives = false } }
+
+        guard let db = database, let vault = configuredVault, let manifests = try? await db.fetchManifests(of: vault),
+              config.vaultPath == vaultPath else { return }
+        let known = KnownArchives(manifests: manifests)
+        archivedManifests = manifests
+        knownArchives = known
+        let needed = await sharedFilesNeeded(of: scanResult?.models ?? [], by: known)
+        guard config.vaultPath == vaultPath, thisSync == vaultSyncCount else { return }
+        neededByArchives = needed
     }
 
     public func refreshAll(includeStrayScanIn: [String] = []) async {
@@ -387,11 +410,13 @@ public final class AppState {
         let stagingResult = await Task.detached(priority: .utility) {
             store.listStaleStagingEntries()
         }.value
+        guard config.vaultPath == vaultPath else { return } // Another vault was chosen, and this isn't in it.
         staleStagingEntries = stagingResult
 
         let indexResult = await Task.detached(priority: .utility) {
             Result { try store.loadManifestIndex() }
         }.value
+        guard config.vaultPath == vaultPath else { return }
         do {
             let index = try indexResult.get()
             archivedManifests = index.manifests
@@ -399,7 +424,7 @@ public final class AppState {
                 bannerMessage = "Warning: \(index.corruptFiles.count) unreadable archive index file(s) on share."
             }
             if let db = database {
-                try? await db.replaceAllManifests(index.manifests)
+                try? await db.replaceManifests(index.manifests, of: store)
             }
         } catch VaultStoreError.vaultNotMounted {
             archivedManifests = []
@@ -454,7 +479,9 @@ public final class AppState {
         } else {
             targetPath = url.appendingPathComponent("ModelVault").path
         }
-        if config.vaultPath != targetPath { // What the other vault's archives need doesn't matter for this one.
+        let isOtherVault = config.vaultPath != targetPath
+        if isOtherVault { // The other vault's archives aren't in this one, and what they need doesn't matter for it.
+            archivedManifests = []
             knownArchives = .none
             neededByArchives = neededByArchives.withoutArchives
             isCheckingArchives = false
@@ -469,7 +496,10 @@ public final class AppState {
         } catch {
             errorAlertMessage = MessageText.message(of: error)
         }
-        Task { await syncVaultIndex() }
+        Task {
+            if isOtherVault { await loadSavedArchives() }
+            await syncVaultIndex()
+        }
     }
 
     public func addCustomFolder(_ path: String) {
