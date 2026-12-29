@@ -72,14 +72,17 @@ func scanDirectoryPerModel(
         return []
     }
 
-    func collectFolder(_ url: URL, depth: Int) throws {
+    let rootIdentity = (try? fileStatus(rootURL.path, followLinks: true)).map(FileIdentity.init)
+    let initialAncestors: Set<FileIdentity> = rootIdentity.map { [$0] } ?? []
+
+    func collectFolder(_ url: URL, relativePath rel: String, depth: Int, ancestors: Set<FileIdentity>) throws {
         if PathHelpers.isIgnoredSystemFile(name: url.lastPathComponent) { return }
 
         if !PathHelpers.isDirectory(at: url) {
             // Standalone model file directly in root (e.g., .gguf / .safetensors)
-            guard isModelWeightFile(url.lastPathComponent) else { return }
-            let rel = PathHelpers.relativePath(of: url, under: rootURL)
-            let rec = PathHelpers.fileRecord(at: url, relativePath: rel)
+            guard isModelWeightFile(url.lastPathComponent),
+                  let fileURL = PathHelpers.regularFile(url) else { return }
+            let rec = PathHelpers.fileRecord(at: fileURL, relativePath: rel)
             let meta = MetadataSniffer.sniff(
                 name: url.lastPathComponent,
                 files: [rec],
@@ -91,7 +94,7 @@ func scanDirectoryPerModel(
                 displayName: url.lastPathComponent,
                 rootPath: root.path,
                 relativePath: rel,
-                fullPath: url.path,
+                fullPath: fileURL.path,
                 totalBytes: rec.sizeBytes,
                 allocatedBytes: rec.allocatedBytes,
                 fileCount: 1,
@@ -105,15 +108,20 @@ func scanDirectoryPerModel(
             return
         }
 
+        let listedURL = PathHelpers.listableFolder(url)
+        let folderIdentity = (try? fileStatus(listedURL.path, followLinks: true)).map(FileIdentity.init)
+        if let folderIdentity, ancestors.contains(folderIdentity) { return }
+        let nextAncestors = folderIdentity.map { ancestors.union([$0]) } ?? ancestors
+
         // Check if this directory directly contains model files (config.json, *.safetensors, *.gguf, etc.)
         let children = (try? fm.contentsOfDirectory(
-            at: url,
+            at: listedURL,
             includingPropertiesForKeys: [.isDirectoryKey, .isRegularFileKey],
             options: [.skipsHiddenFiles]
         )) ?? []
 
         let hasDirectModelFiles = children.contains { child in
-            !PathHelpers.isDirectory(at: child) && (
+            PathHelpers.regularFile(child) != nil && (
                 isModelWeightFile(child.lastPathComponent) || child.lastPathComponent == "config.json"
             )
         }
@@ -122,24 +130,32 @@ func scanDirectoryPerModel(
         if !hasDirectModelFiles && depth < maxOrgDepth && !childDirs.isEmpty {
             // Looks like an org/publisher folder (e.g. mlx-community/Qwen3-32B)
             for sub in childDirs {
-                try collectFolder(sub, depth: depth + 1)
+                try collectFolder(sub, relativePath: "\(rel)/\(sub.lastPathComponent)", depth: depth + 1, ancestors: nextAncestors)
             }
             return
         }
 
         // Treat this directory as a single logical model ONLY if it actually contains weight or incomplete weight files
-        let walk = try PathHelpers.walkModelFolder(rootURL: url)
+        let walk = try PathHelpers.walkModelFolder(rootURL: listedURL)
         let containsModelWeights = walk.files.contains { file in
             let fileName = URL(fileURLWithPath: file.relativePath).lastPathComponent
             return isModelWeightOrIncompleteWeightFile(fileName)
         }
-        guard !walk.files.isEmpty && containsModelWeights else { return }
+        guard !walk.files.isEmpty && containsModelWeights else {
+            // A linked config.json alongside a linked weights subfolder sets `hasDirectModelFiles`, but `walkModelFolder`
+            // doesn't follow symlinks inside a model folder. Fall back to scanning child directories before discarding.
+            if hasDirectModelFiles && depth < maxOrgDepth && !childDirs.isEmpty {
+                for sub in childDirs {
+                    try collectFolder(sub, relativePath: "\(rel)/\(sub.lastPathComponent)", depth: depth + 1, ancestors: nextAncestors)
+                }
+            }
+            return
+        }
 
-        let rel = PathHelpers.relativePath(of: url, under: rootURL)
         let meta = MetadataSniffer.sniff(
             name: rel,
             files: walk.files,
-            directoryURL: url,
+            directoryURL: listedURL,
             defaultCategory: defaultCategory,
             hostName: env.hostName
         )
@@ -149,7 +165,7 @@ func scanDirectoryPerModel(
             displayName: rel,
             rootPath: root.path,
             relativePath: rel,
-            fullPath: url.path,
+            fullPath: listedURL.path,
             totalBytes: walk.totalBytes,
             allocatedBytes: walk.allocatedBytes,
             fileCount: walk.files.count,
@@ -165,7 +181,7 @@ func scanDirectoryPerModel(
     }
 
     for item in topLevel {
-        try collectFolder(item, depth: 1)
+        try collectFolder(item, relativePath: item.lastPathComponent, depth: 1, ancestors: initialAncestors)
     }
 
     return models

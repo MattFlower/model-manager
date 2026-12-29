@@ -307,6 +307,159 @@ struct SharedBlobStoreTests {
         #expect(PathHelpers.isSymlink(at: fixture.hub))
     }
 
+    @Test("A linked repo in the hub shares, keeps, frees, trashes, and restores shared-store blobs accurately (MM-58)")
+    func linkedRepoInHubWithSharedStore() async throws {
+        let fixture = try Fixture(repos: ["A", "B"])
+        defer { fixture.sandbox.cleanup() }
+        let fm = FileManager.default
+        let before = await fixture.scan()
+
+        // Move repo A elsewhere and link it back into the hub, keeping its blob symlink pointing to the hub's shared store.
+        let movedA = try fixture.sandbox.moveAndLink(".cache/huggingface/hub/models--org--A")
+        let etag = SyntheticSandbox.sha256Hex(Self.weights)
+        let blobLink = movedA.appendingPathComponent("blobs/\(etag)")
+        try fm.removeItem(at: blobLink)
+        try fm.createSymbolicLink(at: blobLink, withDestinationURL: fixture.storeBlob)
+
+        let scan = await fixture.scan()
+        try #require(scan.models.count == 2 && Set(scan.models.map(\.id)) == Set(before.models.map(\.id)))
+        #expect(scan.totalLocalAllocatedBytes == before.totalLocalAllocatedBytes)
+        for models in [scan.models, scan.models.filter { $0.relativePath == "models--org--A" }] {
+            let bytes = ProviderRegistry.computeBatchReclaimableBytes(selected: models, sharedBlobRefCounts: scan.sharedBlobRefCounts)
+            let expected = ProviderRegistry.computeBatchReclaimableBytes(
+                selected: before.models.filter { model in models.contains { $0.id == model.id } },
+                sharedBlobRefCounts: before.sharedBlobRefCounts
+            )
+            #expect(bytes == expected)
+        }
+
+        let modelA = try #require(scan.models.first { $0.relativePath == "models--org--A" })
+        let modelB = try #require(scan.models.first { $0.relativePath == "models--org--B" })
+        let archiveA = try await fixture.engine.archive(model: modelA, options: fixture.options)
+        #expect(!fm.fileExists(atPath: movedA.path))
+        #expect(PathHelpers.isSymlink(at: fixture.hub.appendingPathComponent("models--org--A")))
+        #expect(fixture.storeBlobExists) // Repo B still needs the shared blob.
+
+        let archiveB = try await fixture.engine.archive(model: modelB, options: fixture.options)
+        #expect(!fixture.storeBlobExists) // Freed once the last repo is removed.
+
+        // Restore both: A restores through its symlink into `movedA`.
+        for archive in [archiveA, archiveB] {
+            _ = try await fixture.engine.restore(manifest: archive, options: fixture.options)
+        }
+        #expect(PathHelpers.isSymlink(at: fixture.hub.appendingPathComponent("models--org--A")))
+        #expect(fm.fileExists(atPath: movedA.path))
+        for repo in ["A", "B"] { #expect(try fixture.snapshotContents(repo) == Self.weights) }
+
+        // Also test Trash mode on a sole linked repo with a shared-store blob.
+        let soloFixture = try Fixture(repos: ["Solo"])
+        defer { soloFixture.sandbox.cleanup() }
+        let movedSolo = try soloFixture.sandbox.moveAndLink(".cache/huggingface/hub/models--org--Solo")
+        let soloBlobLink = movedSolo.appendingPathComponent("blobs/\(etag)")
+        try fm.removeItem(at: soloBlobLink)
+        try fm.createSymbolicLink(at: soloBlobLink, withDestinationURL: soloFixture.storeBlob)
+
+        let soloModel = try #require(await soloFixture.scan().models.first)
+        try await soloFixture.moveToTrash(soloModel, whileArchiving: true)
+        #expect(!fm.fileExists(atPath: movedSolo.path))
+        #expect(!soloFixture.storeBlobExists)
+        #expect(soloFixture.trash.items == ["models--org--Solo"])
+        try soloFixture.trash.putBack("models--org--Solo")
+        #expect(try soloFixture.snapshotContents("Solo") == Self.weights)
+    }
+
+    @Test("Restoring over a renamed linked repo still checks external dependencies under the original name (MM-58)")
+    func renamedLinkedRepoChecksExternalDependency() async throws {
+        let fixture = try Fixture(repos: ["Solo"])
+        defer { fixture.sandbox.cleanup() }
+        let fm = FileManager.default
+        let hubEntry = fixture.hub.appendingPathComponent("models--org--Solo")
+        let renamedTarget = fixture.sandbox.homeURL.appendingPathComponent("elsewhere/moved-Solo")
+        try fm.createDirectory(at: renamedTarget.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try fm.moveItem(at: hubEntry, to: renamedTarget)
+        try fm.createSymbolicLink(at: hubEntry, withDestinationURL: renamedTarget)
+
+        let model = try #require(await fixture.scan().models.first)
+        let externalMissing = renamedTarget.deletingLastPathComponent()
+            .appendingPathComponent("models--org--Solo/shared.safetensors").path
+        let archive = try fixture.archiveLinksOnly(
+            model, links: [SymlinkRecord(linkPath: "weights.safetensors", target: externalMissing)]
+        )
+        let report = await fixture.engine.preflightRestore(manifests: [archive], options: fixture.options)
+        #expect(report.hasBlockingIssues)
+    }
+
+    @Test("Restoring over a linked repo allows an absolute link to an archived file via the hub alias, and blocks one to an unarchived local file (MM-58)")
+    func linkedRepoAbsoluteLinkInArchive() async throws {
+        let fixture = try Fixture(repos: ["Solo"])
+        defer { fixture.sandbox.cleanup() }
+        let fm = FileManager.default
+        let hubEntry = fixture.hub.appendingPathComponent("models--org--Solo")
+        let renamedTarget = fixture.hub.appendingPathComponent("renamed")
+        try fm.moveItem(at: hubEntry, to: renamedTarget)
+        try fm.createSymbolicLink(at: hubEntry, withDestinationURL: renamedTarget)
+
+        let model = try #require(await fixture.scan().models.first)
+        // Add a local-only file inside `renamed` AFTER scanning so it is NOT included in the archive.
+        let localOnly = renamedTarget.appendingPathComponent("local.safetensors")
+        try Self.weights.write(to: localOnly)
+
+        // 1. Archive has `refs/main` as an archived file and an absolute snapshot link to `hubEntry/refs/main`: valid restore!
+        let selfContained = try fixture.archiveLinksOnly(
+            model,
+            links: [SymlinkRecord(linkPath: "snapshots/rev1/ref", target: hubEntry.appendingPathComponent("refs/main").path)],
+            folder: "archives/huggingface/self-contained"
+        )
+        let allowedReport = await fixture.engine.preflightRestore(manifests: [selfContained], options: fixture.options)
+        #expect(!allowedReport.hasBlockingIssues)
+
+        // 2. Archive has only a symlink to `renamed/local.safetensors` without archiving that file: must block!
+        let unarchivedLocal = try fixture.archiveLinksOnly(
+            model,
+            links: [SymlinkRecord(linkPath: "weights.safetensors", target: localOnly.path)],
+            folder: "archives/huggingface/unarchived-local"
+        )
+        let blockedReport = await fixture.engine.preflightRestore(manifests: [unarchivedLocal], options: fixture.options)
+        #expect(blockedReport.hasBlockingIssues)
+        await #expect(throws: TransferError.self) {
+            _ = try await fixture.engine.restore(manifest: unarchivedLocal, options: fixture.options)
+        }
+        #expect(fm.fileExists(atPath: localOnly.path))
+    }
+
+    @Test("Hugging Face cleanup refuses to delete the original target if the hub link was repointed after scanning (MM-58)")
+    func repointedHubLinkRefusesCleanup() async throws {
+        let fixture = try Fixture(repos: ["Solo"])
+        defer { fixture.sandbox.cleanup() }
+        let fm = FileManager.default
+        let hubEntry = fixture.hub.appendingPathComponent("models--org--Solo")
+        let targetA = try fixture.sandbox.moveAndLink(".cache/huggingface/hub/models--org--Solo")
+        let etag = SyntheticSandbox.sha256Hex(Self.weights)
+        let blobLink = targetA.appendingPathComponent("blobs/\(etag)")
+        try fm.removeItem(at: blobLink)
+        try fm.createSymbolicLink(at: blobLink, withDestinationURL: fixture.storeBlob)
+
+        let model = try #require(await fixture.scan().models.first)
+        var copyOnly = fixture.options
+        copyOnly.keepLocalCopyOnArchive = true
+        let archive = try await fixture.engine.archive(model: model, options: copyOnly)
+
+        // Clone targetA into targetB (matching the archive), add an unarchived file to targetA, and repoint the hub link to targetB.
+        let targetB = fixture.sandbox.homeURL.appendingPathComponent("elsewhere/targetB")
+        try fm.copyItem(at: targetA, to: targetB)
+        let unarchived = targetA.appendingPathComponent("adapter.safetensors")
+        try Data("new adapter".utf8).write(to: unarchived)
+        try fm.removeItem(at: hubEntry)
+        try fm.createSymbolicLink(at: hubEntry, withDestinationURL: targetB)
+
+        await #expect(throws: TransferError.self) {
+            _ = try await fixture.engine.freeLocalSpaceIfArchived(
+                model: model, manifest: archive, cleanupMode: .deleteImmediatelyAfterVerify
+            )
+        }
+        #expect(fm.fileExists(atPath: unarchived.path))
+    }
+
     @Test("Archiving one repo keeps a stored file another repo still uses")
     func cleanupKeepsBlobUsedByAnotherRepo() async throws {
         let fixture = try Fixture(repos: ["A", "B"])
@@ -2470,11 +2623,12 @@ struct SharedBlobStoreTests {
 
     enum SnapshotFolder: CaseIterable {
         case file, nestedFile, linkToFile, empty, emptySubfolder, brokenLink, linkIntoLocalCopy, linkedFolder, folderInLocalCopy
-        // The local copy is itself a link. Restoring replaces only that link, so paths through it stop working.
+        // The local copy is itself a link. Restoring follows that link and replaces the folder it leads to, so paths into
+        // that folder (directly, through the link, or through a hard link to it) all stop working.
         case folderInLinkedLocalCopy, linkThroughLinkedLocalCopy, linkThroughHardLinkToLocalCopy
         case fileAsFolder, fileAsFolderWithDot // "file/" and "file/." can't be opened.
         var works: Bool {
-            [.file, .nestedFile, .linkToFile, .folderInLinkedLocalCopy, .linkThroughHardLinkToLocalCopy].contains(self)
+            [.file, .nestedFile, .linkToFile].contains(self)
         }
     }
 

@@ -94,14 +94,19 @@ public struct ComfyUIProvider: ModelProvider {
             return []
         }
 
+        let rootIdentity = (try? fileStatus(rootURL.path, followLinks: true)).map(FileIdentity.init)
         var models: [LocalModel] = []
 
         for catDir in categoryDirs where PathHelpers.isDirectory(at: catDir) {
-            let catKey = catDir.lastPathComponent.lowercased()
-            let categoryLabel = Self.knownCategories[catKey] ?? catDir.lastPathComponent.capitalized
+            let catName = catDir.lastPathComponent
+            let catKey = catName.lowercased()
+            let categoryLabel = Self.knownCategories[catKey] ?? catName.capitalized
+            let listedCatDir = PathHelpers.listableFolder(catDir)
+            let catIdentity = (try? fileStatus(listedCatDir.path, followLinks: true)).map(FileIdentity.init)
+            if let catIdentity, catIdentity == rootIdentity { continue }
 
             guard let items = try? fm.contentsOfDirectory(
-                at: catDir,
+                at: listedCatDir,
                 includingPropertiesForKeys: [.isDirectoryKey, .isRegularFileKey],
                 options: [.skipsHiddenFiles]
             ) else {
@@ -115,11 +120,15 @@ public struct ComfyUIProvider: ModelProvider {
                     continue
                 }
 
-                let rel = PathHelpers.relativePath(of: item, under: rootURL)
+                let rel = "\(catName)/\(name)"
 
                 if PathHelpers.isDirectory(at: item) {
+                    let listedItem = PathHelpers.listableFolder(item)
+                    let itemIdentity = (try? fileStatus(listedItem.path, followLinks: true)).map(FileIdentity.init)
+                    if let itemIdentity, itemIdentity == rootIdentity || itemIdentity == catIdentity { continue }
+
                     // Multi-file model directory inside a ComfyUI category (e.g. Florence2, Diffusers)
-                    let walk = try PathHelpers.walkModelFolder(rootURL: item)
+                    let walk = try PathHelpers.walkModelFolder(rootURL: listedItem)
                     let hasWeights = walk.files.contains { file in
                         let fileName = URL(fileURLWithPath: file.relativePath).lastPathComponent
                         return isModelWeightOrIncompleteWeightFile(fileName)
@@ -129,7 +138,7 @@ public struct ComfyUIProvider: ModelProvider {
                     let meta = MetadataSniffer.sniff(
                         name: name,
                         files: walk.files,
-                        directoryURL: item,
+                        directoryURL: listedItem,
                         defaultCategory: categoryLabel,
                         hostName: env.hostName
                     )
@@ -139,7 +148,7 @@ public struct ComfyUIProvider: ModelProvider {
                         displayName: "\(categoryLabel) / \(name)",
                         rootPath: root.path,
                         relativePath: rel,
-                        fullPath: item.path,
+                        fullPath: listedItem.path,
                         totalBytes: walk.totalBytes,
                         allocatedBytes: walk.allocatedBytes,
                         fileCount: walk.files.count,
@@ -154,7 +163,8 @@ public struct ComfyUIProvider: ModelProvider {
                     ))
                 } else {
                     guard isModelWeightFile(name) || PathHelpers.isIncompleteFile(name: name) else { continue }
-                    let fileRecord = PathHelpers.fileRecord(at: item, relativePath: name)
+                    guard let fileURL = PathHelpers.regularFile(item) else { continue }
+                    let fileRecord = PathHelpers.fileRecord(at: fileURL, relativePath: name)
                     let meta = MetadataSniffer.sniff(
                         name: name,
                         files: [fileRecord],
@@ -167,7 +177,7 @@ public struct ComfyUIProvider: ModelProvider {
                         displayName: name,
                         rootPath: root.path,
                         relativePath: rel,
-                        fullPath: item.path,
+                        fullPath: fileURL.path,
                         totalBytes: fileRecord.sizeBytes,
                         allocatedBytes: fileRecord.allocatedBytes,
                         fileCount: 1,

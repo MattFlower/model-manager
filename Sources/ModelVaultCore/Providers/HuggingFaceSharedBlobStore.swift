@@ -13,14 +13,16 @@ enum HuggingFaceSharedBlobStore {
     /// the shared store as a file of the repo (read from the store) instead of as a symlink.
     ///
     /// `holders` is for the hub folder that holds the repo. Pass it to walk several repos without reading the hub each time.
-    static func walkRepo(at repoURL: URL, holders: StoreHolders? = nil) throws -> ModelFolderWalk {
-        var walk = try PathHelpers.walkModelFolder(rootURL: repoURL)
+    /// Pass `targetURL` when the caller has already resolved a linked repo entry and must walk that exact folder.
+    static func walkRepo(at repoURL: URL, targetURL explicitTargetURL: URL? = nil, holders: StoreHolders? = nil) throws -> ModelFolderWalk {
+        let targetURL = explicitTargetURL ?? PathHelpers.listableFolder(repoURL)
+        var walk = try PathHelpers.walkModelFolder(rootURL: targetURL)
         let hubURL = repoURL.deletingLastPathComponent()
         var remainingLinks: [SymlinkRecord] = []
         var linksByBlob: [URL: [SymlinkRecord]] = [:]
 
         for link in walk.symlinks {
-            let linkURL = repoURL.appendingPathComponent(link.linkPath)
+            let linkURL = targetURL.appendingPathComponent(link.linkPath)
             if link.linkPath.hasPrefix("blobs/"), let blobURL = storeBlob(linkedFrom: linkURL, hubURL: hubURL) {
                 linksByBlob[blobURL, default: []].append(link)
                 continue
@@ -106,7 +108,7 @@ enum HuggingFaceSharedBlobStore {
     /// The files of a Hugging Face model that live in the shared store rather than in its repo folder.
     static func storeBlobs(of model: LocalModel) -> Set<URL> {
         guard model.providerId == .huggingFace else { return [] }
-        return storeBlobs(in: model.files, ofRepoAt: URL(fileURLWithPath: model.fullPath))
+        return storeBlobs(in: model.files, ofRepoAt: model.huggingFaceRepoEntryURL)
     }
 
     /// The shared files of a walked repo that no other repo in the cache and no archive links to, so they may be
@@ -462,11 +464,12 @@ enum HuggingFaceSharedBlobStore {
     ///
     /// Returns the shared files the repo no longer needs. A file that can't be hard-linked, such as one on another
     /// volume, keeps its link and isn't returned.
-    static func replaceStoreLinks(inRepoAt repoURL: URL, files: [ModelFileRecord]) -> Set<URL> {
+    static func replaceStoreLinks(inRepoAt repoURL: URL, targetURL explicitTargetURL: URL? = nil, files: [ModelFileRecord]) -> Set<URL> {
+        let targetURL = explicitTargetURL ?? PathHelpers.listableFolder(repoURL)
         var replaced = storeBlobs(in: files, ofRepoAt: repoURL)
         for file in files {
             guard let blobURL = file.absolutePath.map({ URL(fileURLWithPath: $0) }), replaced.contains(blobURL) else { continue }
-            if !replaceLink(at: repoURL.appendingPathComponent(file.relativePath), withHardLinkTo: blobURL) {
+            if !replaceLink(at: targetURL.appendingPathComponent(file.relativePath), withHardLinkTo: blobURL) {
                 replaced.remove(blobURL)
             }
         }

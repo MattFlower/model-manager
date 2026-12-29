@@ -452,7 +452,7 @@ public final class ProviderRegistry: Sendable {
                 let url = URL(fileURLWithPath: path)
                 let isUsed = model.providerId == .ollama
                     ? ollamaBlobs.contains(url.lastPathComponent)
-                    : storeHolders[model.rootPath]?.isUsed(url, byRepoAt: URL(fileURLWithPath: model.fullPath)) ?? true
+                    : storeHolders[model.rootPath]?.isUsed(url, byRepoAt: model.huggingFaceRepoEntryURL) ?? true
                 if !isUsed {
                     for name in hubNames[key]?[model.rootPath] ?? [Data(path.utf8)] {
                         addGoneHolder(of: key)
@@ -512,7 +512,8 @@ public final class ProviderRegistry: Sendable {
                 if model.isInSharedStore(file) {
                     // The model, once for each name in the store, however many links it has to that name. The name goes with
                     // the last model that uses it.
-                    let name = Data(path.utf8), user = Data(model.fullPath.utf8)
+                    let name = Data(path.utf8)
+                    let user = Data((model.providerId == .huggingFace ? model.huggingFaceRepoEntryURL.path : model.fullPath).utf8)
                     selectedHolders[key, default: SelectedHolders()].storeUsers[name, default: []].insert(user)
                     if model.providerId == .huggingFace {
                         selectedHolders[key]?.namesByHub[model.rootPath, default: [:]][user, default: []].insert(name)

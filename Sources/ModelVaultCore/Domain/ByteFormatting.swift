@@ -214,6 +214,17 @@ public enum PathHelpers {
         isSymlink(at: url) ? canonicalFolder(url) : url
     }
 
+    /// The regular file at `url`, following any links if `url` itself is a symlink so its size and hard links are read from
+    /// the target rather than the link. Returns nil if nothing is there or if it leads to something other than a regular file.
+    static func regularFile(_ url: URL) -> URL? {
+        guard let info = try? fileStatus(url.path, followLinks: true),
+              info.st_mode & S_IFMT == S_IFREG else { return nil }
+        guard isSymlink(at: url) else { return url }
+        guard let path = realpath(url.path, nil) else { return nil }
+        defer { free(path) }
+        return URL(fileURLWithPath: String(cString: path), isDirectory: false)
+    }
+
     /// Safely computes the relative path of `itemURL` inside `rootURL` without resolving leaf symlinks
     /// and while normalizing macOS `/private/var` vs `/var` path prefixes.
     /// Compares the paths by component, because a name in them can start with a combining accent.
@@ -243,6 +254,7 @@ public enum PathHelpers {
     public static func walkDirectory(
         rootURL: URL
     ) throws -> (files: [ModelFileRecord], symlinks: [SymlinkRecord], totalBytes: Int64, allocatedBytes: Int64, latestModified: Date?, latestAccessed: Date?, hasIncomplete: Bool) {
+        let rootURL = listableFolder(rootURL)
         let fm = FileManager.default
         var files: [ModelFileRecord] = []
         var symlinks: [SymlinkRecord] = []
