@@ -42,9 +42,18 @@ struct OllamaUpdateTests {
             TransferEngine(vault: vault, database: database, faultHook: hook)
         }
 
-        func options(keepLocalCopy: Bool = false) -> TransferOptions {
+        /// Calls `onTrash` after an item was moved to `trash`, with where it was.
+        func engine(trash: FakeTrash, onTrash: @escaping @Sendable (URL) throws -> Void) -> TransferEngine {
+            TransferEngine(vault: vault, database: database, moveToTrash: { url in
+                let itemURL = try trash.moveIn(url)
+                try onTrash(url)
+                return itemURL
+            })
+        }
+
+        func options(keepLocalCopy: Bool = false, cleanupMode: LocalCleanupMode = .deleteImmediatelyAfterVerify) -> TransferOptions {
             TransferOptions(
-                cleanupMode: .deleteImmediatelyAfterVerify,
+                cleanupMode: cleanupMode,
                 nasSafetyBufferBytes: 1024 * 1024,
                 localRestoreSafetyBufferBytes: 1024 * 1024,
                 restoreHomeDirectory: sandbox.homeURL.path,
@@ -197,6 +206,56 @@ struct OllamaUpdateTests {
         #expect(fixture.hasLocalCopy(of: complete) && fixture.exists(fixture.oldBlob))
     }
 
+    /// Cleanup removes the manifest first, so the test can add the file once that is in the Trash.
+    @Test("A missing file of an Ollama model that finishes downloading during cleanup stays (MM-51)",
+          arguments: [false, true], [false, true])
+    func missingFileIsDownloadedDuringCleanup(archivesFirst: Bool, addsUnreadableManifest: Bool) async throws {
+        let fixture = try Fixture()
+        defer { fixture.sandbox.cleanup() }
+        let data = try Data(contentsOf: fixture.oldBlob)
+        try FileManager.default.removeItem(at: fixture.oldBlob)
+        // Then no other model uses any of the files.
+        let others = await ProviderRegistry().scanAll(env: fixture.sandbox.environment()).models
+            .filter { $0.providerId == .ollama && $0.displayName != "llama3:8b" }
+        for other in others { try FileManager.default.removeItem(atPath: other.fullPath) }
+        let model = try await fixture.scan()
+        try #require(model.hasIncompleteFiles)
+        let archivedBlobs = Set(model.ollamaBlobDigests).subtracting([fixture.oldBlob.lastPathComponent])
+        try #require(!archivedBlobs.isEmpty)
+
+        let trash = FakeTrash(folder: fixture.sandbox.baseURL.appendingPathComponent("trash"))
+        let manifestName = URL(fileURLWithPath: model.fullPath).lastPathComponent
+        let otherManifest = fixture.blobsFolder.deletingLastPathComponent()
+            .appendingPathComponent("manifests/registry.ollama.ai/library/other/latest")
+        let engine = fixture.engine(trash: trash) { [oldBlob = fixture.oldBlob] trashed in
+            guard trashed.lastPathComponent == manifestName else { return }
+            try data.write(to: oldBlob)
+            guard addsUnreadableManifest else { return }
+            try FileManager.default.createDirectory(at: otherManifest.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data("{".utf8).write(to: otherManifest)
+        }
+        let archive = try await engine.archive(
+            model: model, options: fixture.options(keepLocalCopy: archivesFirst, cleanupMode: .moveToTrash)
+        )
+        if archivesFirst {
+            _ = try await engine.freeLocalSpaceIfArchived(model: model, manifest: archive, cleanupMode: .moveToTrash)
+        }
+        #expect(!fixture.hasLocalCopy(of: model))
+        #expect(fixture.exists(fixture.oldBlob))
+        #expect(Set(trash.items) == (addsUnreadableManifest ? [] : archivedBlobs).union([manifestName]))
+        let audit = try #require(
+            try await fixture.database.fetchAuditLog().first { $0.action == (archivesFirst ? "delete_local" : "archive") }
+        )
+        #expect(audit.detail.contains(
+            ". 1 file(s) in blobs/ stayed on the Mac, because the archive lacks them: \(fixture.oldBlob.lastPathComponent)"
+        ))
+        #expect(audit.detail.contains(". Its files in blobs/ stayed on the Mac") == addsUnreadableManifest)
+
+        // The archive brings back the rest.
+        _ = try await fixture.engine().restore(manifest: archive, options: fixture.options())
+        #expect(try await fixture.scan().hasIncompleteFiles == false)
+    }
+
     @Test("An Ollama model that still lacks a file can be archived as it is")
     func missingFileIsStillMissing() async throws {
         let fixture = try Fixture()
@@ -229,7 +288,9 @@ struct OllamaUpdateTests {
         _ = try await fixture.engine().freeLocalSpaceIfArchived(model: model, manifest: archive)
         #expect(!fixture.hasLocalCopy(of: model))
         let deletion = try #require(try await fixture.database.fetchAuditLog().first { $0.action == "delete_local" })
-        #expect(deletion.detail.hasSuffix(". Like the local copy, the archive lacks 1 file(s) that the model needs"))
+        #expect(deletion.detail.hasSuffix(
+            ". The archive lacks 1 file(s) that the model needs, and so did the local copy when it was checked"
+        ))
     }
 
     @Test("Verifying an archive with a newer Ollama manifest than its files names the new file", arguments: [false, true])
