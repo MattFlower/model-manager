@@ -566,6 +566,47 @@ struct OllamaManifestsV2Tests {
         #expect(fixture.works(Fixture.pulled, in: .legacy) && fixture.works(Fixture.pulled, in: .v2))
     }
 
+    @Test("An archive still matches its model if Ollama moved the manifest from or to manifests/ollama.com (MM-54)", arguments: [
+        ("manifests/ollama.com", "manifests-v2/ollama.com"), ("manifests-v2/ollama.com", "manifests/ollama.com"),
+        ("manifests/ollama.com", "manifests/registry.ollama.ai"),
+    ])
+    func movedFromOrToOllamaComFolder(from: String, to: String) async throws {
+        let fixture = try Fixture()
+        defer { fixture.sandbox.cleanup() }
+        let fm = FileManager.default
+        let linked = fixture.store.blob(fixture.derivedManifest)
+        // A link in `manifests-v2`, and a file in `manifests`.
+        func putManifest(in folder: String) throws {
+            for other in ["manifests", "manifests-v2"] { try? fm.removeItem(at: fixture.store.root.appendingPathComponent(other)) }
+            let url = fixture.store.root.appendingPathComponent("\(folder)/\(Fixture.derived)")
+            try fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            if folder.hasPrefix("manifests-v2/") {
+                try fixture.store.link(Fixture.derived, to: fixture.derivedManifest)
+            } else {
+                try fm.copyItem(at: linked, to: url)
+            }
+        }
+
+        try putManifest(in: from)
+        let model = try await fixture.model("derived:latest")
+        let older = try await fixture.engine.archive(model: model, options: fixture.options(keepLocalCopy: true))
+        #expect(older.originalRelativePath == "\(from)/\(Fixture.derived)")
+        #expect(try fixture.vault.loadAllManifests().map(\.modelKey) == [model.id])
+
+        try putManifest(in: to)
+        let moved = try await fixture.model("derived:latest")
+        #expect(moved.relativePath == "\(to)/\(Fixture.derived)")
+        #expect(try fixture.vault.loadAllManifests().map(\.modelKey) == [moved.id])
+        let report = await fixture.engine.preflightArchive(models: [moved], options: fixture.options(), checkProcesses: false)
+        #expect(report.warnings.contains { $0.title.hasPrefix("Archive already exists") })
+        let newer = try await fixture.engine.archive(model: moved, options: fixture.options())
+        #expect(try fixture.vault.loadAllManifests().map(\.archiveId) == [newer.archiveId])
+
+        _ = try await fixture.engine.restore(manifest: newer, options: fixture.options())
+        #expect(try await fixture.model("derived:latest").id == moved.id)
+        #expect(OllamaProvider.manifestPaths(ofModelAt: to + "/" + Fixture.derived, in: fixture.store.root.path) == [moved.relativePath])
+    }
+
     @Test("Restoring an Ollama model replaces a local copy whose manifest is in the other folder", arguments: [false, true])
     func restoreReplacesOtherFolder(archiveHasOnlyLegacy: Bool) async throws {
         let fixture = try Fixture()

@@ -332,6 +332,11 @@ public struct LocalModel: Encodable, Sendable, Hashable, Identifiable {
     /// where it ends. Otherwise `B:C` in `/A` and `C` in `/A:B` would have the same ID. For Ollama, the path is
     /// `OllamaModelName.pathInID`.
     static func makeID(providerId: ProviderID, abbreviatedRoot: String, relativePath: String) -> String {
+        let path = providerId == .ollama ? OllamaModelName.pathInID(ofManifestAt: relativePath) : relativePath
+        return makeID(providerId: providerId, abbreviatedRoot: abbreviatedRoot, pathInID: path)
+    }
+
+    fileprivate static func makeID(providerId: ProviderID, abbreviatedRoot: String, pathInID path: String) -> String {
         // By scalar, because a colon and an accent after it are one character.
         let root = abbreviatedRoot.unicodeScalars.map { scalar in
             switch scalar {
@@ -340,7 +345,6 @@ public struct LocalModel: Encodable, Sendable, Hashable, Identifiable {
             default: String(scalar)
             }
         }.joined()
-        let path = providerId == .ollama ? OllamaModelName.pathInID(ofManifestAt: relativePath) : relativePath
         return "\(providerId.rawValue):\(root):\(path)"
     }
 
@@ -445,11 +449,13 @@ public struct ArchiveManifest: Codable, Sendable, Hashable, Identifiable {
     /// Older versions take an archive with this key for one of the model that has the key as its ID, and delete it when they
     /// archive that model. They don't escape the root, so where there is more than one place that it could end, or something
     /// was escaped, the ID could be another model's there. The key then starts with something that no ID does, so that they
-    /// list the archive separately.
+    /// list the archive separately. An Ollama model's key has the path that they would give it, for the same reason.
     private static func makeKeyForOlderVersions(
         providerId: ProviderID, originalRoot: String, originalRelativePath: String
     ) -> String {
-        let id = LocalModel.makeID(providerId: providerId, abbreviatedRoot: originalRoot, relativePath: originalRelativePath)
+        let path = providerId == .ollama
+            ? OllamaModelName.pathInIDOfOlderVersions(ofManifestAt: originalRelativePath) : originalRelativePath
+        let id = LocalModel.makeID(providerId: providerId, abbreviatedRoot: originalRoot, pathInID: path)
         let isEscaped = originalRoot.unicodeScalars.contains { $0 == "%" || $0 == ":" }
         return isEscaped || id.unicodeScalars.count { $0 == ":" } > 2 ? "v2:" + id : id
     }

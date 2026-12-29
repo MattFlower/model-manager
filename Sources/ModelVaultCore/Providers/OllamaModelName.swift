@@ -41,14 +41,21 @@ struct OllamaModelName: Hashable {
 
     /// The path that a model's ID has for the manifest at `manifestPath`. Both are relative to the models folder.
     ///
-    /// Ollama can move a model from `manifests` to `manifests-v2`. The ID stays the same, so that its archive does too. It does
-    /// change if the model was in `manifests/ollama.com`, where a link doesn't tell that it was. Older archives have that path
-    /// in their ID.
+    /// It's the same for every place where Ollama looks for the model's manifest, so that its archive still matches if Ollama
+    /// moves it, such as from `manifests/ollama.com` to `manifests-v2`.
     static func pathInID(ofManifestAt manifestPath: String) -> String {
-        // In any case, because most disks ignore it, and the path can be from an edited archive.
-        guard manifestPath.lowercased().hasPrefix(manifestsV2Folder + "/") else { return manifestPath }
+        guard isPath(manifestPath, in: manifestsFolder) || isPath(manifestPath, in: manifestsV2Folder) else { return manifestPath }
         return OllamaModelName(manifestPath: manifestPath).defaultManifestPath
     }
+
+    /// `pathInID` as in app versions before MM-54. They take every path in `manifests` as it is, so to them the models in
+    /// `manifests/ollama.com` aren't the ones in `manifests/registry.ollama.ai`.
+    static func pathInIDOfOlderVersions(ofManifestAt manifestPath: String) -> String {
+        isPath(manifestPath, in: manifestsV2Folder) ? pathInID(ofManifestAt: manifestPath) : manifestPath
+    }
+
+    /// In any case, because most disks ignore it, and the path can be from an edited archive.
+    private static func isPath(_ path: String, in folder: String) -> Bool { path.lowercased().hasPrefix(folder + "/") }
 
     /// Where Ollama looks for the model's manifest, relative to the models folder. Empty if it doesn't look for one with this
     /// name. The name can be from a damaged archive, so these never lead out of the folders for manifests.
