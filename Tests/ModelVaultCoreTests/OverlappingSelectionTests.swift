@@ -173,6 +173,64 @@ struct OverlappingSelectionTests {
         #expect(titles.contains("Open file handles detected on \(tags[0].displayName)"))
     }
 
+    @Test("A Hugging Face repo stored elsewhere overlaps with a folder that has a link that leads from the hub to it", arguments: [
+        (".cache/huggingface/hub", "weights/m"), (".cache/huggingface/hub", ".cache/huggingface/hub/stored/m"), ("links/a", "weights/m"),
+    ], [false, true])
+    func linkedHuggingFaceRepo(paths: (folder: String, target: String), isFolderFirst: Bool) async throws {
+        let (folderPath, target) = paths
+        let fixture = try Fixture()
+        defer { fixture.sandbox.cleanup() }
+        let home = fixture.sandbox.homeURL
+        try fixture.sandbox.writeFile("\(target)/snapshots/r/a.gguf", data: Self.weights)
+        try fixture.sandbox.writeFile(".cache/huggingface/hub/version.txt", data: Data("1".utf8))
+        try fixture.sandbox.writeFile("\(folderPath)/extra.gguf", data: Self.weights + Data([1]))
+        var links = [home.appendingPathComponent(".cache/huggingface/hub/models--org--m")]
+        if folderPath == "links/a" { links.append(home.appendingPathComponent("links/a/current")) }
+        for (link, next) in zip(links, links.dropFirst() + [home.appendingPathComponent(target)]) {
+            try FileManager.default.createSymbolicLink(at: link, withDestinationURL: next)
+        }
+        let location = folderPath == "links/a" ? "~/links" : "~/.cache/huggingface"
+        let scanned = await fixture.scan(location).models
+        let repo = try #require(scanned.first { $0.providerId == .huggingFace })
+        let folder = try #require(scanned.first { $0.providerId == .custom })
+        try #require(scanned.count == 2 && repo.fullPath.hasSuffix(target))
+        let models = isFolderFirst ? [folder, repo] : [repo, folder]
+
+        let report = await fixture.preview(models)
+        let isPart = target.hasPrefix(folderPath)
+        #expect(report.archiveOrder.map { models[$0].id } == [isPart ? folder.id : repo.id])
+        #expect(report.warnings.map(\.title) == [
+            isPart ? "org/m will be archived as part of hub" : "\(folder.displayName) can't be archived together with org/m",
+        ])
+        _ = try await fixture.archive(models, after: report)
+        #expect(!FileManager.default.fileExists(atPath: repo.fullPath))
+
+        // The folder still has the link, which now leads nowhere.
+        let left = await fixture.scan(location).models
+        #expect(left.map(\.id) == (isPart ? [] : [folder.id]))
+        for folder in left { _ = try await fixture.archive([folder], after: await fixture.preview([folder])) }
+        #expect(await fixture.scan(location).models.isEmpty)
+    }
+
+    @Test("A Hugging Face repo is part of the folder it's stored in, even if the hub's link to it is elsewhere")
+    func storedHuggingFaceRepoInFolder() async throws {
+        let fixture = try Fixture()
+        defer { fixture.sandbox.cleanup() }
+        let home = fixture.sandbox.homeURL
+        try fixture.sandbox.writeFile("weights/store/m/snapshots/r/a.gguf", data: Self.weights)
+        try fixture.sandbox.writeFile("weights/store/extra.gguf", data: Self.weights + Data([1]))
+        try fixture.sandbox.writeFile(".cache/huggingface/hub/version.txt", data: Data("1".utf8))
+        try FileManager.default.createSymbolicLink(
+            at: home.appendingPathComponent(".cache/huggingface/hub/models--org--m"),
+            withDestinationURL: home.appendingPathComponent("weights/store/m")
+        )
+        let models = await fixture.scan("~/weights").models
+        try #require(Set(models.map(\.displayName)) == ["org/m", "store"])
+        let report = await fixture.preview(models)
+        #expect(report.archiveOrder.map { models[$0].displayName } == ["store"])
+        #expect(report.warnings.map(\.title) == ["org/m will be archived as part of store"])
+    }
+
     @Test("A model in two custom folders is archived once, and one inside another as part of that", arguments: [
         "~/my-models/A\nB", "~/link/A\nB", "~/MY-MODELS/a\nb",
     ])
