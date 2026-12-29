@@ -2256,8 +2256,12 @@ public actor TransferEngine {
                 result.deletedOtherBlobs = true
             }
             // The model lacked these at the last check, so any that are here now finished downloading after it.
-            result.unarchivedBlobs = blobNames.subtracting(archivedBlobs)
-                .filter { fm.fileExists(atPath: blobsRoot.appendingPathComponent($0).path) }
+            // Two names that differ only in case can be the same file.
+            var seenFiles: Set<FileIdentity> = []
+            result.unarchivedBlobs = blobNames.subtracting(archivedBlobs).filter { name in
+                guard let file = try? fileStatus(blobsRoot.path + "/" + name, followLinks: true) else { return false }
+                return seenFiles.insert(FileIdentity(file)).inserted
+            }
             result.reclaimedBytes = reclaimed
             return result
         }
