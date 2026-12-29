@@ -264,7 +264,7 @@ public enum TransferError: Error, LocalizedError {
         case .destinationConflict(let path):
             return "Destination already exists: \(MessageText.singleLine(path))"
         case .verificationFailed(let file, let expected, let actual):
-            return "SHA-256 verification FAILED for \(MessageText.singleLine(file)) (expected \(expected.prefix(12))…, got \(actual.prefix(12))…). Local copy was NOT touched."
+            return "SHA-256 verification FAILED for \(MessageText.singleLine(file)) (expected \(MessageText.singleLine(String(expected.prefix(12))))…, got \(MessageText.singleLine(String(actual.prefix(12))))…). Local copy was NOT touched."
         case .sizeMismatch(let file, let expected, let actual):
             return "File size mismatch for \(MessageText.singleLine(file)) (expected \(expected) bytes, got \(actual) bytes). Local copy was NOT touched."
         case .uncachedVerificationUnavailable(let file):
