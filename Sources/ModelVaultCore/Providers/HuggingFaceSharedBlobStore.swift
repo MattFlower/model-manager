@@ -35,7 +35,8 @@ enum HuggingFaceSharedBlobStore {
         let filesInFolder = walk.files.indices
         // Two names in the store can be hard links to one file, whose disk space counts once.
         let blobs = linksByBlob.map { blobURL, links in
-            (url: blobURL, links: links, attrs: PathHelpers.fileAttributes(at: blobURL), hardLinkID: PathHelpers.hardLinkID(ofFileAt: blobURL))
+            let (attrs, hardLinkID) = attributesAndHardLinkID(ofFileAt: blobURL)
+            return (url: blobURL, links: links, attrs: attrs, hardLinkID: hardLinkID)
         }
         for names in Dictionary(grouping: blobs, by: { $0.hardLinkID ?? $0.url.path }).values {
             let (attrs, hardLinkID) = (names[0].attrs, names[0].hardLinkID)
@@ -69,6 +70,24 @@ enum HuggingFaceSharedBlobStore {
         walk.files.sort { $0.relativePath < $1.relativePath }
         walk.symlinks = remainingLinks
         return walk
+    }
+
+    /// `PathHelpers.fileAttributes` and `PathHelpers.hardLinkID` of the same file, even if another one takes its name meanwhile.
+    private static func attributesAndHardLinkID(
+        ofFileAt url: URL
+    ) -> (attrs: (size: Int64, allocated: Int64, modified: Date?, accessed: Date?), hardLinkID: String?) {
+        var before = try? fileStatus(url.path, followLinks: false)
+        var attemptsLeft = 3
+        while true {
+            // A new URL each time, because a URL can keep the attributes it has read.
+            let attrs = PathHelpers.fileAttributes(at: URL(fileURLWithPath: url.path))
+            let after = try? fileStatus(url.path, followLinks: false)
+            attemptsLeft -= 1
+            if before.map(FileIdentity.init) == after.map(FileIdentity.init) || attemptsLeft == 0 {
+                return (attrs, after.flatMap { $0.st_nlink > 1 ? FileIdentity($0).text : nil })
+            }
+            before = after
+        }
     }
 
     /// The files of a walked repo that live in the shared store rather than in the repo folder.
