@@ -485,6 +485,9 @@ public actor TransferEngine {
                 case .unusableLink(let link, let target, let detail):
                     warnings.append(Self.unusableRestoreLinkWarning(modelName: manifest.displayName, link: link, target: target, detail: detail))
                     continue
+                case .nonDirectoryParent(let path):
+                    warnings.append(Self.nonDirectoryParentWarning(modelName: manifest.displayName, path: path))
+                    continue
                 }
             }
             // An Ollama model's local copy may have its manifest in another place.
@@ -620,6 +623,8 @@ public actor TransferEngine {
         case resolved(url: URL, throughLeafLink: Bool)
         /// A symlink along the path (or at the leaf) cannot be restored through.
         case unusableLink(link: String, target: String, detail: String)
+        /// An existing non-directory (such as a regular file) occupies a parent folder along the path.
+        case nonDirectoryParent(path: String)
     }
 
     private static func unusableRestoreLinkWarning(modelName: String, link: String, target: String, detail: String) -> SafetyWarning {
@@ -627,6 +632,14 @@ public actor TransferEngine {
             severity: .blocking,
             title: "Can't restore \(MessageText.singleLine(modelName)) through link",
             detail: "\(MessageText.singleLine(link)) is a link to \(MessageText.singleLine(target)) (\(detail)). Connect the disk or remove the link, then try again."
+        )
+    }
+
+    private static func nonDirectoryParentWarning(modelName: String, path: String) -> SafetyWarning {
+        SafetyWarning(
+            severity: .blocking,
+            title: "Can't restore \(MessageText.singleLine(modelName))",
+            detail: "\(MessageText.singleLine(path)) is not a folder, so the model can't be restored inside it."
         )
     }
 
@@ -681,12 +694,7 @@ public actor TransferEngine {
             } else if entry.st_mode & S_IFMT == S_IFDIR {
                 location = next
             } else {
-                var remaining = location
-                for rest in parentComponents[index...] {
-                    remaining.appendPathComponent(String(rest))
-                }
-                remaining.appendPathComponent(leafName)
-                return .resolved(url: remaining, throughLeafLink: false)
+                return .nonDirectoryParent(path: next.path)
             }
         }
 
@@ -1531,6 +1539,10 @@ public actor TransferEngine {
                 case .unusableLink(let link, let target, let detail):
                     throw TransferError.preFlightBlocked([
                         Self.unusableRestoreLinkWarning(modelName: manifest.displayName, link: link, target: target, detail: detail)
+                    ])
+                case .nonDirectoryParent(let path):
+                    throw TransferError.preFlightBlocked([
+                        Self.nonDirectoryParentWarning(modelName: manifest.displayName, path: path)
                     ])
                 }
                 stageParentURL = resolvedDestURL.deletingLastPathComponent()
