@@ -516,7 +516,8 @@ public struct ArchiveManifest: Codable, Sendable, Hashable, Identifiable {
         }
     }
 
-    /// `linksToUnarchivedFiles` with the path each link leads to when the repo folder is in `root`.
+    /// `linksToUnarchivedFiles` with the path each link leads to when the repo folder is in `root`. The path leaves out a slash
+    /// at the end of the link's target. A link to a file can't be opened with one, but cleanup must still find that file.
     func unarchivedFiles(inRoot root: String) -> [(link: SymlinkRecord, path: String)] {
         guard providerId == .huggingFace else { return [] }
         // The repo folder may not exist here, so ".." can only be resolved by name.

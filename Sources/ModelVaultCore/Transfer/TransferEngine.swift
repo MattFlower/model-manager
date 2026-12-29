@@ -460,7 +460,7 @@ public actor TransferEngine {
             }
             let hasLocalCopy = localCopyPath != nil
             let unarchived = manifest.unarchivedFiles(inRoot: destRoot)
-            let missingCount = Self.missingFiles(among: unarchived, afterReplacing: destPath).count
+            let missingCount = Self.missingFiles(among: unarchived, of: manifest, afterReplacing: destPath).count
             let wouldReplaceWithIncomplete = hasLocalCopy && missingCount > 0
             if missingCount > 0 {
                 warnings.append(SafetyWarning(
@@ -570,12 +570,18 @@ public actor TransferEngine {
         )
     }
 
-    /// The paths of the `unarchived` files of an archive that won't be there once the local copy at `repoPath` has been
+    /// The paths of the `unarchived` files of `archive` that won't be there once the local copy at `repoPath` has been
     /// replaced.
     private static func missingFiles(
-        among unarchived: [(link: SymlinkRecord, path: String)], afterReplacing repoPath: String
+        among unarchived: [(link: SymlinkRecord, path: String)], of archive: ArchiveManifest, afterReplacing repoPath: String
     ) -> [String] {
-        unarchived.filter { !willWork($0.link, leadingTo: $0.path, afterReplacing: repoPath) }.map(\.path)
+        unarchived.filter { link, path in
+            // A link that ends in a slash or "/." works only if it leads to a folder, but `path` leaves that ending out. If the
+            // link may lead somewhere else than `path`, what is at `path` doesn't matter.
+            let endsLikeFolder = link.target.unicodeScalars.last == "/" || PathHelpers.components(link.target).last == "."
+            let needsFolder = endsLikeFolder && archive.leadsWhereItsNameSays(link)
+            return !willWork(link, leadingTo: needsFolder ? path + "/" : path, afterReplacing: repoPath)
+        }.map(\.path)
     }
 
     /// Whether an archived link will work once the local copy at `repoPath` has been replaced. It must lead to a file
@@ -1474,7 +1480,7 @@ public actor TransferEngine {
                         // Pre-flight checked this too, but a linked file may have been deleted since. Keep this check right
                         // before the removal, after anything slow.
                         let unarchived = manifest.unarchivedFiles(inRoot: expandedRoot)
-                        if let missing = Self.missingFiles(among: unarchived, afterReplacing: finalDestURL.path).first {
+                        if let missing = Self.missingFiles(among: unarchived, of: manifest, afterReplacing: finalDestURL.path).first {
                             throw TransferError.linkedFileMissing(model: manifest.displayName, path: missing)
                         }
                         try fm.removeItem(at: finalDestURL)

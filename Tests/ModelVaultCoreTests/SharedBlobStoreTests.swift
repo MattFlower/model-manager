@@ -2288,6 +2288,7 @@ struct SharedBlobStoreTests {
         (link: "blobs/etag", target: "../../models--org--B/blobs/\(etag)", keeps: true),
         (link: "snapshots/rev1/direct.gguf", target: "../../../blobs/c3/\(xetHash)", keeps: true),
         (link: "snapshots/shard", target: "../../blobs/c3", keeps: true),
+        (link: "blobs/etag", target: "../../blobs/c3/\(xetHash)/", keeps: true), // Can't be opened, but names the file.
         (link: "blobs/etag", target: "../../blobs/aa/\(String(repeating: "aa", count: 32))", keeps: false),
         (link: "snapshots/rev1/model.gguf", target: "../../blobs/\(etag)", keeps: false),
     ])
@@ -2518,6 +2519,31 @@ struct SharedBlobStoreTests {
 
         try FileManager.default.removeItem(atPath: model.fullPath)
         #expect(await severities() == [.warning])
+    }
+
+    @Test("An archived link whose target ends like a folder's path doesn't work if a file is there", arguments: [
+        (ending: "", opensFile: true), ("/", false), ("//", false), ("/.", false), ("/./", false),
+    ])
+    func restoringLinkThatEndsLikeFolder(ending: String, opensFile: Bool) async throws {
+        let fixture = try Fixture(repos: ["Solo"])
+        defer { fixture.sandbox.cleanup() }
+        let model = try #require(await fixture.scan().models.first)
+        let file = try fixture.sandbox.writeFile(".cache/huggingface/hub/elsewhere/rev1/weights", data: Self.weights)
+        // `jump/..` is `elsewhere`, not `other`, where a file has the name of the folder.
+        try fixture.sandbox.writeFile("other/rev1", data: Self.weights)
+        let jump = fixture.sandbox.homeURL.appendingPathComponent("other/jump")
+        try FileManager.default.createSymbolicLink(at: jump, withDestinationURL: file.deletingLastPathComponent())
+        func isBlocked(_ target: String) async throws -> Bool {
+            let archive = try fixture.archiveLinksOnly(model, links: [SymlinkRecord(linkPath: "link", target: target)])
+            defer { try? FileManager.default.removeItem(at: fixture.vault.archiveDirectoryURL(for: archive)) }
+            return await fixture.engine.preflightRestore(manifests: [archive], options: fixture.options).hasBlockingIssues
+        }
+
+        for folder in [file.deletingLastPathComponent().path, "../elsewhere/rev1"] {
+            #expect(try await isBlocked(folder + "/weights" + ending) == !opensFile)
+            #expect(try await !isBlocked(folder + ending))
+        }
+        #expect(try await !isBlocked(jump.path + "/../rev1" + ending))
     }
 
     enum AccentedPath: CaseIterable {
