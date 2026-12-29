@@ -516,7 +516,7 @@ enum HuggingFaceSharedBlobStore {
         blobURL.appendingPathExtension("refs")
     }
 
-    /// The `.refs` entries that still link to `blobURL`, maybe with repeats, or nil if the store or its manifest can't be trusted.
+    /// The `.refs` entries that still link to `blobURL`, or nil if the store or its manifest can't be trusted.
     /// Entries are hints: each one is checked on disk. A link to another name of the file, such as a hard link in a repo that
     /// was put back from the Trash, counts only if that name is in the store or in one of `folders`.
     private static func liveReferences(to blobURL: URL, orToHardLinksIn folders: Set<FileIdentity> = []) -> [String]? {
@@ -536,8 +536,9 @@ enum HuggingFaceSharedBlobStore {
         let lines = manifest.utf8.split(separator: UInt8(ascii: "\n")).flatMap { line in
             (line.last == UInt8(ascii: "\r") ? [line, line.dropLast()] : [line]).map { String(Substring($0)) }
         }.filter { !$0.isEmpty }
-        // Not a set of strings, because some volumes can hold two names that are equal as strings but not as bytes.
-        let entries = entriesByAnyLineBreak + lines
+        // Compared in UTF-8, because some volumes can hold two names that are equal as strings but not as bytes.
+        var seen: Set<Data> = []
+        let entries = (entriesByAnyLineBreak + lines).filter { seen.insert(Data($0.utf8)).inserted }
 
         var live: [String] = []
         for entry in entries {
