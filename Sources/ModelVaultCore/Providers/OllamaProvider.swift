@@ -112,6 +112,14 @@ public struct OllamaProvider: ModelProvider {
     }
 
     public func scan(root: DiscoveredRoot, env: ProviderEnvironment, installStatus: AppInstallStatus) async throws -> [LocalModel] {
+        await scanCountingBlobs(root: root, env: env, installStatus: installStatus).models
+    }
+
+    /// Also returns how many models use each blob, as `liveLocalBlobRefCounts` does. If a manifest can't be read, that is an
+    /// error, and every blob of the models is marked as shared.
+    func scanCountingBlobs(
+        root: DiscoveredRoot, env: ProviderEnvironment, installStatus: AppInstallStatus
+    ) async -> (models: [LocalModel], blobRefCounts: Result<[String: Int], any Error>) {
         let fm = FileManager.default
         let rootURL = URL(fileURLWithPath: root.path)
         // Canonical, so that a scan of a folder around this one lists the blobs under the same paths.
@@ -125,7 +133,6 @@ public struct OllamaProvider: ModelProvider {
         }
 
         var parsed: [ParsedModel] = []
-        var globalBlobRefCounts: [String: Int] = [:]
         var seenFolders: Set<FileIdentity> = []
 
         let entriesByName = Dictionary(grouping: Self.manifestEntries(in: rootURL, seenFolders: &seenFolders)) {
@@ -141,9 +148,6 @@ public struct OllamaProvider: ModelProvider {
             }
             // A link can lead to a manifest that is gone. The model still works if it has another one.
             guard entries.contains(where: { fm.fileExists(atPath: $0.url.path) }) else { continue }
-            for digest in digests {
-                globalBlobRefCounts[digest, default: 0] += 1
-            }
 
             func rank(_ entry: OllamaManifestEntry) -> Int {
                 if !fm.fileExists(atPath: entry.url.path) { return 3 }
@@ -154,14 +158,18 @@ public struct OllamaProvider: ModelProvider {
             parsed.append(ParsedModel(name: name, entries: entries, digests: digests.sorted()))
         }
 
+        // Step 2: Count the users of each blob like cleanup does, so that a scan doesn't promise space that cleanup won't free.
         let otherFolders = await discoverRoots(env: env).filter { $0.canonicalPath != root.canonicalPath }
             .map { OtherOllamaFolder(path: $0.path, besides: root.path) }
-        // Nil if a manifest there can't be read, because that model might use any blob.
-        let blobsUsedInOtherFolders = try? otherFolders.filter(\.mayHaveSharedBlobsInScan).reduce(into: Set<String>()) {
-            $0.formUnion(try Self.usedBlobs(in: $1.path, seenFolders: &seenFolders))
-        }
+        // Without any folder for manifests, which Ollama deletes when they are empty, there are no models.
+        let blobRefCounts = Self.manifestsFolders(in: root.path).allSatisfy(Self.isMissing)
+            ? .success([:]) : Result { try Self.liveLocalBlobRefCounts(in: root.path, otherFolders: otherFolders) }
+        // A model may have been updated since step 1. Its files as listed here count too, so that none of them looks unshared.
+        let listedRefCounts = parsed.flatMap { Set($0.digests.map { $0.lowercased() }) }
+            .reduce(into: [:]) { counts, name in counts[name, default: 0] += 1 }
+        let knownRefCounts = try? blobRefCounts.get().merging(listedRefCounts, uniquingKeysWith: max)
 
-        // Step 2: Build LocalModel entries with accurate exclusive vs shared blob accounting
+        // Step 3: Build LocalModel entries with accurate exclusive vs shared blob accounting
         var models: [LocalModel] = []
         for item in parsed.sorted(by: { $0.name.path < $1.name.path }) {
             let mainEntry = item.entries[0]
@@ -191,8 +199,7 @@ public struct OllamaProvider: ModelProvider {
                     continue
                 }
                 let bAttrs = PathHelpers.fileAttributes(at: blobURL)
-                let refCount = globalBlobRefCounts[blobName] ?? 1
-                let mayBeUsedInOtherFolders = blobsUsedInOtherFolders?.contains(blobName.lowercased()) ?? true
+                let mayHaveOtherUsers = knownRefCounts.map { ($0[blobName.lowercased()] ?? 0) > 1 } ?? true
                 let hardLinkID = PathHelpers.hardLinkID(ofFileAt: blobURL)
                 let expectedSHA = blobName.hasPrefix("sha256-") ? String(blobName.dropFirst("sha256-".count)) : nil
 
@@ -204,7 +211,7 @@ public struct OllamaProvider: ModelProvider {
                     sha256: expectedSHA,
                     modifiedAt: bAttrs.modified,
                     accessedAt: bAttrs.accessed,
-                    isSharedBlob: refCount > 1 || mayBeUsedInOtherFolders || hardLinkID != nil,
+                    isSharedBlob: mayHaveOtherUsers || hardLinkID != nil,
                     hardLinkID: hardLinkID
                 ))
 
@@ -253,7 +260,7 @@ public struct OllamaProvider: ModelProvider {
             ))
         }
 
-        return models
+        return (models, blobRefCounts)
     }
 
     /// Re-computes how many models use each blob directly from disk (never relies on stale UI state before deleting blobs!).
@@ -284,19 +291,6 @@ public struct OllamaProvider: ModelProvider {
             for name in blobsByModel.values.joined() { counts[name, default: 0] += 1 }
         }
         return counts
-    }
-
-    /// The blobs that the models in a models folder use, in lower case as in `liveLocalBlobRefCounts`. Throws if any manifest
-    /// can't be read. For `seenFolders`, see `manifestPaths`.
-    private static func usedBlobs(in modelsRootPath: String, seenFolders: inout Set<FileIdentity>) throws -> Set<String> {
-        var used: Set<String> = []
-        for path in try manifestPaths(in: modelsRootPath, seenFolders: &seenFolders, onUnreadable: { throw $0 }) {
-            guard let names = blobNames(inManifestAt: URL(fileURLWithPath: path), modelsRootPath: modelsRootPath) else {
-                throw UnreadableOllamaManifest(path: path)
-            }
-            used.formUnion(names.map { $0.lowercased() })
-        }
-        return used
     }
 
     private static func manifestsFolders(in modelsRootPath: String) -> [String] {

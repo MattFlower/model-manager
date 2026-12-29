@@ -105,6 +105,9 @@ struct ModelVaultCLI {
         case let error?:
             print("Not every archive in the vault can be read, so no shared Hugging Face file counts as reclaimable. (\(MessageText.message(of: error)))")
         }
+        for warning in scan.warnings {
+            print(warning.text)
+        }
         print("")
 
         if visibleModels.isEmpty {

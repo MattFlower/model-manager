@@ -204,6 +204,43 @@ struct HardLinkTests {
         }
     }
 
+    @Test("Ollama blobs go with a selected folder that holds all their names, even if a manifest there can't be read (MM-45)",
+          arguments: [nil, ".ollama/models/llama.gguf", "elsewhere/llama.gguf"])
+    func ollamaBlobsInSelectedFolderWithUnreadableManifest(otherName: String?) async throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        let blobs = try sandbox.createOllamaSharedBlobFixtures()
+        try sandbox.writeFile(".ollama/models/manifests/registry.ollama.ai/library/llama3-coder/8b", data: Data())
+        let root = sandbox.homeURL.appendingPathComponent(".ollama/models")
+        let sharedBlob = root.appendingPathComponent("blobs/\(blobs.sharedBlobName)")
+        if let otherName { _ = try link(sharedBlob, to: otherName, in: sandbox) }
+        let keptBytes = otherName == "elsewhere/llama.gguf" ? PathHelpers.fileAttributes(at: sharedBlob).allocated : 0
+        let bytes = [blobs.sharedBlobName, blobs.uniqueBlob1].reduce(0) {
+            $0 + PathHelpers.fileAttributes(at: root.appendingPathComponent("blobs/\($1)")).allocated
+        }
+
+        let (scan, folder, tags) = try await scanOllamaFolderAsModel(in: sandbox)
+        try #require(tags.count == 1)
+        let engine = try engine(in: sandbox)
+        func saysOllamaFilesStay(_ models: [LocalModel]) async -> Bool {
+            await engine.preflightArchive(models: models, checkProcesses: false).warnings.contains {
+                $0.title == "Ollama files will stay on Mac"
+            }
+        }
+        for selection in [[folder], [folder, tags[0]], [tags[0], folder]] {
+            #expect(batch(selection, in: scan) == (scan.totalLocalAllocatedBytes - keptBytes, keptBytes))
+        }
+        #expect(await preview([folder], by: engine) == (scan.totalLocalAllocatedBytes - keptBytes, keptBytes))
+        #expect(await saysOllamaFilesStay([folder]) == false)
+        #expect(batch(tags, in: scan) == (tags[0].allocatedBytes - bytes, bytes))
+        // The check before archiving is more careful, because cleanup of the tag by itself keeps them.
+        for selection in [tags, [folder, tags[0]], [tags[0], folder]] {
+            let total = selection.count == 1 ? tags[0].allocatedBytes : scan.totalLocalAllocatedBytes
+            #expect(await preview(selection, by: engine) == (total - bytes, bytes))
+            #expect(await saysOllamaFilesStay(selection))
+        }
+    }
+
     @Test("A folder's name for an Ollama blob isn't taken for one in the blobs folder that differs only in how an accent is encoded")
     func ollamaBlobNamesWithEquivalentUnicode() {
         // macOS volumes don't allow both in one folder, but others do.

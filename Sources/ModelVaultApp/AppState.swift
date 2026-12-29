@@ -101,6 +101,8 @@ public final class AppState {
     public var pendingRequest: PendingTransferRequest?
     public var isPreparingPreFlight: Bool = false
     public var bannerMessage: String?
+    /// What the last scan couldn't read. Nil if there is nothing, or if the user closed the message.
+    public var scanWarningMessage: String?
     public var errorAlertMessage: String?
 
     // Activity & Transfers
@@ -386,6 +388,7 @@ public final class AppState {
         let vaultPath = config.vaultPath
         let needed = await sharedFilesNeeded(of: result.models, by: knownArchives)
         scanResult = result
+        scanWarningMessage = result.warnings.isEmpty ? nil : result.warnings.map(\.text).joined(separator: "\n")
         neededByArchives = config.vaultPath == vaultPath ? needed : needed.withoutArchives
 
         await syncVaultIndex()

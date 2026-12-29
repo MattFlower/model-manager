@@ -225,6 +225,9 @@ public struct SafetyWarning: Codable, Sendable, Hashable, Identifiable {
     public let title: String
     public let detail: String
 
+    /// For places that show a warning as plain text.
+    public var text: String { "\(title). \(detail)" }
+
     public init(id: String = UUID().uuidString, severity: Severity, title: String, detail: String) {
         self.id = id
         self.severity = severity

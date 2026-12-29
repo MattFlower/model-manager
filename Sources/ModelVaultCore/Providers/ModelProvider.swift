@@ -292,6 +292,7 @@ public final class ProviderRegistry: Sendable {
         var allModels: [LocalModel] = []
         var claimedCanonicalPaths = Set<String>()
         var storeHolders: [String: HuggingFaceSharedBlobStore.StoreHolders] = [:] // By hub folder.
+        var ollamaRefCounts: [String: [String: Int]] = [:] // By models folder.
 
         for entry in winningRoots.sorted(by: { $0.root.providerId.specificityRank < $1.root.providerId.specificityRank }) {
             let root = entry.root
@@ -313,6 +314,19 @@ public final class ProviderRegistry: Sendable {
                     let holders = HuggingFaceSharedBlobStore.StoreHolders(hubURL: URL(fileURLWithPath: root.path))
                     storeHolders[root.path] = holders
                     scanned = try huggingFace.scan(root: root, env: env, installStatus: status, holders: holders)
+                } else if let ollama = providerObj as? OllamaProvider {
+                    let result = await ollama.scanCountingBlobs(root: root, env: env, installStatus: status)
+                    scanned = result.models
+                    switch result.blobRefCounts {
+                    case .success(let counts):
+                        ollamaRefCounts[root.path] = counts
+                    case .failure(let error):
+                        let detail = "\(MessageText.message(of: error)) A model there might need any of the Ollama files stored with it, so none of those count as reclaimable. To fix this, repair or delete what can't be read."
+                        // Folders with the same `blobs` have the same problem.
+                        if !warnings.contains(where: { $0.detail == detail }) {
+                            warnings.append(SafetyWarning(severity: .warning, title: "Not every Ollama model can be read", detail: detail))
+                        }
+                    }
                 } else {
                     scanned = try await providerObj.scan(root: root, env: env, installStatus: status)
                 }
@@ -325,8 +339,8 @@ public final class ProviderRegistry: Sendable {
             } catch {
                 warnings.append(SafetyWarning(
                     severity: .warning,
-                    title: "Could not scan \(root.label)",
-                    detail: "\(root.path): \(error.localizedDescription)"
+                    title: "Could not scan \(MessageText.singleLine(root.label))",
+                    detail: "\(MessageText.singleLine(root.path)): \(MessageText.message(of: error))"
                 ))
             }
         }
@@ -351,18 +365,6 @@ public final class ProviderRegistry: Sendable {
             return $0.displayName.localizedCaseInsensitiveCompare($1.displayName) == .orderedAscending
         }
 
-        // By models folder and then by blob name. The models are told apart by path, as in `computeBatchReclaimableBytes`,
-        // because two models folders can have the same manifests.
-        var ollamaBlobUsers: [String: [String: Set<Data>]] = [:]
-        for model in allModels where model.providerId == .ollama {
-            for folder in [model.rootPath] + model.otherOllamaFolders.filter(\.mayHaveSharedBlobsInScan).map(\.path) {
-                for blobName in model.ollamaBlobDigests {
-                    ollamaBlobUsers[folder, default: [:]][blobName.lowercased(), default: []].insert(Data(model.fullPath.utf8))
-                }
-            }
-        }
-        let ollamaRefCounts = ollamaBlobUsers.mapValues { $0.mapValues(\.count) }
-
         return ScanResult(
             models: allModels,
             roots: winningRoots.map(\.root),
@@ -372,13 +374,17 @@ public final class ProviderRegistry: Sendable {
         )
     }
 
+    /// Stands for the models that use an Ollama blob if they can't be counted: more than any selection has. It isn't `Int.max`,
+    /// because the blob still goes with a selected folder that holds all of its names.
+    private static let unknownUserCount = Int(Int32.max)
+
     /// How many models and other hard links keep each shared file of `models` on disk, keyed like
     /// `ScanResult.sharedBlobRefCounts`. `Int.max` when that can't be established. For each name of a file in a shared store,
     /// this also has how many of those are models that use the file by that name, under `storeNameKey`.
     ///
     /// `ollamaRefCounts` says how many models use each Ollama blob, by models folder and then by blob name in lower
     /// case, including the models in other folders with the same `blobs`. A blob that is missing from its folder's counts has
-    /// no users.
+    /// no users. If a folder is missing, its blobs count as having `unknownUserCount`.
     /// `storeHolders` is what the scan found in each Hugging Face hub folder. A hub folder that isn't in it is read now.
     static func holderCounts(
         for models: [LocalModel],
@@ -413,7 +419,8 @@ public final class ProviderRegistry: Sendable {
                         storeHolders[model.rootPath] = ofHub
                         holders = ofHub.count(of: url)
                     } else {
-                        holders = names - 1 + (ollamaRefCounts[model.rootPath].map { $0[url.lastPathComponent.lowercased()] ?? 0 } ?? 1)
+                        let users = ollamaRefCounts[model.rootPath].map { $0[url.lastPathComponent.lowercased()] ?? 0 }
+                        holders = names - 1 + (users ?? unknownUserCount)
                     }
                     if holders != .max { counts[storeNameKey(Data(path.utf8), ofFile: key)] = holders - (names - 1) }
                 }
