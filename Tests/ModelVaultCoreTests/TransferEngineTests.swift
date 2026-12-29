@@ -590,6 +590,16 @@ struct TransferEngineTests {
         let report = await engine.preflightRestore(manifests: [newlineArchive], options: options)
         let warning = try #require(report.blockingWarnings.first)
         #expect(warning.title == "Can't restore Solo\\nBeta through link")
+
+        // 8. A regular file occupying a parent folder blocks restore in pre-flight
+        try fm.removeItem(at: checkpointsDir)
+        try Data("not a folder".utf8).write(to: checkpointsDir)
+        let fileParentReport = await engine.preflightRestore(manifests: [comfyArchive], options: options)
+        #expect(fileParentReport.hasBlockingIssues)
+        #expect(fileParentReport.dryRunOperations.isEmpty)
+        await #expect(throws: TransferError.self) {
+            _ = try await engine.restore(manifest: comfyArchive, options: options)
+        }
     }
 
     @Test("Cleanup refuses to delete if a scanned model path was replaced by a symlink (MM-58)")
