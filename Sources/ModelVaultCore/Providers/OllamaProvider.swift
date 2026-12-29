@@ -49,11 +49,14 @@ struct UnreadableOllamaManifest: LocalizedError {
     var errorDescription: String? { "\(MessageText.singleLine(path)) can't be read." }
 }
 
-/// An Ollama models folder that was found along with the one that a model is in. Someone who uses two can make `blobs` in one
-/// a link to `blobs` in the other, and then the models of both use the same files.
+/// Another place for an Ollama models folder than the one that a model is in. Someone who uses two can make `blobs` in one a
+/// link to `blobs` in the other, and then the models of both use the same files.
+///
+/// In the scan, there may have been nothing, such as if the folder is on a disk that wasn't connected, or only a link to the
+/// model's own folder. There may be another folder by the time that files are deleted, so it counts then.
 public struct OtherOllamaFolder: Codable, Sendable, Hashable {
     public let path: String
-    /// False only if it was certain in the scan that the folders had different `blobs`.
+    /// False only if it was certain in the scan that there was no other folder with the same `blobs`.
     public let mayHaveSharedBlobsInScan: Bool
 
     /// `rootPath` is the models folder that the model is in.
@@ -62,6 +65,7 @@ public struct OtherOllamaFolder: Codable, Sendable, Hashable {
         do {
             let blobs = try Self.blobsFolder(in: rootPath)
             mayHaveSharedBlobsInScan = try blobs != nil && blobs == Self.blobsFolder(in: path)
+                && FileIdentity(fileStatus(path, followLinks: true)) != FileIdentity(fileStatus(rootPath, followLinks: true))
         } catch {
             mayHaveSharedBlobsInScan = true
         }
@@ -96,12 +100,17 @@ public struct OllamaProvider: ModelProvider {
     public init() {}
 
     public func discoverRoots(env: ProviderEnvironment) async -> [DiscoveredRoot] {
+        dedupeExistingDirectories(possibleRoots(env: env), providerId: id)
+    }
+
+    /// Where Ollama may keep models, whether or not there is a folder.
+    private func possibleRoots(env: ProviderEnvironment) -> [(path: String, label: String, source: String)] {
         var candidates: [(path: String, label: String, source: String)] = []
         if let custom = env.envVars["OLLAMA_MODELS"], !custom.isEmpty {
             candidates.append((env.expand(custom), "Ollama Models (env)", "env:OLLAMA_MODELS"))
         }
         candidates.append((env.expand("~/.ollama/models"), "Ollama Models", "default"))
-        return dedupeExistingDirectories(candidates, providerId: id)
+        return candidates
     }
 
     public func detectInstallStatus(env: ProviderEnvironment) async -> AppInstallStatus {
@@ -112,14 +121,14 @@ public struct OllamaProvider: ModelProvider {
     }
 
     public func scan(root: DiscoveredRoot, env: ProviderEnvironment, installStatus: AppInstallStatus) async throws -> [LocalModel] {
-        await scanCountingBlobs(root: root, env: env, installStatus: installStatus).models
+        scanCountingBlobs(root: root, env: env, installStatus: installStatus).models
     }
 
     /// Also returns how many models use each blob, as `liveLocalBlobRefCounts` does. If a manifest can't be read, that is an
     /// error, and every blob of the models is marked as shared.
     func scanCountingBlobs(
         root: DiscoveredRoot, env: ProviderEnvironment, installStatus: AppInstallStatus
-    ) async -> (models: [LocalModel], blobRefCounts: Result<[String: Int], any Error>) {
+    ) -> (models: [LocalModel], blobRefCounts: Result<[String: Int], any Error>) {
         let fm = FileManager.default
         let rootURL = URL(fileURLWithPath: root.path)
         // Canonical, so that a scan of a folder around this one lists the blobs under the same paths.
@@ -159,7 +168,8 @@ public struct OllamaProvider: ModelProvider {
         }
 
         // Step 2: Count the users of each blob like cleanup does, so that a scan doesn't promise space that cleanup won't free.
-        let otherFolders = await discoverRoots(env: env).filter { $0.canonicalPath != root.canonicalPath }
+        // In UTF-8, because some volumes can hold two names that are equal as strings but not as bytes.
+        let otherFolders = possibleRoots(env: env).filter { Data($0.path.utf8) != Data(root.path.utf8) }
             .map { OtherOllamaFolder(path: $0.path, besides: root.path) }
         // Without any folder for manifests, which Ollama deletes when they are empty, there are no models.
         let blobRefCounts = Self.manifestsFolders(in: root.path).allSatisfy(Self.isMissing)

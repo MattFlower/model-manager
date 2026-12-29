@@ -315,7 +315,7 @@ public final class ProviderRegistry: Sendable {
                     storeHolders[root.path] = holders
                     scanned = try huggingFace.scan(root: root, env: env, installStatus: status, holders: holders)
                 } else if let ollama = providerObj as? OllamaProvider {
-                    let result = await ollama.scanCountingBlobs(root: root, env: env, installStatus: status)
+                    let result = ollama.scanCountingBlobs(root: root, env: env, installStatus: status)
                     scanned = result.models
                     switch result.blobRefCounts {
                     case .success(let counts):
