@@ -2106,6 +2106,8 @@ public actor TransferEngine {
             let hash = try await FileHasher.hashFile(at: url, bypassCache: false).sha256
             guard let archived = manifestsByHash[hash] else { return archive.files }
             guard !archivedPaths.contains(path) else { continue }
+            // Restoring the archive would bring back a link to this file, but not the file.
+            guard !linkedPaths.contains(path) else { return archive.files }
             moved.append(ModelFileRecord(relativePath: path, sizeBytes: archived.sizeBytes, sha256: hash))
         }
         let missing = Set(manifests.map(\.relativePath).filter { !isOnMac($0) })

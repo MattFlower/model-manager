@@ -704,6 +704,24 @@ struct OllamaManifestsV2Tests {
         #expect(await fixture.names() == ["renamed:latest"])
     }
 
+    @Test("A linked manifest isn't deleted if the archive has only the link to it, even if it has the same manifest elsewhere")
+    func freeingModelWithLinkedManifestThatArchiveLacks() async throws {
+        let fixture = try Fixture()
+        defer { fixture.sandbox.cleanup() }
+        let contents = try Data(contentsOf: fixture.store.blob(fixture.derivedManifest))
+        try fixture.moveDerivedManifest(to: OllamaStore.Folder.legacy.rawValue, contents: contents)
+        try fixture.store.link(Fixture.derived, to: fixture.derivedManifest)
+        let archive = try await fixture.engine.archive(
+            model: fixture.model("derived:latest"), options: fixture.options(keepLocalCopy: true)
+        )
+        try #require(archive.symlinks.count == 1 && !archive.archivedOllamaBlobNames.contains(fixture.derivedManifest))
+
+        try fixture.store.addBlob(contents)
+        let model = try await fixture.model("derived:latest")
+        await expectLocalContentChanged { _ = try await fixture.engine.freeLocalSpaceIfArchived(model: model, manifest: archive) }
+        #expect(fixture.works(Fixture.derived, in: .legacy) && fixture.works(Fixture.derived, in: .v2))
+    }
+
     @Test("Freeing a model doesn't wait for a named pipe that replaced its moved manifest", .timeLimit(.minutes(1)))
     func movedManifestIsNamedPipe() async throws {
         let fixture = try Fixture()
