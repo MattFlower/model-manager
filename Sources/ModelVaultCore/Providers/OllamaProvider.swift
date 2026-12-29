@@ -125,9 +125,11 @@ public struct OllamaProvider: ModelProvider {
     }
 
     /// Also returns how many models use each blob, as `liveLocalBlobRefCounts` does. If a manifest can't be read, that is an
-    /// error, and every blob of the models is marked as shared.
+    /// error, and every blob of the models is marked as shared. `readLiveBlobs` reads the manifests again to count the users.
     func scanCountingBlobs(
-        root: DiscoveredRoot, env: ProviderEnvironment, installStatus: AppInstallStatus
+        root: DiscoveredRoot, env: ProviderEnvironment, installStatus: AppInstallStatus,
+        readLiveBlobs: (_ modelsRootPath: String, _ otherFolders: [OtherOllamaFolder]) throws -> [BlobsByModel]
+            = OllamaProvider.liveLocalBlobs
     ) -> (models: [LocalModel], blobRefCounts: Result<[String: Int], any Error>) {
         let fm = FileManager.default
         let rootURL = URL(fileURLWithPath: root.path)
@@ -172,12 +174,15 @@ public struct OllamaProvider: ModelProvider {
         let otherFolders = possibleRoots(env: env).filter { Data($0.path.utf8) != Data(root.path.utf8) }
             .map { OtherOllamaFolder(path: $0.path, besides: root.path) }
         // Without any folder for manifests, which Ollama deletes when they are empty, there are no models.
-        let blobRefCounts = Self.manifestsFolders(in: root.path).allSatisfy(Self.isMissing)
-            ? .success([:]) : Result { try Self.liveLocalBlobRefCounts(in: root.path, otherFolders: otherFolders) }
-        // A model may have been updated since step 1. Its files as listed here count too, so that none of them looks unshared.
-        let listedRefCounts = parsed.flatMap { Set($0.digests.map { $0.lowercased() }) }
-            .reduce(into: [:]) { counts, name in counts[name, default: 0] += 1 }
-        let knownRefCounts = try? blobRefCounts.get().merging(listedRefCounts, uniquingKeysWith: max)
+        let liveBlobs = Self.manifestsFolders(in: root.path).allSatisfy(Self.isMissing)
+            ? .success([]) : Result { try readLiveBlobs(root.path, otherFolders) }
+        // Models may have been updated since step 1. Each one counts for its files as listed here and for those that it uses
+        // now. Two totals can't be compared instead, because a file may have gone from one model to another.
+        let listedBlobs = BlobsByModel(uniqueKeysWithValues: parsed.map { ($0.name, Set($0.digests.map { $0.lowercased() })) })
+        let knownRefCounts = (try? liveBlobs.get()).map { folders in
+            let inThisFolder = (folders.first ?? [:]).merging(listedBlobs) { $0.union($1) }
+            return Self.refCounts(of: [inThisFolder] + folders.dropFirst())
+        }
 
         // Step 3: Build LocalModel entries with accurate exclusive vs shared blob accounting
         var models: [LocalModel] = []
@@ -263,27 +268,40 @@ public struct OllamaProvider: ModelProvider {
             ))
         }
 
-        return (models, blobRefCounts)
+        return (models, liveBlobs.map(Self.refCounts))
+    }
+
+    /// The names of the blobs that each model in a models folder uses, in lower case, because two manifests may write a digest
+    /// differently.
+    typealias BlobsByModel = [OllamaModelName: Set<String>]
+
+    private static func refCounts(of folders: [BlobsByModel]) -> [String: Int] {
+        folders.flatMap(\.values).joined().reduce(into: [:]) { counts, name in counts[name, default: 0] += 1 }
     }
 
     /// Re-computes how many models use each blob directly from disk (never relies on stale UI state before deleting blobs!).
     /// Also counts the models in those of `otherFolders` that have the same `blobs` now.
-    /// Keyed by blob name in lower case, because two manifests may write a digest differently, and without hard links, so
-    /// these can't be used as `ScanResult.sharedBlobRefCounts`.
+    /// Keyed by blob name in lower case, as in `BlobsByModel`, and without hard links, so these can't be used as
+    /// `ScanResult.sharedBlobRefCounts`.
     /// Throws if any manifest can't be read, because that model might use any blob.
     public static func liveLocalBlobRefCounts(
         in modelsRootPath: String, otherFolders: [OtherOllamaFolder] = []
     ) throws -> [String: Int] {
+        refCounts(of: try liveLocalBlobs(in: modelsRootPath, otherFolders: otherFolders))
+    }
+
+    /// The blobs behind `liveLocalBlobRefCounts`: first those of the models in `modelsRootPath`, then those of each other
+    /// folder that counts.
+    static func liveLocalBlobs(in modelsRootPath: String, otherFolders: [OtherOllamaFolder]) throws -> [BlobsByModel] {
         let rootPath = URL(fileURLWithPath: modelsRootPath).path
         // Another folder may have neither, if it has no models.
         let manifestsFolders = manifestsFolders(in: rootPath)
         guard !manifestsFolders.allSatisfy(isMissing) else { throw UnreadableOllamaManifest(path: manifestsFolders[0]) }
 
         let otherPaths = try otherFolders.filter { try $0.sharesBlobs(with: rootPath) }.map { URL(fileURLWithPath: $0.path).path }
-        var counts: [String: Int] = [:]
         var seenFolders: Set<FileIdentity> = []
-        for folder in [rootPath] + otherPaths {
-            var blobsByModel: [OllamaModelName: Set<String>] = [:]
+        return try ([rootPath] + otherPaths).map { folder in
+            var blobsByModel: BlobsByModel = [:]
             for path in try manifestPaths(in: folder, seenFolders: &seenFolders, onUnreadable: { throw $0 }) {
                 guard let names = blobNames(inManifestAt: URL(fileURLWithPath: path), modelsRootPath: folder) else {
                     throw UnreadableOllamaManifest(path: path)
@@ -291,9 +309,8 @@ public struct OllamaProvider: ModelProvider {
                 let name = OllamaModelName(manifestPath: String(path.dropFirst(folder.count + 1)))
                 blobsByModel[name, default: []].formUnion(names.map { $0.lowercased() })
             }
-            for name in blobsByModel.values.joined() { counts[name, default: 0] += 1 }
+            return blobsByModel
         }
-        return counts
     }
 
     private static func manifestsFolders(in modelsRootPath: String) -> [String] {
