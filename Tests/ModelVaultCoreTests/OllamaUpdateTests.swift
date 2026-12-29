@@ -298,10 +298,18 @@ struct OllamaUpdateTests {
         #expect(fixture.hasLocalCopy(of: complete) && fixture.exists(fixture.oldBlob))
     }
 
+    enum SpecialCase: CaseIterable {
+        case none
+        /// Another model whose manifest can't be read is added during cleanup.
+        case otherManifestIsUnreadable
+        /// The model's manifest names the missing file twice, once in capitals.
+        case digestIsInBothCases
+    }
+
     /// Cleanup removes the manifest first, so the test can add the file once that is in the Trash.
     @Test("A missing file of an Ollama model that finishes downloading during cleanup stays (MM-51)",
-          arguments: [false, true], [false, true])
-    func missingFileIsDownloadedDuringCleanup(archivesFirst: Bool, addsUnreadableManifest: Bool) async throws {
+          arguments: [false, true], SpecialCase.allCases)
+    func missingFileIsDownloadedDuringCleanup(archivesFirst: Bool, specialCase: SpecialCase) async throws {
         let fixture = try Fixture()
         defer { fixture.sandbox.cleanup() }
         let data = try Data(contentsOf: fixture.oldBlob)
@@ -310,9 +318,20 @@ struct OllamaUpdateTests {
         let others = await ProviderRegistry().scanAll(env: fixture.sandbox.environment()).models
             .filter { $0.providerId == .ollama && $0.displayName != "llama3:8b" }
         for other in others { try FileManager.default.removeItem(atPath: other.fullPath) }
+        let missingName = fixture.oldBlob.lastPathComponent
+        if specialCase == .digestIsInBothCases {
+            let manifest = URL(fileURLWithPath: try await fixture.scan().fullPath)
+            let hash = String(missingName.dropFirst("sha256-".count))
+            let old = try String(contentsOf: manifest, encoding: .utf8)
+            let new = old.replacing(#/"layers"\s*:\s*\[/#) { "\($0.output){\"digest\": \"sha256:\(hash.uppercased())\"}, " }
+            try #require(new != old)
+            try Data(new.utf8).write(to: manifest)
+        }
         let model = try await fixture.scan()
         try #require(model.hasIncompleteFiles)
-        let archivedBlobs = Set(model.ollamaBlobDigests).subtracting([fixture.oldBlob.lastPathComponent])
+        let missingNames = Set(model.ollamaBlobDigests.filter { $0.lowercased() == missingName })
+        try #require(missingNames.count == (specialCase == .digestIsInBothCases ? 2 : 1))
+        let archivedBlobs = Set(model.ollamaBlobDigests).subtracting(missingNames)
         try #require(!archivedBlobs.isEmpty)
 
         let trash = FakeTrash(folder: fixture.sandbox.baseURL.appendingPathComponent("trash"))
@@ -322,7 +341,7 @@ struct OllamaUpdateTests {
         let engine = fixture.engine(trash: trash) { [oldBlob = fixture.oldBlob] trashed in
             guard trashed.lastPathComponent == manifestName else { return }
             try data.write(to: oldBlob)
-            guard addsUnreadableManifest else { return }
+            guard specialCase == .otherManifestIsUnreadable else { return }
             try FileManager.default.createDirectory(at: otherManifest.deletingLastPathComponent(), withIntermediateDirectories: true)
             try Data("{".utf8).write(to: otherManifest)
         }
@@ -334,18 +353,19 @@ struct OllamaUpdateTests {
         }
         #expect(!fixture.hasLocalCopy(of: model))
         #expect(fixture.exists(fixture.oldBlob))
-        #expect(Set(trash.items) == (addsUnreadableManifest ? [] : archivedBlobs).union([manifestName]))
+        #expect(Set(trash.items) == (specialCase == .otherManifestIsUnreadable ? [] : archivedBlobs).union([manifestName]))
         let audit = try #require(
             try await fixture.database.fetchAuditLog().first { $0.action == (archivesFirst ? "delete_local" : "archive") }
         )
-        #expect(audit.detail.contains(
-            ". 1 file(s) in blobs/ stayed on the Mac, because the archive lacks them: \(fixture.oldBlob.lastPathComponent)"
-        ))
-        #expect(audit.detail.contains(". Its files in blobs/ stayed on the Mac") == addsUnreadableManifest)
+        let note = ". 1 file(s) in blobs/ stayed on the Mac, because the archive lacks them: "
+        #expect(missingNames.contains { audit.detail.contains(note + $0) })
+        #expect(audit.detail.contains(". Its files in blobs/ stayed on the Mac") == (specialCase == .otherManifestIsUnreadable))
 
-        // The archive brings back the rest.
+        // The archive brings back the rest. If the volume doesn't ignore case, the file in capitals is still missing.
+        func isMissing(_ name: String) -> Bool { !fixture.exists(fixture.blobsFolder.appendingPathComponent(name)) }
+        let stillMissing = missingNames.filter(isMissing)
         _ = try await fixture.engine().restore(manifest: archive, options: fixture.options())
-        #expect(try await fixture.scan().hasIncompleteFiles == false)
+        #expect(try await fixture.scan().ollamaBlobDigests.filter(isMissing) == stillMissing.sorted())
     }
 
     @Test("An Ollama model that still lacks a file can be archived as it is")
