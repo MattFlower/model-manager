@@ -2995,6 +2995,35 @@ struct SharedBlobStoreTests {
         #expect(fixture.storeBlobExists)
     }
 
+    @Test("Cleanup deletes a stored file only if no archive needs it when the provider's folder is a link (MM-74)", arguments: [false, true])
+    func archivesBehindLinkedProviderFolder(isLinksOnly: Bool) async throws {
+        let fixture = try Fixture(repos: ["A", "B"])
+        defer { fixture.sandbox.cleanup() }
+        let fm = FileManager.default
+        let models = await fixture.scan().models.sorted { $0.displayName < $1.displayName }
+        try #require(models.count == 2)
+        if isLinksOnly {
+            try fixture.archiveLinksOnly(models[0])
+            try fm.removeItem(atPath: models[0].fullPath)
+        } else {
+            _ = try await fixture.engine.archive(model: models[0], options: fixture.options)
+        }
+        try #require(fixture.storeBlobExists)
+        let link = fixture.vault.archivesRootURL.appendingPathComponent("huggingface")
+        let disk = fixture.sandbox.baseURL.appendingPathComponent("disk")
+        try fm.moveItem(at: link, to: disk)
+        try fm.createSymbolicLink(at: link, withDestinationURL: disk)
+        try fm.removeItem(at: fixture.vault.indexRootURL)
+
+        let model = try #require(await fixture.scan().models.first)
+        let report = await fixture.engine.preflightArchive(models: [model], options: fixture.options, checkProcesses: false)
+        let blobBytes = PathHelpers.fileAttributes(at: fixture.storeBlob).allocated
+        #expect(report.sharedLocalBytesRetained == (isLinksOnly ? blobBytes : 0))
+        #expect(try await fixture.freeLocalCopy(of: model) == report.reclaimableLocalBytes)
+        #expect(!fm.fileExists(atPath: model.fullPath))
+        #expect(fixture.storeBlobExists == isLinksOnly)
+    }
+
     @Test(
         "Cleanup still deletes an unused stored file after the index is lost if every archive holds its own copy",
         arguments: [false, true]
