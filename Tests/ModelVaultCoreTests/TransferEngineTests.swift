@@ -2032,8 +2032,52 @@ struct TransferEngineTests {
         #expect(try await archives.engine.verifyArchive(manifest: archives.kept).isHealthy)
         try await archives.engine.deleteArchive(manifest: archives.deleted)
         #expect(!archives.exists(archives.vault.archiveDirectoryURL(for: archives.deleted)))
+        #expect(!archives.exists(archives.unsharedBlob))
+        #expect(archives.exists(archives.sharedBlob))
         #expect(linkTarget(link) == target)
         #expect(try archives.vault.loadAllManifests().map(\.archiveId) == [archives.kept.archiveId])
+    }
+
+    @Test("Deleting an Ollama archive deletes the files that only it used if a folder in the vault is a working link (MM-74)", arguments: [
+        (folder: "archives", target: "../moved"), ("archives/ollama", "../../moved"), ("archives/ollama", "../.moved"),
+        (".staging", "../moved"),
+    ], [false, true])
+    func blobsAreDeletedIfFolderIsWorkingLink(linked: (folder: String, target: String), isKeptArchiveListed: Bool) async throws {
+        let archives = try await OllamaArchives(options: testOptions)
+        defer { archives.sandbox.cleanup() }
+        let fm = FileManager.default
+        let link = archives.vault.rootURL.appendingPathComponent(linked.folder)
+        try fm.moveItem(atPath: link.path, toPath: link.deletingLastPathComponent().path + "/" + linked.target)
+        try fm.createSymbolicLink(atPath: link.path, withDestinationPath: linked.target)
+        // Then only the manifest behind the link says which files the other archive needs.
+        if !isKeptArchiveListed { try fm.removeItem(at: archives.vault.indexFileURL(for: archives.kept.archiveId)) }
+
+        try await archives.engine.deleteArchive(manifest: archives.deleted)
+        #expect(!archives.exists(archives.vault.archiveDirectoryURL(for: archives.deleted)))
+        #expect(Set(try archives.blobNames()) == Set(archives.kept.ollamaBlobNames))
+        #expect(linkTarget(link) == linked.target)
+        let left = try archives.vault.everyArchive(index: archives.vault.loadManifestIndex())
+        #expect(left.map(\.manifest.archiveId) == [archives.kept.archiveId])
+        // Relative to the vault, not where the link leads.
+        #expect(left.map(\.unlistedFolder) == [isKeptArchiveListed ? nil : archives.kept.archiveFolderRelativePath])
+        let audit = try #require(try await archives.database.fetchAuditLog().first { $0.action == "delete_archive" })
+        #expect(audit.status == "completed")
+        #expect(!audit.detail.contains("ollama-blobs/"))
+        #expect(try await archives.engine.verifyArchive(manifest: archives.kept).isHealthy)
+    }
+
+    @Test("Deleting an Ollama archive keeps every shared file if another provider's folder is a broken link")
+    func blobsAreKeptIfAnotherProvidersFolderIsBrokenLink() async throws {
+        let archives = try await OllamaArchives(options: testOptions)
+        defer { archives.sandbox.cleanup() }
+        let link = archives.vault.archivesRootURL.appendingPathComponent("ollama-old")
+        try FileManager.default.createSymbolicLink(atPath: link.path, withDestinationPath: "/nonexistent/disk")
+        let names = Set(try archives.blobNames())
+
+        try await archives.engine.deleteArchive(manifest: archives.deleted)
+        #expect(Set(try archives.blobNames()) == names)
+        let audit = try #require(try await archives.database.fetchAuditLog().first { $0.action == "delete_archive" })
+        #expect(audit.detail.contains("ollama-blobs/"))
     }
 
     @Test("Deleting an archive whose folder is gone removes it from the index if the folder above it is a working link")

@@ -585,10 +585,11 @@ public struct VaultStore: Sendable {
 
     /// The entries of a folder in the vault that aren't plain files, as paths relative to the vault. Includes folders that
     /// are only marked as hidden, because they can be archives. Leaves out names that start with a dot: archive folders
-    /// never get one, but a NAS may keep system folders there.
+    /// never get one, but a NAS may keep system folders there. If `folder` is a link, such as after moving a provider's
+    /// archives, this lists the folder that it leads to. Throws if the link is broken, because archives may be behind it.
     private func subfolders(of folder: String) throws -> [String] {
         try FileManager.default.contentsOfDirectory(
-            at: rootURL.appendingPathComponent(folder, isDirectory: true),
+            at: PathHelpers.listableFolder(rootURL.appendingPathComponent(folder, isDirectory: true)),
             includingPropertiesForKeys: [.isRegularFileKey]
         ).filter {
             try $0.lastPathComponent.unicodeScalars.first != "."
