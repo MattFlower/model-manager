@@ -58,6 +58,14 @@ struct OllamaModelName: Hashable {
     /// archive can have such a path, and with the ID of the model in `folder`, archiving that one would delete it.
     private static func isPath(_ path: String, in folder: String) -> Bool { path.hasPrefix(folder + "/") }
 
+    /// Whether a manifest of the model could be at `path`, or in it if that is a folder. `path` is relative to the models folder
+    /// and is or is in a folder for manifests.
+    func canHaveManifest(atOrIn path: String) -> Bool {
+        let parts = path.split(separator: "/")
+        let rest = self.path.split(separator: "/").dropFirst(parts.count - 1)
+        return OllamaModelName(manifestPath: (parts + rest).joined(separator: "/")) == self
+    }
+
     /// Where Ollama looks for the model's manifest, relative to the models folder. Empty if it doesn't look for one with this
     /// name. The name can be from a damaged archive, so these never lead out of the folders for manifests.
     var usualManifestPaths: [String] {

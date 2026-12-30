@@ -1056,6 +1056,172 @@ struct OllamaManifestsV2Tests {
         #expect(fixture.hasEntry(Fixture.pulled, in: .legacy) && fixture.hasEntry(Fixture.pulled, in: .v2))
     }
 
+    // MARK: - Manifests that are easy to overlook (MM-73)
+
+    /// `all-minilm` as scanned with its manifest only in `manifests/registry.ollama.ai`, and an archive of that.
+    private func archivedLegacyModel(in fixture: Fixture) async throws -> (model: LocalModel, archive: ArchiveManifest) {
+        try FileManager.default.removeItem(at: fixture.store.entry(Fixture.pulled, in: .v2))
+        let model = try await fixture.model("all-minilm:latest")
+        try #require(model.ollamaManifestFiles == [model.relativePath] && model.symlinks.isEmpty)
+        return (model, try await fixture.engine.archive(model: model, options: fixture.options(keepLocalCopy: true)))
+    }
+
+    /// Expects that `model` can't be archived or removed, and that the check before archiving says so and names `path`.
+    private func expectHeldBack(
+        _ model: LocalModel, archivedAs archive: ArchiveManifest, becauseOf path: String, in fixture: Fixture
+    ) async throws {
+        let report = await fixture.engine.preflightArchive(models: [model], options: fixture.options(), checkProcesses: false)
+        #expect(report.hasBlockingIssues && report.archiveOrder.isEmpty)
+        #expect(report.blockingWarnings.map(\.title) == ["all-minilm:latest can't be archived"])
+        #expect(report.blockingWarnings.first?.detail.contains("(\(path) ") == true)
+        for keepsLocalCopy in [false, true] {
+            await expectLocalContentChanged {
+                _ = try await fixture.engine.archive(model: model, options: fixture.options(keepLocalCopy: keepsLocalCopy))
+            }
+        }
+        await expectLocalContentChanged { _ = try await fixture.engine.freeLocalSpaceIfArchived(model: model, manifest: archive) }
+        #expect(fixture.works(Fixture.pulled, in: .legacy))
+        #expect(try fixture.vault.loadAllManifests().map(\.archiveId) == [archive.archiveId])
+    }
+
+    private func setPermissions(_ permissions: Int, of url: URL) throws {
+        try FileManager.default.setAttributes([.posixPermissions: permissions], ofItemAtPath: url.path)
+    }
+
+    @Test("A model isn't archived or removed if it got a manifest that is a hard link to the scanned one", arguments: [
+        "manifests/ollama.com", "manifests-v2/ollama.com",
+    ], [true, false])
+    func newManifestIsHardLink(folder: String, canBeListed: Bool) async throws {
+        let fixture = try Fixture()
+        defer { fixture.sandbox.cleanup() }
+        let (model, archive) = try await archivedLegacyModel(in: fixture)
+        let path = "\(folder)/\(Fixture.pulled)"
+        let new = fixture.store.root.appendingPathComponent(path)
+        try FileManager.default.createDirectory(at: new.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try FileManager.default.linkItem(atPath: model.fullPath, toPath: new.path)
+        if !canBeListed { try setPermissions(0o111, of: new.deletingLastPathComponent()) }
+        defer { try? setPermissions(0o755, of: new.deletingLastPathComponent()) }
+        try await expectHeldBack(model, archivedAs: archive, becauseOf: path, in: fixture)
+
+        // After another scan, both are archived and removed.
+        try setPermissions(0o755, of: new.deletingLastPathComponent())
+        let rescanned = try await fixture.model("all-minilm:latest")
+        #expect(Set(rescanned.ollamaManifestFiles) == [model.relativePath, path])
+        let complete = try await fixture.engine.archive(model: rescanned, options: fixture.options())
+        #expect(Set(complete.files.map(\.relativePath)).isSuperset(of: [model.relativePath, path]))
+        #expect(await fixture.names() == ["derived:latest"])
+    }
+
+    @Test("A model isn't archived or removed if it may have another manifest in a folder that can't be opened", arguments: [
+        "manifests-v2", "manifests-v2/ollama.com", "manifests-v2/ollama.com/library", "manifests-v2/ollama.com/library/all-minilm",
+    ])
+    func newManifestIsInClosedFolder(path: String) async throws {
+        let fixture = try Fixture()
+        defer { fixture.sandbox.cleanup() }
+        let (model, archive) = try await archivedLegacyModel(in: fixture)
+        try fixture.store.link(Fixture.pulled, to: fixture.pulledManifest)
+        let folder = fixture.store.root.appendingPathComponent(path)
+        try setPermissions(0o000, of: folder)
+        defer { try? setPermissions(0o755, of: folder) }
+        try await expectHeldBack(model, archivedAs: archive, becauseOf: path, in: fixture)
+        // Another scan can't tell either.
+        try await expectHeldBack(fixture.model("all-minilm:latest"), archivedAs: archive, becauseOf: path, in: fixture)
+        // Restoring doesn't need to: Ollama can't open the folder either.
+        _ = try await fixture.engine.restore(manifest: archive, options: fixture.options())
+
+        try setPermissions(0o755, of: folder)
+        try await expectHeldBack(model, archivedAs: archive, becauseOf: "manifests-v2/ollama.com/\(Fixture.pulled)", in: fixture)
+        _ = try await fixture.engine.archive(model: fixture.model("all-minilm:latest"), options: fixture.options())
+        #expect(await fixture.names() == ["derived:latest"])
+    }
+
+    enum ClosedFolderName: CaseIterable { case linkToMissingFolder, alsoLinkedAsOtherModel, inCapitals }
+
+    @Test("A folder that can't be opened is noticed under each name that leads to it", arguments: ClosedFolderName.allCases)
+    func closedFolderWithOtherName(name: ClosedFolderName) async throws {
+        let fixture = try Fixture()
+        defer { fixture.sandbox.cleanup() }
+        let fm = FileManager.default
+        let (model, archive) = try await archivedLegacyModel(in: fixture)
+        let folder = fixture.store.entry(Fixture.pulled, in: .v2).deletingLastPathComponent()
+        let parent = folder.deletingLastPathComponent()
+        try fm.removeItem(at: folder)
+        var closed = folder
+        switch name {
+        case .linkToMissingFolder: // Such as on a disk that isn't connected.
+            try fm.createSymbolicLink(atPath: folder.path, withDestinationPath: "/nonexistent/\(UUID().uuidString)")
+        case .alsoLinkedAsOtherModel:
+            try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+            // Whichever order the folder is listed in, one of these comes before the folder itself.
+            for link in ["aaa", "zzz"] {
+                try fm.createSymbolicLink(at: parent.appendingPathComponent(link), withDestinationURL: folder)
+            }
+        case .inCapitals:
+            closed = parent.appendingPathComponent("ALL-MINILM")
+            try fm.createDirectory(at: closed, withIntermediateDirectories: true)
+            guard fm.fileExists(atPath: folder.path) else { return } // The volume is case-sensitive.
+        }
+        if name != .linkToMissingFolder { try setPermissions(0o000, of: closed) }
+        defer { if name != .linkToMissingFolder { try? setPermissions(0o755, of: closed) } }
+        let path = "manifests-v2/ollama.com/library/all-minilm" + (name == .inCapitals ? "/latest" : "")
+        try await expectHeldBack(model, archivedAs: archive, becauseOf: path, in: fixture)
+    }
+
+    @Test("A folder that can't be opened or listed doesn't keep a model from being archived if it can't have its manifest", arguments: [
+        ("manifests-v2/ollama.com/library/derived", 0o000), ("manifests-v2/example.com", 0o000), ("manifests-v2/ollama.com", 0o111),
+    ])
+    func closedFolderWithoutManifest(path: String, permissions: Int) async throws {
+        let fixture = try Fixture()
+        defer { fixture.sandbox.cleanup() }
+        let (model, _) = try await archivedLegacyModel(in: fixture)
+        let folder = fixture.store.root.appendingPathComponent(path)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try setPermissions(permissions, of: folder)
+        defer { try? setPermissions(0o755, of: folder) }
+        let report = await fixture.engine.preflightArchive(models: [model], options: fixture.options(), checkProcesses: false)
+        #expect(!report.hasBlockingIssues && report.archiveOrder == [0])
+        _ = try await fixture.engine.archive(model: model, options: fixture.options())
+        #expect(!fixture.hasEntry(Fixture.pulled, in: .legacy))
+    }
+
+    @Test("A model can be archived if the other spelling of its registry's name is too long for a folder")
+    func longRegistryName() async throws {
+        let fixture = try Fixture()
+        defer { fixture.sandbox.cleanup() }
+        // As long as a name can be. In the other spelling, ":" is "%3A".
+        let host = Array(repeating: String(repeating: "a", count: 62), count: 4).joined(separator: ".") + ":443"
+        try #require(host.utf8.count == 255)
+        try FileManager.default.removeItem(at: fixture.store.entry(Fixture.pulled, in: .v2))
+        let manifests = fixture.store.root.appendingPathComponent("manifests")
+        try FileManager.default.moveItem(
+            at: manifests.appendingPathComponent("registry.ollama.ai"), to: manifests.appendingPathComponent(host)
+        )
+        let model = try await fixture.model("\(host)/library/all-minilm:latest")
+        let report = await fixture.engine.preflightArchive(models: [model], options: fixture.options(), checkProcesses: false)
+        #expect(!report.hasBlockingIssues && report.archiveOrder == [0])
+        _ = try await fixture.engine.archive(model: model, options: fixture.options())
+        #expect(await fixture.names() == ["derived:latest"])
+    }
+
+    @Test("A scanned manifest isn't new if its folder is now found under another name too", arguments: [false, true])
+    func scannedFolderHasOtherName(isMoved: Bool) async throws {
+        let fixture = try Fixture()
+        defer { fixture.sandbox.cleanup() }
+        let fm = FileManager.default
+        let (model, archive) = try await archivedLegacyModel(in: fixture)
+        let manifests = fixture.store.root.appendingPathComponent("manifests")
+        let names = ["registry.ollama.ai", "ollama.com"]
+        if isMoved {
+            try fm.moveItem(at: manifests.appendingPathComponent(names[0]), to: manifests.appendingPathComponent(names[1]))
+        }
+        let (link, target) = isMoved ? (names[0], names[1]) : (names[1], names[0])
+        try fm.createSymbolicLink(atPath: manifests.appendingPathComponent(link).path, withDestinationPath: target)
+        let report = await fixture.engine.preflightArchive(models: [model], options: fixture.options(), checkProcesses: false)
+        #expect(!report.hasBlockingIssues && report.archiveOrder == [0])
+        _ = try await fixture.engine.freeLocalSpaceIfArchived(model: model, manifest: archive)
+        #expect(await fixture.names() == ["derived:latest"])
+    }
+
     @Test("Restoring replaces a local copy whose name is in other case, if the volume ignores case")
     func nameInOtherCase() async throws {
         let fixture = try Fixture()

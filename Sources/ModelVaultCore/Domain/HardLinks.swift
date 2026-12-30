@@ -23,6 +23,18 @@ struct FileIdentity: Hashable {
     var text: String { "\(device):\(inode)" }
 }
 
+/// Tells whether two paths that end in the same name are the same place, however the folders above it are spelled. Hard links
+/// to one file in two folders are two places. For a link, that is the place of the link itself.
+struct PlaceIdentity: Hashable {
+    let folder: FileIdentity
+    let item: FileIdentity
+
+    init(_ path: String) throws {
+        item = FileIdentity(try fileStatus(path, followLinks: false))
+        folder = FileIdentity(try fileStatus((path as NSString).deletingLastPathComponent, followLinks: true))
+    }
+}
+
 /// What `PathHelpers.walkDirectory` returns, and `LocalModel.unlistedHardLinks`.
 typealias ModelFolderWalk = (
     files: [ModelFileRecord], symlinks: [SymlinkRecord], totalBytes: Int64, allocatedBytes: Int64,

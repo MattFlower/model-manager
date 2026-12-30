@@ -165,7 +165,7 @@ public actor TransferEngine {
             warnings.append(SafetyWarning(
                 severity: .blockingModel,
                 title: "\(MessageText.singleLine(model.displayName)) can't be archived",
-                detail: "Its files on this Mac don't match the last scan (\(MessageText.singleLine(mismatch))). Rescan and try again. If a manifest can't be read, first repair or delete it."
+                detail: "Its files on this Mac don't match the last scan (\(MessageText.singleLine(mismatch))). Rescan and try again. If a manifest or folder can't be read, first repair or delete it."
             ))
         }
         var partsOfOthers: [LocalModel] = []
@@ -2598,10 +2598,11 @@ public actor TransferEngine {
     }
 
     /// How an Ollama model differs from the scan that `model` is from, for example because of `ollama pull`: its manifests
-    /// can't be read or name other blobs, it has a manifest that the scan didn't find or couldn't read, or `files`, which are
-    /// the files in the archive, lack one of its manifests or a blob that is on this Mac, or include one that is gone from
-    /// this Mac or has another size here. If `copiesFolder` is given, checks the copies of the manifests there, and not
-    /// whether `files` are still on this Mac. Nil if it doesn't differ, and for models that aren't Ollama's.
+    /// can't be read or name other blobs, it has a manifest that the scan didn't find or couldn't read, or may have one in a
+    /// folder that can't be opened, or `files`, which are the files in the archive, lack one of its manifests or a blob that is
+    /// on this Mac, or include one that is gone from this Mac or has another size here. If `copiesFolder` is given, checks the
+    /// copies of the manifests there, and not whether `files` are still on this Mac. Nil if it doesn't differ, and for models
+    /// that aren't Ollama's.
     private static func ollamaScanMismatch(
         of model: LocalModel, copiesFolder: URL? = nil, files: [ModelFileRecord]
     ) -> String? {
@@ -2611,11 +2612,17 @@ public actor TransferEngine {
         }
         guard blobNames == Set(model.ollamaBlobDigests) else { return "manifest names different files" }
         let rootURL = URL(fileURLWithPath: model.rootPath, isDirectory: true)
-        let scanned = itemIdentities(of: model.ollamaManifestFiles + model.symlinks.map(\.linkPath), in: rootURL)
-        for path in OllamaProvider.manifestPaths(ofModelAt: model.relativePath, in: model.rootPath)
-        where scanned.isDisjoint(with: itemIdentities(of: [path], in: rootURL)) {
-            return "\(path) is new or can't be read"
+        // By place, because a path may be spelled in another way now, and a new manifest can be a hard link to a scanned one.
+        func place(_ path: String) -> PlaceIdentity? { try? PlaceIdentity(rootURL.path + "/" + path) }
+        let scanned = Set((model.ollamaManifestFiles + model.symlinks.map(\.linkPath)).compactMap(place))
+        var unreadable: [String] = []
+        let manifests = OllamaProvider.manifestPaths(
+            ofModelAt: model.relativePath, in: model.rootPath, onUnreadable: { unreadable.append($0) }
+        )
+        if let new = manifests.first(where: { path in place(path).map { !scanned.contains($0) } ?? true }) {
+            return "\(new) is new or can't be read"
         }
+        if let path = unreadable.first { return "\(path) can't be read" }
         // The scan leaves out blobs that are missing, but they may have been downloaded since.
         let added = Set(blobNames.map { "blobs/\($0)" } + model.ollamaManifestFiles).subtracting(files.map(\.relativePath))
             .filter { FileManager.default.fileExists(atPath: rootURL.appendingPathComponent($0).path) }.sorted()
