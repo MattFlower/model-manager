@@ -317,7 +317,7 @@ public struct OllamaProvider: ModelProvider {
     /// Everything in the folders for manifests that isn't a folder. Follows links to folders, as Ollama does. Leaves out
     /// names that start with a dot, because a model's name can't. Calls `onUnreadable` for what can't be read.
     ///
-    /// Skips the folders in `seenFolders`, and adds those that it visits. Links can form loops, and two models folders can
+    /// Skips the folders in `seenFolders`, and adds those that it lists. Links can form loops, and two models folders can
     /// have the same manifests.
     private static func manifestPaths(
         in modelsRootPath: String, seenFolders: inout Set<FileIdentity>,
@@ -333,8 +333,9 @@ public struct OllamaProvider: ModelProvider {
                     manifests.append(path)
                     continue
                 }
-                guard seenFolders.insert(FileIdentity(item)).inserted else { continue }
+                guard !seenFolders.contains(FileIdentity(item)) else { continue }
                 let names = try FileManager.default.contentsOfDirectory(atPath: path).filter { !$0.hasPrefix(".") }
+                seenFolders.insert(FileIdentity(item))
                 itemsToVisit += names.map { path + "/" + $0 }
             } catch {
                 // Not an error if it is a link to a manifest that was deleted from `blobs/`.
@@ -517,23 +518,33 @@ public struct OllamaProvider: ModelProvider {
     }
 
     /// The manifests that the model with a manifest at `relativePath` has now, relative to the models folder, including links
-    /// to blobs that are gone.
-    static func manifestPaths(ofModelAt relativePath: String, in modelsRootPath: String) -> [String] {
+    /// to blobs that are gone. Calls `onUnreadable` with each path that can't be read where the model may have another one, such
+    /// as that of a folder that can't be opened.
+    static func manifestPaths(
+        ofModelAt relativePath: String, in modelsRootPath: String, onUnreadable: (String) -> Void = { _ in }
+    ) -> [String] {
         let rootPath = URL(fileURLWithPath: modelsRootPath).path
         let name = OllamaModelName(manifestPath: relativePath)
+        func relative(_ path: String) -> String { String(path.dropFirst(rootPath.count + 1)) }
         var seenFolders: Set<FileIdentity> = []
-        let listed = manifestPaths(in: rootPath, seenFolders: &seenFolders, onUnreadable: { _ in })
-            .map { String($0.dropFirst(rootPath.count + 1)) }
-            .filter { OllamaModelName(manifestPath: $0) == name }.sorted()
+        let listed = manifestPaths(in: rootPath, seenFolders: &seenFolders, onUnreadable: { item in
+            let path = relative(item.path)
+            // If a folder can't be listed but can be searched, the lookups below tell whether the manifest is there.
+            if name.canHaveManifest(atOrIn: path), access(item.path, X_OK) != 0 { onUnreadable(path) }
+        }).map(relative).filter { OllamaModelName(manifestPath: $0) == name }.sorted()
         // Listing misses those in a folder that can't be listed, and those with a name in other case on a volume that ignores
         // case. Ollama finds them by their path.
-        func identity(_ path: String) -> FileIdentity? {
-            (try? fileStatus(rootPath + "/" + path, followLinks: false)).map { FileIdentity($0) }
-        }
-        let listedItems = Set(listed.compactMap(identity))
+        let listedPlaces = Set(listed.compactMap { try? PlaceIdentity(rootPath + "/" + $0) })
         return listed + name.usualManifestPaths.filter { path in
-            guard let item = identity(path) else { return false }
-            return !listedItems.contains(item) && !PathHelpers.isDirectory(at: URL(fileURLWithPath: rootPath + "/" + path))
+            let fullPath = rootPath + "/" + path
+            do {
+                return try !listedPlaces.contains(PlaceIdentity(fullPath)) && !PathHelpers.isDirectory(at: URL(fileURLWithPath: fullPath))
+            } catch let error as POSIXError where [.ENOENT, .ENOTDIR, .ENAMETOOLONG].contains(error.code) {
+                return false // There is certainly nothing.
+            } catch {
+                onUnreadable(path)
+                return false
+            }
         }
     }
 
