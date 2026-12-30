@@ -2599,8 +2599,9 @@ public actor TransferEngine {
 
     /// How an Ollama model differs from the scan that `model` is from, for example because of `ollama pull`: its manifests
     /// can't be read or name other blobs, it has a manifest that the scan didn't find or couldn't read, or `files`, which are
-    /// the files in the archive, lack one of its manifests or a blob that is on this Mac. If `copiesFolder` is given, checks
-    /// the copies of the manifests there. Nil if it doesn't differ, and for models that aren't Ollama's.
+    /// the files in the archive, lack one of its manifests or a blob that is on this Mac, or include one that is gone from
+    /// this Mac or has another size here. If `copiesFolder` is given, checks the copies of the manifests there, and not
+    /// whether `files` are still on this Mac. Nil if it doesn't differ, and for models that aren't Ollama's.
     private static func ollamaScanMismatch(
         of model: LocalModel, copiesFolder: URL? = nil, files: [ModelFileRecord]
     ) -> String? {
@@ -2618,7 +2619,18 @@ public actor TransferEngine {
         // The scan leaves out blobs that are missing, but they may have been downloaded since.
         let added = Set(blobNames.map { "blobs/\($0)" } + model.ollamaManifestFiles).subtracting(files.map(\.relativePath))
             .filter { FileManager.default.fileExists(atPath: rootURL.appendingPathComponent($0).path) }.sorted()
-        return added.isEmpty ? nil : "new local file(s): \(added.prefix(3).joined(separator: ", "))"
+        guard added.isEmpty else { return "new local file(s): \(added.prefix(3).joined(separator: ", "))" }
+
+        // Once the files are copied, the archive has them, whatever happens to those on this Mac.
+        guard copiesFolder == nil else { return nil }
+        // Where the scan found each file, because it is copied from there. The files of an archive have no such path.
+        func url(of file: ModelFileRecord) -> URL {
+            file.absolutePath.map { URL(fileURLWithPath: $0) } ?? rootURL.appendingPathComponent(file.relativePath)
+        }
+        let missing = files.filter { !FileManager.default.fileExists(atPath: url(of: $0).path) }.map(\.relativePath).sorted()
+        guard missing.isEmpty else { return "missing local file(s): \(missing.prefix(3).joined(separator: ", "))" }
+        let resized = files.first { PathHelpers.fileAttributes(at: url(of: $0)).size != $0.sizeBytes }
+        return resized.map { "\($0.relativePath) size changed on disk" }
     }
 
     private struct LocalCleanupResult {

@@ -197,6 +197,49 @@ struct OllamaUpdateTests {
         )
     }
 
+    enum ChangedFile: CaseIterable {
+        case deletedBlob, shortenedBlob
+        /// It still names the same files.
+        case manifestWithSpaceAtEnd
+    }
+
+    @Test("An Ollama model with a file that is gone or has another size than in the scan can't be archived (MM-72)",
+          arguments: ChangedFile.allCases, [false, true])
+    func previewOfModelWithChangedFile(change: ChangedFile, keepsLocalCopy: Bool) async throws {
+        let fixture = try Fixture()
+        defer { fixture.sandbox.cleanup() }
+        let model = try await fixture.scan()
+        let reason: String
+        switch change {
+        case .deletedBlob:
+            try FileManager.default.removeItem(at: fixture.oldBlob)
+            reason = "missing local file(s): blobs/\(fixture.oldBlob.lastPathComponent)"
+        case .shortenedBlob:
+            try Data(contentsOf: fixture.oldBlob).dropLast().write(to: fixture.oldBlob)
+            reason = "blobs/\(fixture.oldBlob.lastPathComponent) size changed on disk"
+        case .manifestWithSpaceAtEnd:
+            let manifest = URL(fileURLWithPath: model.fullPath)
+            try (Data(contentsOf: manifest) + Data(" ".utf8)).write(to: manifest)
+            reason = "\(model.relativePath) size changed on disk"
+        }
+        try expectHeldBack(await fixture.preview([model]), because: reason)
+        await expectLocalContentChanged {
+            _ = try await fixture.engine().archive(model: model, options: fixture.options(keepLocalCopy: keepsLocalCopy))
+        }
+        #expect(fixture.hasLocalCopy(of: model))
+        #expect(try fixture.vault.loadAllManifests().isEmpty)
+        #expect(fixture.vault.listStaleStagingEntries().isEmpty) // It stopped before copying anything.
+
+        // After another scan, it can be archived, unless a file is damaged.
+        let rescanned = try await fixture.scan()
+        #expect(rescanned.hasIncompleteFiles == (change == .deletedBlob))
+        let report = await fixture.preview([rescanned])
+        #expect(!report.hasBlockingIssues && report.archiveOrder == [0] && report.blockingWarnings.isEmpty)
+        guard change != .shortenedBlob else { return }
+        _ = try await fixture.engine().archive(model: rescanned, options: fixture.options(keepLocalCopy: keepsLocalCopy))
+        #expect(fixture.hasLocalCopy(of: model) == keepsLocalCopy)
+    }
+
     @Test("An updated Ollama model doesn't keep the rest of a selection from being archived", arguments: [false, true])
     func previewOfSelectionWithUpdatedModel(updatedIsFirst: Bool) async throws {
         let fixture = try Fixture()
@@ -242,6 +285,24 @@ struct OllamaUpdateTests {
         #expect(fixture.exists(fixture.oldBlob) && fixture.exists(fixture.newBlob))
         #expect(try fixture.vault.loadAllManifests().map(\.archiveId) == [older.archiveId])
         #expect(try await fixture.engine().verifyArchive(manifest: older).isHealthy)
+    }
+
+    @Test("An Ollama model that is deleted after its files were copied is still archived (MM-72)")
+    func deletedWhileArchiving() async throws {
+        let fixture = try Fixture()
+        defer { fixture.sandbox.cleanup() }
+        let model = try await fixture.scan()
+        let last = try #require(model.files.last)
+        let copied = model.files.dropLast().compactMap(\.absolutePath)
+        try #require(copied.contains(model.fullPath) && copied.count == 2)
+
+        let hook = BeforeCopyHook(relativePath: last.relativePath) {
+            for path in copied { try FileManager.default.removeItem(atPath: path) }
+        }
+        let archive = try await fixture.engine(hook: hook).archive(model: model, options: fixture.options(keepLocalCopy: true))
+        #expect(try await fixture.engine().verifyArchive(manifest: archive).isHealthy)
+        _ = try await fixture.engine().restore(manifest: archive, options: fixture.options())
+        #expect(try await fixture.scan().hasIncompleteFiles == false)
     }
 
     @Test("An Ollama model whose manifest became unreadable after the scan isn't archived")
