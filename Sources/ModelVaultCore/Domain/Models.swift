@@ -908,13 +908,11 @@ public struct CatalogEntry: Sendable, Hashable, Identifiable {
 
         var archiveOfModel: [ID: ArchiveManifest] = [:]
         for id in modelIDs { archiveOfModel[id] = newestArchives.removeValue(forKey: id) }
-        // By key with all accents encoded in the same way.
-        func comparable(_ key: String) -> ID { ID(modelID: PathHelpers.pathOpenedByFileManager("/" + key)) }
-        lazy var otherArchives = Dictionary(grouping: newestArchives.values) { comparable($0.modelKey) }
         for id in modelIDs where archiveOfModel[id] == nil {
+            // Only the encodings that `ignoresAccentEncoding` is about, because a mixed one could still lead to something else.
             guard let model = localModels[id], model.ignoresAccentEncoding,
-                  let archive = otherArchives[comparable(model.id)]?
-                      .max(by: { ($0.archivedAt, $0.archiveId) < ($1.archivedAt, $1.archiveId) })
+                  let archive = [model.id.precomposedStringWithCanonicalMapping, model.id.decomposedStringWithCanonicalMapping]
+                      .compactMap({ newestArchives[ID(modelID: $0)] }).max(by: { $0.archivedAt < $1.archivedAt })
             else { continue }
             archiveOfModel[id] = newestArchives.removeValue(forKey: ID(modelID: archive.modelKey))
         }

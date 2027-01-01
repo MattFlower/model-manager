@@ -6,14 +6,13 @@ import Foundation
 extension PathHelpers {
     static func place(ofItemAt path: String) -> PlaceIdentity? { try? PlaceIdentity(path) }
 
-    /// The path that `FileManager` opens if it gets the absolute path `path`: with each accent after its letter. Unlike `==` on
-    /// strings, this keeps letters apart that only look the same, such as a K and the sign for kelvin.
+    /// The path that `FileManager` opens if it gets the absolute path `path`: with each accent after its letter.
     static func pathOpenedByFileManager(_ path: String) -> String {
         path.utf8.allSatisfy { $0 < 0x80 } ? path : URL(fileURLWithPath: path, isDirectory: false).path
     }
 
-    /// Whether `path` leads to the same item however its accents are encoded. False if nothing is there, or if there is only one
-    /// way to encode them.
+    /// Whether `path` leads to the same item if all of its accents are part of their letters, and if all are after them. False if
+    /// nothing is there, or if there is only one way to encode them.
     static func ignoresAccentEncoding(
         at path: String, place: (String) -> PlaceIdentity? = place(ofItemAt:)
     ) -> Bool {

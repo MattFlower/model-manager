@@ -592,7 +592,7 @@ public actor TransferEngine {
         var totalTransferBytes: Int64 = 0
         var bytesRequiredByVolume: [String: (probePath: String, bytes: Int64)] = [:]
         var seenRestoreOllamaBlobs = Set<String>()
-        var destinations = Set<String>()
+        var destinations = Set<Data>() // In UTF-8, because `==` also ignores the difference between a K and the sign for kelvin.
 
         for manifest in manifests {
             let name = MessageText.singleLine(manifest.displayName)
@@ -615,7 +615,7 @@ public actor TransferEngine {
                 }
             }
             // Such as of two archives whose paths differ only in how an accent is encoded, because restoring ignores that.
-            if !destinations.insert(resolvedDestURL.path).inserted {
+            if !destinations.insert(Data(resolvedDestURL.path.utf8)).inserted {
                 warnings.append(SafetyWarning(
                     severity: .blocking,
                     title: "Another selected archive would be restored to the same place as \(name)",

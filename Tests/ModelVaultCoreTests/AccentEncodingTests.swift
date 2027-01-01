@@ -96,6 +96,15 @@ struct AccentEncodingTests {
         #expect(listed(CatalogEntry.entries(models: models, archives: [archive("\(Self.composed)/K", id: "C")])) == [row("\(Self.decomposed)/K", "C")])
     }
 
+    @Test("An archive isn't listed with a model if its path encodes accents in a way that wasn't looked for on disk")
+    func mixedEncoding() {
+        let models = [model("\(Self.decomposed)/\(Self.decomposed)", ignoresAccentEncoding: true)]
+        let mixed = archive("\(Self.composed)/\(Self.decomposed)", id: "mixed")
+        let composed = archive("\(Self.composed)/\(Self.composed)", id: "C")
+        #expect(listed(CatalogEntry.entries(models: models, archives: [mixed])) == [row(models[0].displayName, nil), row(nil, "mixed")])
+        #expect(listed(CatalogEntry.entries(models: models, archives: [mixed, composed])) == [row(models[0].displayName, "C"), row(nil, "mixed")])
+    }
+
     @Test("Hard links to one file in two folders are two places")
     func hardLinksInTwoFolders() throws {
         let sandbox = try SyntheticSandbox()
@@ -125,6 +134,8 @@ struct AccentEncodingTests {
         }
         #expect(await blocking(archives) == ["Another selected archive would be restored to the same place as \(Self.decomposed)"])
         for archive in archives.prefix(2) { #expect(await blocking([archive, archives[2]]).isEmpty) }
+        // The sign for kelvin equals a K as a string, but `FileManager` keeps them apart.
+        #expect(await blocking(["K", "\u{212a}"].map { archive($0, id: $0, in: "~/models") }).isEmpty)
     }
 
     @Test("A model that was found by two scans is listed once")
