@@ -182,13 +182,14 @@ public actor TransferEngine {
 
         // Load existing vault manifests for duplicate detection (F4)
         let index = Result { try vault.loadManifestIndex() }
-        let existingArchiveByKey: [String: ArchiveManifest] = {
-            var map: [String: ArchiveManifest] = [:]
+        let existingArchiveByKey: [Data: ArchiveManifest] = { // In UTF-8, as in `isReplaced`.
+            var map: [Data: ArchiveManifest] = [:]
             for m in (try? index.get())?.manifests ?? [] {
-                if let prev = map[m.modelKey] {
-                    if m.archivedAt > prev.archivedAt { map[m.modelKey] = m }
+                let key = Data(m.modelKey.utf8)
+                if let prev = map[key] {
+                    if m.archivedAt > prev.archivedAt { map[key] = m }
                 } else {
-                    map[m.modelKey] = m
+                    map[key] = m
                 }
             }
             return map
@@ -206,7 +207,7 @@ public actor TransferEngine {
                 dryRun = []
             }
             let name = MessageText.singleLine(model.displayName)
-            if let existing = existingArchiveByKey[model.id] {
+            if let existing = existingArchiveByKey[Data(model.id.utf8)] {
                 let advice = existing.isIncomplete
                     ? "It's missing some of the model's files. Re-archiving will replace it after the new copy is verified."
                     : "Re-archiving will replace the previous archive after the new copy is verified; if local files are unchanged, use \"Free Mac\" instead."
@@ -1565,7 +1566,7 @@ public actor TransferEngine {
             vault.retryUnfinishedDeletions()
             // Safely supersede any older archive for the same modelKey now that the new archive is committed (F4)
             if let existingManifests = try? vault.loadAllManifests() {
-                for older in existingManifests where older.modelKey == manifest.modelKey && older.archiveId != manifest.archiveId {
+                for older in existingManifests where older.isReplaced(byModelWithID: manifest.modelKey) && older.archiveId != manifest.archiveId {
                     do {
                         try await deleteArchiveWithoutRetries(manifest: older, onWarning: onWarning)
                     } catch {

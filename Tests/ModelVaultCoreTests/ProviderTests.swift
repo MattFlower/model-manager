@@ -621,6 +621,32 @@ struct ProviderTests {
         #expect(!StrayModelScanner.isFolder(path, onTheWayTo: folder) { _ in one })
     }
 
+    @Test("Locations whose paths are equal as strings but not as bytes are one only if they are the same folder")
+    func locationsEqualAsStrings() throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        let one = FileIdentity(try fileStatus(sandbox.homeURL.path, followLinks: false))
+        let other = FileIdentity(try fileStatus(sandbox.binURL.path, followLinks: false))
+        func folder(_ path: String, _ identity: FileIdentity?) -> LocationFolder {
+            LocationFolder(canonicalPath: path) { _ in identity }
+        }
+        #expect(folder("/caf\u{e9}", one) != folder("/cafe\u{301}", other))
+        #expect(folder("/caf\u{e9}", one) == folder("/cafe\u{301}", one))
+        #expect(folder("/caf\u{e9}", nil) == folder("/cafe\u{301}", nil))
+    }
+
+    @Test("A custom folder that is given more than once, however its accent is encoded, is scanned once")
+    func repeatedCustomFolder() async throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        try sandbox.writeFile("caf\u{e9}/B/weights.gguf", data: Data(count: 4096))
+        let scan = await ProviderRegistry().scanAll(
+            env: sandbox.environment(), customFolders: ["~/caf\u{e9}", "~/caf\u{e9}", "~/cafe\u{301}"]
+        )
+        #expect(scan.roots.count == 1)
+        #expect(scan.models.map(\.displayName) == ["B"])
+    }
+
     @Test("A location typed with an accent encoded in another way than on disk is still recognised", arguments: [
         ("caf\u{e9}", "cafe\u{301}"), ("cafe\u{301}", "caf\u{e9}"),
     ])

@@ -71,7 +71,7 @@ struct ModelVaultCLI {
         let config = AppConfig.load()
         let registry = ProviderRegistry()
         let scan = await registry.scanAll(
-            customFolders: Array(Set(config.customFolders + customDirs)),
+            customFolders: config.customFolders + customDirs, // The scan leaves out repeats.
             includeStrayScanIn: strayDirs
         )
 

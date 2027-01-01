@@ -117,9 +117,12 @@ public struct SharedFilesNeededByArchives: Sendable {
                         paths.formUnion(blobs.map(\.path))
                     }
                 }
-                // Archiving a model again makes its old archive in the index go away.
-                let endsWithModel = archive.unlistedFolder == nil ? archive.manifest.modelKey : nil
-                return paths.isEmpty ? nil : Need(archive: archive, endsWithModel: endsWithModel, paths: paths)
+                guard !paths.isEmpty else { return nil }
+                // Archiving a model again makes its old archive in the index go away, but not one whose ID only looks the same.
+                let key = archive.manifest.modelKey
+                let isReplaced = archive.unlistedFolder == nil
+                    && !models.contains { $0.id == key && !archive.manifest.isReplaced(byModelWithID: $0.id) }
+                return Need(archive: archive, endsWithModel: isReplaced ? key : nil, paths: paths)
             }
             mayNeedAny = false
         case .failure(let error):
