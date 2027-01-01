@@ -550,7 +550,7 @@ struct OllamaUpdateTests {
         #expect(report.mismatches.first?.hasPrefix(damagesManifest ? "Size mismatch on manifests/" : "Missing file: blobs/") == true)
     }
 
-    enum PoolDamage: CaseIterable { case changedByte, truncated, brokenLink }
+    enum PoolDamage: CaseIterable { case changedByte, truncated, brokenLink, unreadable }
 
     @Test("Archiving an Ollama model again repairs a damaged file in ollama-blobs/ (MM-84)", arguments: PoolDamage.allCases)
     func repairsDamagedPoolFile(damage: PoolDamage) async throws {
@@ -574,6 +574,8 @@ struct OllamaUpdateTests {
             try bad.write(to: pooled)
         case .truncated:
             try good.dropLast().write(to: pooled)
+        case .unreadable:
+            try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: pooled.path)
         case .brokenLink:
             try FileManager.default.removeItem(at: pooled)
             try FileManager.default.createSymbolicLink(atPath: pooled.path, withDestinationPath: "gone")
@@ -581,7 +583,7 @@ struct OllamaUpdateTests {
 
         // The check before archiving can't tell that a file with the right size is damaged.
         let operation = try #require(await fixture.preview([model]).dryRunOperations.first { $0.destination == pooled.path })
-        #expect(operation.verb == (damage == .changedByte ? "DEDUP_SKIP" : "COPY+VERIFY"))
+        #expect(operation.verb == ([.changedByte, .unreadable].contains(damage) ? "DEDUP_SKIP" : "COPY+VERIFY"))
 
         let archive = try await fixture.engine().archive(model: model, options: fixture.options())
         #expect(!fixture.hasLocalCopy(of: model))
@@ -651,17 +653,87 @@ struct OllamaUpdateTests {
         bad[bad.startIndex] ^= 0xFF
         let staging = fixture.vault.stagingDirectoryURL(for: jobId).appendingPathComponent("ollama-blobs")
         try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true)
-        try bad.write(to: fixture.oldBlob)
         try bad.write(to: staging.appendingPathComponent(name))
         try await fixture.database.saveCheckpoint(FileCheckpoint(
             jobId: jobId, relativePath: "blobs/\(name)", expectedSize: Int64(bad.count),
             sha256: SyntheticSandbox.sha256Hex(bad), verified: true
         ))
+        // The staged copy has other contents than the file's name says, so it can't be used.
+        let pooled = fixture.vault.ollamaBlobURL(for: name)
+        let operation = try #require(await fixture.preview([model]).dryRunOperations.first { $0.destination == pooled.path })
+        #expect(operation.verb == "COPY+VERIFY")
 
+        try bad.write(to: fixture.oldBlob)
         await #expect(throws: TransferError.self) {
             _ = try await fixture.engine().archive(model: model, options: fixture.options())
         }
         #expect(!fixture.exists(fixture.vault.ollamaBlobURL(for: name)))
         #expect(fixture.hasLocalCopy(of: model))
+    }
+
+    @Test("A hard link to the local file that was left in .staging doesn't empty the local file (MM-84)")
+    func replacesStagedHardLink() async throws {
+        let fixture = try Fixture()
+        defer { fixture.sandbox.cleanup() }
+        let model = try await fixture.scan()
+        let name = fixture.oldBlob.lastPathComponent
+        let good = try Data(contentsOf: fixture.oldBlob)
+        let staging = fixture.vault.stagingDirectoryURL(for: TransferEngine.resumeJobId(for: model))
+            .appendingPathComponent("ollama-blobs")
+        try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true)
+        try FileManager.default.linkItem(at: fixture.oldBlob, to: staging.appendingPathComponent(name))
+
+        let archive = try await fixture.engine().archive(model: model, options: fixture.options(keepLocalCopy: true))
+        #expect(try Data(contentsOf: fixture.oldBlob) == good)
+        #expect(PathHelpers.hardLinkID(ofFileAt: fixture.oldBlob) == nil)
+        #expect(try await fixture.engine().verifyArchive(manifest: archive).isIntact)
+    }
+
+    @Test("An interrupted transfer of a file whose name has an uppercase SHA-256 can be resumed (MM-84)")
+    func resumingFileWithUppercaseName() async throws {
+        let fixture = try Fixture()
+        defer { fixture.sandbox.cleanup() }
+        let sha = String(fixture.oldBlob.lastPathComponent.dropFirst("sha256-".count))
+        let name = "sha256-" + sha.uppercased()
+        let manifest = URL(fileURLWithPath: try await fixture.scan().fullPath)
+        let text = try String(contentsOf: manifest, encoding: .utf8)
+        try Data(text.replacingOccurrences(of: sha, with: sha.uppercased()).utf8).write(to: manifest)
+        try FileManager.default.moveItem(at: fixture.oldBlob, to: fixture.blobsFolder.appendingPathComponent(name))
+        let model = try await fixture.scan()
+
+        let data = try Data(contentsOf: fixture.blobsFolder.appendingPathComponent(name))
+        let jobId = TransferEngine.resumeJobId(for: model)
+        let staging = fixture.vault.stagingDirectoryURL(for: jobId).appendingPathComponent("ollama-blobs")
+        try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true)
+        try data.write(to: staging.appendingPathComponent(name))
+        try await fixture.database.saveCheckpoint(FileCheckpoint(
+            jobId: jobId, relativePath: "blobs/\(name)", expectedSize: Int64(data.count), sha256: sha, verified: true
+        ))
+
+        let operations = await fixture.preview([model]).dryRunOperations
+        #expect(operations.contains { $0.verb == "RESUME_SKIP" && $0.destination?.hasSuffix(name) == true })
+        let archive = try await fixture.engine().archive(model: model, options: fixture.options())
+        #expect(try await fixture.engine().verifyArchive(manifest: archive).isIntact)
+    }
+
+    @Test("Copying a file replaces a link to it at the destination (MM-84)", arguments: [false, true])
+    func copyingOntoLinkToSource(isHardLink: Bool) async throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        let source = sandbox.homeURL.appendingPathComponent("source")
+        let destination = sandbox.homeURL.appendingPathComponent("destination")
+        let data = Data("weights".utf8)
+        try data.write(to: source)
+        if isHardLink {
+            try FileManager.default.linkItem(at: source, to: destination)
+        } else {
+            try FileManager.default.createSymbolicLink(at: destination, withDestinationURL: source)
+        }
+
+        let result = try await FileHasher.copyAndHash(from: source, to: destination)
+        #expect(result.sha256 == SyntheticSandbox.sha256Hex(data))
+        #expect(try Data(contentsOf: source) == data && Data(contentsOf: destination) == data)
+        #expect(throws: (any Error).self) { try FileManager.default.destinationOfSymbolicLink(atPath: destination.path) }
+        #expect(PathHelpers.hardLinkID(ofFileAt: source) == nil)
     }
 }
