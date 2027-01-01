@@ -644,7 +644,15 @@ public struct VaultStore: Sendable {
     }
 
     /// Not `moveItem`: between volumes it copies the folder and then deletes it by its path, whatever it holds by then.
-    func rename(_ url: URL, to destination: URL) throws {
+    /// Unless `replacing`, throws if there is anything at `destination`.
+    func rename(_ url: URL, to destination: URL, replacing: Bool = true) throws {
+        if !replacing {
+            if renamex_np(url.path, destination.path, UInt32(RENAME_EXCL)) == 0 { return }
+            let code = POSIXErrorCode(rawValue: errno) ?? .EIO
+            // Not every share can do this. Checking first leaves only a moment in which another computer could save a file there.
+            guard [.ENOTSUP, .EINVAL].contains(code) else { throw POSIXError(code) }
+            guard try !exists(destination, followLinks: false) else { throw POSIXError(.EEXIST) }
+        }
         guard Darwin.rename(url.path, destination.path) == 0 else {
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }

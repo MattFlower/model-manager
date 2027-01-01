@@ -233,14 +233,13 @@ public struct OllamaProvider: ModelProvider {
                 let bAttrs = PathHelpers.fileAttributes(at: blobURL)
                 let mayHaveOtherUsers = knownRefCounts.map { ($0[blobName.lowercased()] ?? 0) > 1 } ?? true
                 let hardLinkID = PathHelpers.hardLinkID(ofFileAt: blobURL)
-                let expectedSHA = blobName.hasPrefix("sha256-") ? blobName.dropFirst("sha256-".count).lowercased() : nil
 
                 files.append(ModelFileRecord(
                     relativePath: "blobs/\(blobName)",
                     absolutePath: blobURL.path,
                     sizeBytes: bAttrs.size,
                     allocatedBytes: bAttrs.allocated,
-                    sha256: expectedSHA,
+                    sha256: Self.sha256(inBlobName: blobName), // A linked manifest can have any name.
                     modifiedAt: bAttrs.modified,
                     accessedAt: bAttrs.accessed,
                     isSharedBlob: mayHaveOtherUsers || hardLinkID != nil,

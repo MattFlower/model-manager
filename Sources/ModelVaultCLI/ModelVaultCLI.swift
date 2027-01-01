@@ -71,7 +71,7 @@ struct ModelVaultCLI {
         let config = AppConfig.load()
         let registry = ProviderRegistry()
         let scan = await registry.scanAll(
-            customFolders: Array(Set(config.customFolders + customDirs)),
+            customFolders: config.customFolders + customDirs, // The scan leaves out repeats.
             includeStrayScanIn: strayDirs
         )
 
@@ -137,9 +137,10 @@ struct ModelVaultCLI {
                 let sharedNote = m.sharedBytes > 0 ? " (+\(ByteFormatting.format(m.sharedBytes)) shared)" : ""
                 let incompleteNote = m.hasIncompleteFiles ? " [INCOMPLETE]" : ""
                 let quantNote = m.metadata.quantization.map { " [\($0)]" } ?? ""
+                // On one line, because a line break in a file's name could look like the start of a warning or another model.
                 print(String(
                     format: "  %-48s %10s%@%@%@",
-                    (m.displayName as NSString).utf8String!,
+                    (MessageText.singleLine(m.displayName) as NSString).utf8String!,
                     (ByteFormatting.format(m.allocatedBytes) as NSString).utf8String!,
                     sharedNote,
                     quantNote,

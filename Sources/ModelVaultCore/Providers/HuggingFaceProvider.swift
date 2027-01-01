@@ -187,6 +187,21 @@ public struct HuggingFaceProvider: ModelProvider {
     }
 }
 
+/// Tells whether two locations are the same folder. Some volumes can hold two folders whose paths are equal as strings but not
+/// as bytes, so this also looks at the folder on disk, if there is one.
+struct LocationFolder: Hashable {
+    let canonicalPath: String
+    private let identity: FileIdentity?
+
+    init(
+        canonicalPath: String,
+        identify: (String) -> FileIdentity? = { (try? fileStatus($0, followLinks: true)).map(FileIdentity.init) }
+    ) {
+        self.canonicalPath = canonicalPath
+        identity = identify(canonicalPath)
+    }
+}
+
 /// The folders that `candidates` lead to, each once. The first path to a folder is its root's `path`, and the rest are its
 /// `otherPaths`.
 func dedupeExistingDirectories(
@@ -194,19 +209,19 @@ func dedupeExistingDirectories(
     providerId: ProviderID,
     isCustom: Bool = false
 ) -> [DiscoveredRoot] {
-    let existing = candidates.compactMap { item -> (item: (path: String, label: String, source: String), canonical: String)? in
+    let existing = candidates.compactMap { item -> (item: (path: String, label: String, source: String), folder: LocationFolder)? in
         let url = URL(fileURLWithPath: item.path)
         guard PathHelpers.isDirectory(at: url) else { return nil }
-        return (item, url.resolvingSymlinksInPath().path)
+        return (item, LocationFolder(canonicalPath: url.resolvingSymlinksInPath().path))
     }
-    let pathsByCanonical = Dictionary(grouping: existing, by: \.canonical).mapValues { $0.map(\.item.path) }
-    var seen = Set<String>()
-    return existing.filter { seen.insert($0.canonical).inserted }.map { item, canonical in
+    let pathsByFolder = Dictionary(grouping: existing, by: \.folder).mapValues { $0.map(\.item.path) }
+    var seen = Set<LocationFolder>()
+    return existing.filter { seen.insert($0.folder).inserted }.map { item, folder in
         DiscoveredRoot(
             providerId: providerId,
             path: item.path,
-            canonicalPath: canonical,
-            otherPaths: Array(pathsByCanonical[canonical, default: []].dropFirst()),
+            canonicalPath: folder.canonicalPath,
+            otherPaths: Array(pathsByFolder[folder, default: []].dropFirst()),
             label: item.label,
             source: item.source,
             isCustom: isCustom

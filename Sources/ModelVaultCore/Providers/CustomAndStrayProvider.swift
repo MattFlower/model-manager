@@ -276,7 +276,7 @@ public struct StrayModelScanner: Sendable {
         _ url: URL, _ claimedOnNetwork: ClaimedNetworkFolders, checkingFoldersAbove: Bool = true
     ) -> Bool {
         let path = Self.canonicalComponents(url.path)
-        if claimedComponents.contains(where: { path.starts(with: $0) }) { return true }
+        if claimedComponents.contains(where: { Self.isFolder($0, onTheWayTo: path) }) { return true }
         guard !claimedOnNetwork.roots.isEmpty else { return false }
         let folders = checkingFoldersAbove ? Self.withFoldersAbove(path) : [Self.path(path)]
         return folders.contains { !networkIdentities($0).isDisjoint(with: claimedOnNetwork.roots) }
@@ -285,10 +285,10 @@ public struct StrayModelScanner: Sendable {
     /// Whether a claimed root is in the folder at `url`, or can't be found without that folder.
     private func containsClaimedRoot(_ url: URL, _ claimedOnNetwork: ClaimedNetworkFolders) -> Bool {
         let path = Self.canonicalComponents(url.path)
-        if (claimedComponents + foldersNeededByClaimed).contains(where: { $0.starts(with: path) }) { return true }
+        if (claimedComponents + foldersNeededByClaimed).contains(where: { Self.isFolder(path, onTheWayTo: $0) }) { return true }
         guard !claimedOnNetwork.rootsAndFoldersAround.isEmpty else { return false }
         // A share can also be mounted somewhere in the folder.
-        return ([path] + claimedOnNetwork.mountPoints.filter { $0.starts(with: path) }).contains {
+        return ([path] + claimedOnNetwork.mountPoints.filter { Self.isFolder(path, onTheWayTo: $0) }).contains {
             !networkIdentities(Self.path($0)).isDisjoint(with: claimedOnNetwork.rootsAndFoldersAround)
         }
     }
@@ -300,6 +300,22 @@ public struct StrayModelScanner: Sendable {
     /// The path of a folder and those of all folders above it.
     private static func withFoldersAbove(_ components: [Substring]) -> [String] {
         (0...components.count).map { path(components.prefix($0)) }
+    }
+
+    /// Whether the path `path` is the folder `folder` or goes through it. Both are canonical.
+    /// Some volumes can hold two folders whose names are equal as strings but not as bytes. Others have one folder by both names
+    /// and don't always spell it as on disk, so only the folders themselves can tell. If they can't, they count as the same,
+    /// because then nothing that is needed gets removed.
+    static func isFolder(
+        _ folder: [Substring], onTheWayTo path: [Substring],
+        identify: (String) -> FileIdentity? = { (try? fileStatus($0, followLinks: false)).map(FileIdentity.init) }
+    ) -> Bool {
+        guard path.starts(with: folder) else { return false }
+        let name = Self.path(folder)
+        let otherName = Self.path(path.prefix(folder.count))
+        if name.utf8.elementsEqual(otherName.utf8) { return true }
+        guard let identity = identify(name), let otherIdentity = identify(otherName) else { return true }
+        return identity == otherIdentity
     }
 
     private static func canonicalComponents(_ path: String) -> [Substring] {
