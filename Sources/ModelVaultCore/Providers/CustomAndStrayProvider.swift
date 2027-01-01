@@ -10,13 +10,24 @@ public struct CustomFolderProvider: ModelProvider {
         self.folders = folders
     }
 
+    static func label(of path: String) -> String {
+        "Custom (\(URL(fileURLWithPath: path).lastPathComponent))"
+    }
+
     public func discoverRoots(env: ProviderEnvironment) async -> [DiscoveredRoot] {
         let candidates = folders.map { folder in
             let expanded = env.expand(folder)
-            let name = URL(fileURLWithPath: expanded).lastPathComponent
-            return (expanded, "Custom (\(name))", "user")
+            return (expanded, Self.label(of: expanded), "user")
         }
         return dedupeExistingDirectories(candidates, providerId: .custom, isCustom: true)
+    }
+
+    /// The folders that `discoverRoots` leaves out because they don't exist, can't be reached or aren't folders, each once.
+    func missingFolders(env: ProviderEnvironment) -> [(path: String, error: ScanLocationError)] {
+        var seen: Set<Data> = []
+        return folders.map(env.expand).filter {
+            !PathHelpers.isDirectory(at: URL(fileURLWithPath: $0)) && seen.insert(Data($0.utf8)).inserted
+        }.map { ($0, ScanLocationError(at: URL(fileURLWithPath: $0).path)) }
     }
 
     public func detectInstallStatus(env: ProviderEnvironment) async -> AppInstallStatus {
@@ -95,10 +106,24 @@ public struct StrayModelScanner: Sendable {
         self.networkMounts = networkMounts
     }
 
+    /// Those of `locations` that go when the local copy of `model` is removed, because they are that copy or are inside it. Call
+    /// this before it is removed, because links can't be followed afterwards.
+    public static func locations(_ locations: [String], removedWith model: LocalModel, env: ProviderEnvironment) -> [String] {
+        StrayModelScanner(claimedRoots: [model.fullPath]).locationsInsideClaimedRoots(locations, env: env)
+    }
+
+    /// Recognises a location on a second mount of a network share too.
+    func locationsInsideClaimedRoots(_ locations: [String], env: ProviderEnvironment) -> [String] {
+        let claimedOnNetwork = claimedNetworkFolders()
+        return locations.filter { isInsideClaimedRoot(URL(fileURLWithPath: env.expand($0)), claimedOnNetwork) }
+    }
+
+    /// Throws if there is nothing at `directory`, or if it can't be opened. Folders in it that can't be are added to
+    /// `env.unopenedFolders`.
     public func scan(directory: String, env: ProviderEnvironment) async throws -> [LocalModel] {
         let fm = FileManager.default
         let rootURL = URL(fileURLWithPath: directory)
-        guard fm.fileExists(atPath: rootURL.path) else { return [] }
+        guard fm.fileExists(atPath: rootURL.path) else { throw ScanLocationError(at: rootURL.path) }
 
         let claimedOnNetwork = claimedNetworkFolders()
         if isInsideClaimedRoot(rootURL, claimedOnNetwork) { return [] }
@@ -142,11 +167,18 @@ public struct StrayModelScanner: Sendable {
             // The folders above it have been checked already.
             if depth > 0, isInsideClaimedRoot(dirURL, claimedOnNetwork, checkingFoldersAbove: false) { return }
 
-            guard let entries = try? fm.contentsOfDirectory(
-                at: dirURL,
-                includingPropertiesForKeys: [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey],
-                options: [.skipsHiddenFiles]
-            ) else { return }
+            let entries: [URL]
+            do {
+                entries = try fm.contentsOfDirectory(
+                    at: dirURL,
+                    includingPropertiesForKeys: [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey],
+                    options: [.skipsHiddenFiles]
+                )
+            } catch {
+                if depth == 0 { throw error }
+                env.unopenedFolders?.add(dirURL, error)
+                return
+            }
 
             // Check if this directory itself is a sharded model folder:
             // At depth 0, ONLY match an explicit shard index file (*.safetensors.index.json / *.bin.index.json)
@@ -158,7 +190,7 @@ public struct StrayModelScanner: Sendable {
             )
 
             if isShardedFolder && !containsClaimedRoot(dirURL, claimedOnNetwork) {
-                let walkResult = try PathHelpers.walkModelFolder(rootURL: dirURL)
+                let walkResult = try PathHelpers.walkModelFolder(rootURL: dirURL, onUnopened: env.unopenedFolders?.add)
                 if walkResult.totalBytes >= minimumSingleFileBytes {
                     // If the scanned folder is itself the model, and is a link, the model has the path that the link leads to.
                     // With the link's own path it couldn't be restored, because removing it leaves a broken link there.
@@ -203,7 +235,7 @@ public struct StrayModelScanner: Sendable {
                     let skipDirs: Set<String> = ["node_modules", ".git", ".build", "DerivedData", "Library"]
                     if name.hasSuffix(".app") || skipDirs.contains(name) { continue }
                     if name.hasSuffix(".mlmodelc") && !containsClaimedRoot(item, claimedOnNetwork) {
-                        let walkResult = try PathHelpers.walkModelFolder(rootURL: item)
+                        let walkResult = try PathHelpers.walkModelFolder(rootURL: item, onUnopened: env.unopenedFolders?.add)
                         if walkResult.totalBytes >= minimumSingleFileBytes {
                             let rel = PathHelpers.relativePath(of: item, under: listedRootURL)
                             let meta = ModelMetadata(format: "CoreML", category: "Stray Model", sourceHost: env.hostName)

@@ -402,6 +402,24 @@ public final class AppState {
         staleStagingEntries = []
     }
 
+    /// Those of `scannedStrayFolders` that go when the app removes the local copy of `model`. A stray folder or restored file
+    /// can be a model itself, and scans would warn that it can't be found if it stayed in the list.
+    private func strayFolders(removedWith model: LocalModel) async -> [String] {
+        let folders = scannedStrayFolders
+        return await Task.detached(priority: .userInitiated) {
+            StrayModelScanner.locations(folders, removedWith: model, env: ProviderEnvironment())
+        }.value
+    }
+
+    /// Stops scanning `removed`, apart from what is there now, such as if a link was changed to lead to another folder.
+    private func forgetStrayFolders(_ removed: [String]) async {
+        let gone = await Task.detached(priority: .userInitiated) {
+            let env = ProviderEnvironment()
+            return removed.filter { !FileManager.default.fileExists(atPath: env.expand($0)) }
+        }.value
+        scannedStrayFolders.removeAll { gone.contains($0) }
+    }
+
     public func refreshAll(includeStrayScanIn: [String] = []) async {
         isScanning = true
         defer { isScanning = false }
@@ -643,6 +661,7 @@ public final class AppState {
                     switch request.direction {
                     case .archive:
                         guard let local = entry.local else { continue }
+                        let removedFolders = options.keepLocalCopyOnArchive ? [] : await strayFolders(removedWith: local)
                         let resumeId = TransferEngine.resumeJobId(for: local)
                         _ = try await engine.archive(model: local, options: options, jobId: resumeId, onProgress: { progress in
                             Task { @MainActor in
@@ -651,6 +670,7 @@ public final class AppState {
                         }, onWarning: { @MainActor warning in
                             warnings.append(warning)
                         })
+                        await forgetStrayFolders(removedFolders)
                         succeeded += 1
                     case .restore:
                         guard let manifest = entry.archive else { continue }
@@ -736,7 +756,9 @@ public final class AppState {
 
         Task {
             do {
+                let removedFolders = await strayFolders(removedWith: local)
                 let reclaimed = try await engine.freeLocalSpaceIfArchived(model: local, manifest: manifest, cleanupMode: mode)
+                await forgetStrayFolders(removedFolders)
                 await refreshAll()
                 bannerMessage = "Verified archive and freed \(ByteFormatting.format(reclaimed)) on Mac."
             } catch {

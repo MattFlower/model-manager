@@ -7,6 +7,8 @@ public struct ProviderEnvironment: Sendable {
     public let searchPaths: [String]
     public let applicationDirectories: [String]
     public let hostName: String
+    /// Where scans report folders that they can't open. `scanAll` sets it, and turns what it gets into warnings.
+    var unopenedFolders: UnopenedFolders?
 
     public init(
         homeDirectory: String = FileManager.default.homeDirectoryForCurrentUser.path,
@@ -251,6 +253,9 @@ public final class ProviderRegistry: Sendable {
         customFolders: [String] = [],
         includeStrayScanIn: [String] = []
     ) async -> ScanResult {
+        var env = env
+        let unopenedFolders = UnopenedFolders()
+        env.unopenedFolders = unopenedFolders
         var installStatuses: [ProviderID: AppInstallStatus] = [:]
         var rawRoots: [DiscoveredRoot] = []
         var warnings: [SafetyWarning] = []
@@ -266,6 +271,9 @@ public final class ProviderRegistry: Sendable {
         let customProvider = CustomFolderProvider(folders: customFolders)
         let customRoots = await customProvider.discoverRoots(env: env)
         rawRoots.append(contentsOf: customRoots)
+        for (path, error) in customProvider.missingFolders(env: env) {
+            warnings.append(Self.couldNotScan(CustomFolderProvider.label(of: path), at: path, error))
+        }
 
         // Deduplicate roots pointing to the same canonical path; keep highest-specificity provider as owner
         // and track secondary providers that also reference the same directory.
@@ -290,6 +298,7 @@ public final class ProviderRegistry: Sendable {
 
         // Scan each winning root
         var allModels: [LocalModel] = []
+        var scannedRoots: [DiscoveredRoot] = []
         var claimedCanonicalPaths = Set<String>()
         var storeHolders: [String: HuggingFaceSharedBlobStore.StoreHolders] = [:] // By hub folder.
         var ollamaRefCounts: [String: [String: Int]] = [:] // By models folder.
@@ -336,13 +345,11 @@ public final class ProviderRegistry: Sendable {
                     }
                 }
                 allModels.append(contentsOf: scanned)
+                scannedRoots.append(root)
             } catch {
-                warnings.append(SafetyWarning(
-                    severity: .warning,
-                    title: "Could not scan \(MessageText.singleLine(root.label))",
-                    detail: "\(MessageText.singleLine(root.path)): \(MessageText.message(of: error))"
-                ))
+                warnings.append(Self.couldNotScan(root.label, at: root.path, error))
             }
+            if let warning = unopenedFolders.takeWarning() { warnings.append(warning) }
         }
 
         // Optional stray model scan in requested directories, skipping already-claimed roots
@@ -352,11 +359,16 @@ public final class ProviderRegistry: Sendable {
             var seenPaths: Set<Data> = [] // In UTF-8, as in `holderCounts`.
             let claimedRoots = (claimedCanonicalPaths + providerPaths).filter { seenPaths.insert(Data($0.utf8)).inserted }
             let strayScanner = StrayModelScanner(claimedRoots: claimedRoots)
+            var failedPaths: Set<Data> = [] // In UTF-8 too.
             for dir in includeStrayScanIn {
                 let expanded = env.expand(dir)
-                if let strays = try? await strayScanner.scan(directory: expanded, env: env) {
-                    allModels.append(contentsOf: strays)
-                }
+                do {
+                    allModels.append(contentsOf: try await strayScanner.scan(directory: expanded, env: env))
+                } catch where failedPaths.insert(Data(expanded.utf8)).inserted {
+                    let name = URL(fileURLWithPath: expanded).lastPathComponent
+                    warnings.append(Self.couldNotScan("\(ProviderID.stray.displayName) (\(name))", at: expanded, error))
+                } catch {} // The same location was given twice.
+                if let warning = unopenedFolders.takeWarning() { warnings.append(warning) }
             }
         }
 
@@ -370,10 +382,18 @@ public final class ProviderRegistry: Sendable {
 
         return ScanResult(
             models: allModels,
-            roots: winningRoots.map(\.root),
+            roots: scannedRoots,
             installStatuses: installStatuses,
             sharedBlobRefCounts: Self.holderCounts(for: allModels, ollamaRefCounts: ollamaRefCounts, storeHolders: storeHolders),
             warnings: warnings
+        )
+    }
+
+    private static func couldNotScan(_ label: String, at path: String, _ error: any Error) -> SafetyWarning {
+        SafetyWarning(
+            severity: .warning,
+            title: "Could not scan \(MessageText.singleLine(label))",
+            detail: "\(MessageText.singleLine(path)): \(MessageText.message(of: error))"
         )
     }
 

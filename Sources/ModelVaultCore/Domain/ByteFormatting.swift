@@ -257,8 +257,11 @@ public enum PathHelpers {
     /// Recursively collects regular files and symlinks inside a directory without following symlinks. Archives hold only what
     /// this lists, and cleanup then removes the whole folder, so don't skip the contents of folders that macOS treats as
     /// packages, such as `.mlpackage` and `.mlmodelc`.
+    ///
+    /// Leaves out the contents of folders that can't be opened, and calls `onUnopened` for each.
     public static func walkDirectory(
-        rootURL: URL
+        rootURL: URL,
+        onUnopened: ((URL, any Error) -> Void)? = nil
     ) throws -> (files: [ModelFileRecord], symlinks: [SymlinkRecord], totalBytes: Int64, allocatedBytes: Int64, latestModified: Date?, latestAccessed: Date?, hasIncomplete: Bool) {
         let rootURL = listableFolder(rootURL)
         let fm = FileManager.default
@@ -281,7 +284,11 @@ public enum PathHelpers {
                 .totalFileAllocatedSizeKey,
                 .contentModificationDateKey,
                 .contentAccessDateKey
-            ]
+            ],
+            errorHandler: { url, error in
+                onUnopened?(url, error)
+                return true
+            }
         ) else {
             return ([], [], 0, 0, nil, nil, false)
         }
