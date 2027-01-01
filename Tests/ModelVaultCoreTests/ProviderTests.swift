@@ -652,6 +652,79 @@ struct ProviderTests {
         ])
     }
 
+    @Test(
+        "A stray scan through a second mount of a share recognises locations that were added through the first (MM-86)",
+        arguments: ["Pack/managed", "Pack/Link", "Pack/managed/../../Other"], [true, false]
+    )
+    func strayFolderAroundLocationOnSecondMount(location: String, mountsHaveSameSource: Bool) async throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        let weights = Data(repeating: 0x21, count: 8 * 1024)
+        // Copies stand in for two mounts of one share.
+        for mount in ["Primary", "Secondary"] {
+            for model in ["Pack", "Whole"] {
+                try sandbox.writeFile("\(mount)/\(model)/model.safetensors.index.json", data: Data("{}".utf8))
+                try sandbox.writeFile("\(mount)/\(model)/model-00001-of-00001.safetensors", data: weights)
+            }
+            try sandbox.writeFile("\(mount)/Pack/managed/keep.txt", data: Data("x".utf8))
+            try sandbox.writeFile("\(mount)/Other/B/weights.gguf", data: weights)
+            try FileManager.default.createSymbolicLink(
+                atPath: sandbox.homeURL.appendingPathComponent("\(mount)/Pack/Link").path, withDestinationPath: "../Other"
+            )
+            if location == "Pack/managed" {
+                try sandbox.writeFile("\(mount)/Pack/managed/B/weights.gguf", data: weights)
+            }
+        }
+        let home = PathHelpers.canonicalFolder(sandbox.homeURL).path
+        let scanner = StrayModelScanner(
+            claimedRoots: [home + "/Primary/" + location], minimumSingleFileBytes: 1024
+        ) { path in
+            for mount in ["Primary", "Secondary"] where (path + "/").hasPrefix("\(home)/\(mount)/") {
+                let primary = home + "/Primary" + path.dropFirst("\(home)/\(mount)".count)
+                guard let info = try? fileStatus(primary, followLinks: true) else { return [] }
+                return NetworkFolderIdentity.identities(
+                    path: path, mountPoint: "\(home)/\(mount)",
+                    source: mountsHaveSameSource ? "//nas/share" : "//\(mount)/share", info: info
+                )
+            }
+            return []
+        }
+
+        let strays = try await scanner.scan(directory: home + "/Secondary", env: sandbox.environment())
+        #expect(Set(strays.map(\.relativePath)) == (location == "Pack/managed"
+            ? ["Pack/model-00001-of-00001.safetensors", "Whole", "Other/B/weights.gguf"]
+            : ["Pack/model-00001-of-00001.safetensors", "Whole"]))
+        let pack = try await scanner.scan(directory: home + "/Secondary/Pack", env: sandbox.environment())
+        #expect(pack.map(\.displayName) == ["model-00001-of-00001.safetensors"])
+        let claimed = location == "Pack/managed" ? location : "Other"
+        for inside in [claimed, claimed + "/B", claimed + "/B/weights.gguf"] {
+            #expect(try await scanner.scan(directory: home + "/Secondary/" + inside, env: sandbox.environment()).isEmpty)
+        }
+    }
+
+    @Test("A folder on a share is recognised by its place or its number and date, and one on a local disk by neither (MM-86)")
+    func networkFolderIdentities() throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        let folder = PathHelpers.canonicalFolder(sandbox.homeURL).path
+        #expect(NetworkFolderIdentity.identities(ofFolderAt: folder).isEmpty)
+        #expect(NetworkFolderIdentity.identities(ofFolderAt: folder + "/missing").isEmpty)
+
+        func identities(_ path: String, on mount: String, source: String, inode: ino_t, created: Int) -> Set<NetworkFolderIdentity> {
+            var info = stat()
+            info.st_ino = inode
+            info.st_birthtimespec.tv_sec = created
+            return NetworkFolderIdentity.identities(path: path, mountPoint: mount, source: source, info: info)
+        }
+        let first = identities("/Volumes/A/x", on: "/Volumes/A", source: "//nas/s", inode: 5, created: 100)
+        #expect(!first.isDisjoint(with: identities("/Volumes/B/x", on: "/Volumes/B", source: "//nas/s", inode: 6, created: 0)))
+        #expect(!first.isDisjoint(with: identities("/Volumes/B/y/x", on: "/Volumes/B", source: "//10.0.0.2/t", inode: 5, created: 100)))
+        #expect(first.isDisjoint(with: identities("/Volumes/B/x", on: "/Volumes/B", source: "//other/s", inode: 5, created: 101)))
+        // Without dates, equal numbers on different shares mean nothing.
+        let undated = identities("/Volumes/A", on: "/Volumes/A", source: "nas:/a", inode: 2, created: 0)
+        #expect(undated.isDisjoint(with: identities("/Volumes/B", on: "/Volumes/B", source: "nas:/b", inode: 2, created: 0)))
+    }
+
     /// Writes a file that is large enough for the stray scan, but takes up little space.
     private func writeStrayFile(_ relativeToHome: String, in sandbox: SyntheticSandbox) throws -> URL {
         let url = try sandbox.writeFile(relativeToHome, data: Data(count: 4096))

@@ -49,6 +49,11 @@ public struct StrayModelScanner: Sendable {
     /// The same for the folders that hold the links on the way to a claimed root, and those that the way there leaves with
     /// `..`. Without such a link or folder, its provider can't find the root any more.
     private let foldersNeededByClaimed: [[Substring]]
+    /// The claimed roots that are on network shares, which can be mounted a second time at another path.
+    private let claimedNetworkFolders: Set<NetworkFolderIdentity>
+    /// Those, the folders in `foldersNeededByClaimed` that are on network shares, and every folder of a share around them.
+    private let networkFoldersAroundClaimed: Set<NetworkFolderIdentity>
+    private let networkIdentities: @Sendable (String) -> Set<NetworkFolderIdentity>
 
     /// `claimedRoots` can have links in their paths. Give them as their providers have them, so that those links are kept.
     public init(
@@ -56,11 +61,29 @@ public struct StrayModelScanner: Sendable {
         minimumSingleFileBytes: Int64 = 50 * 1024 * 1024, // 50 MB default threshold for stray files
         maxDepth: Int = 4
     ) {
+        self.init(
+            claimedRoots: claimedRoots, minimumSingleFileBytes: minimumSingleFileBytes, maxDepth: maxDepth,
+            networkIdentities: NetworkFolderIdentity.identities(ofFolderAt:)
+        )
+    }
+
+    /// `networkIdentities` is a parameter so that tests don't need a network share.
+    init(
+        claimedRoots: [String],
+        minimumSingleFileBytes: Int64,
+        maxDepth: Int = 4,
+        networkIdentities: @escaping @Sendable (String) -> Set<NetworkFolderIdentity>
+    ) {
         self.claimedRoots = claimedRoots
         self.minimumSingleFileBytes = minimumSingleFileBytes
         self.maxDepth = maxDepth
         self.claimedComponents = claimedRoots.map(Self.canonicalComponents)
         self.foldersNeededByClaimed = claimedRoots.flatMap(PathHelpers.foldersNeeded).map(Self.canonicalComponents)
+        self.networkIdentities = networkIdentities
+        self.claimedNetworkFolders = Set(claimedComponents.flatMap { networkIdentities(Self.path($0)) })
+        self.networkFoldersAroundClaimed = Set(
+            Set((claimedComponents + foldersNeededByClaimed).flatMap(Self.withFoldersAbove)).flatMap(networkIdentities)
+        )
     }
 
     public func scan(directory: String, env: ProviderEnvironment) async throws -> [LocalModel] {
@@ -229,13 +252,26 @@ public struct StrayModelScanner: Sendable {
 
     private func isInsideClaimedRoot(_ url: URL) -> Bool {
         let path = Self.canonicalComponents(url.path)
-        return claimedComponents.contains { path.starts(with: $0) }
+        if claimedComponents.contains(where: { path.starts(with: $0) }) { return true }
+        guard !claimedNetworkFolders.isEmpty else { return false }
+        return Self.withFoldersAbove(path).contains { !networkIdentities($0).isDisjoint(with: claimedNetworkFolders) }
     }
 
     /// Whether a claimed root is in the folder at `url`, or can't be found without that folder.
     private func containsClaimedRoot(_ url: URL) -> Bool {
         let path = Self.canonicalComponents(url.path)
-        return (claimedComponents + foldersNeededByClaimed).contains { $0.starts(with: path) }
+        if (claimedComponents + foldersNeededByClaimed).contains(where: { $0.starts(with: path) }) { return true }
+        guard !networkFoldersAroundClaimed.isEmpty else { return false }
+        return !networkIdentities(Self.path(path)).isDisjoint(with: networkFoldersAroundClaimed)
+    }
+
+    private static func path(_ components: some Sequence<Substring>) -> String {
+        "/" + components.joined(separator: "/")
+    }
+
+    /// The path of a folder and those of all folders above it.
+    private static func withFoldersAbove(_ components: [Substring]) -> [String] {
+        (0...components.count).map { path(components.prefix($0)) }
     }
 
     private static func canonicalComponents(_ path: String) -> [Substring] {
