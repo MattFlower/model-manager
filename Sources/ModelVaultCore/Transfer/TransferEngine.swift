@@ -2153,6 +2153,8 @@ public actor TransferEngine {
     /// If its folder is a link, only the link is deleted. The files in the folder that it leads to stay, or may still be there
     /// once a disk is connected again, so `onWarning` then gets a message for the user that says where, even if this throws
     /// later.
+    /// Throws `vaultNotMounted` if the vault isn't there, such as because its share was disconnected. The archive then stays in
+    /// the catalog.
     /// Throws `archivePartlyDeleted` if the archive is gone but some files of its folder couldn't be deleted. The next
     /// deletion, or the next time a model is archived, tries to delete those again.
     public func deleteArchive(
@@ -2190,6 +2192,11 @@ public actor TransferEngine {
 
         // Remove index entry first so refcount calculations reflect remaining archives
         let hasIndexEntry = fm.fileExists(atPath: indexFile.path)
+        // Without the share, nothing is found either. This is checked last, so that it also notices a share that was
+        // disconnected while looking.
+        guard moved != nil || hasIndexEntry || vault.isPresent else {
+            throw VaultStoreError.vaultNotMounted(vault.rootURL.path)
+        }
         if hasIndexEntry {
             do {
                 try fm.removeItem(at: indexFile)
@@ -2223,10 +2230,6 @@ public actor TransferEngine {
                     // Not `removeItem`: if this is a folder, that deletes everything in it.
                     unlink(blob.path)
                 }
-            } catch VaultStoreError.vaultNotMounted(let path)
-                where !hasIndexEntry && moved == nil && !fm.fileExists(atPath: vault.archivesRootURL.path) {
-                // The share wasn't there from the start, so nothing was deleted. Keep the archive in the catalog.
-                throw VaultStoreError.vaultNotMounted(path)
             } catch {
                 // The archive itself is already gone, so finish deleting it.
                 let note = "Its files in ollama-blobs/ were kept, because not every archive on the share can be read and one of them might need them. (\(MessageText.message(of: error)))"
