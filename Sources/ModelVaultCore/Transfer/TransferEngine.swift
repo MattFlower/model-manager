@@ -2227,7 +2227,8 @@ public actor TransferEngine {
 
     /// Removes a local model copy ONLY after verifying BOTH that the NAS archive is intact
     /// AND that the current local files still match the archived manifest byte-for-byte.
-    /// The archive of an Ollama model may lack files that the model needs, if the local copy lacks them too. It may have the
+    /// The archive of an Ollama model may lack files that the model needs, if the local copy lacks them too. It may also have
+    /// some that the local copy lacks, if the model doesn't use them now, such as those of a variant that was deleted, and the
     /// model's manifest in another place, because Ollama can move it, even to where another manifest of the same version was.
     public func freeLocalSpaceIfArchived(
         model: LocalModel,
@@ -2567,7 +2568,8 @@ public actor TransferEngine {
 
     /// The files and links in an archive, with an Ollama model's manifests where `model`, the local copy, has them. Ollama can
     /// move a manifest without changing it, such as from a file in `manifests` to one in `blobs/` that `manifests-v2` links
-    /// to, or delete one of two.
+    /// to, or delete one of two. Leaves out files in `blobs/` that the local copy lacks and doesn't use, such as those of
+    /// another manifest in a list.
     ///
     /// These are as archived if the local copy has a manifest whose contents aren't those of one in the archive. Throws if
     /// Ollama would use another version of the model after restoring the archive than it does now: that brings back every
@@ -2609,8 +2611,15 @@ public actor TransferEngine {
             guard !linkedPaths.contains(path) else { return asArchived }
             moved.append(ModelFileRecord(relativePath: path, sizeBytes: archived.sizeBytes, sha256: hash))
         }
-        let missing = Set(manifests.map(\.relativePath).filter { !isOnMac($0) })
-        let files = archive.files.filter { !missing.contains($0.relativePath) } + moved
+        let manifestPaths = Set(manifests.map(\.relativePath))
+        // The names are digests, so they mean the same in capitals.
+        let usedBlobs = Set(model.ollamaBlobDigests.map { $0.lowercased() })
+        let missing = Set(archive.files.map(\.relativePath).filter { !isOnMac($0) })
+        let unused = missing.subtracting(manifestPaths).filter { path in
+            ArchiveManifest.ollamaBlobName(atPath: path).map { !usedBlobs.contains($0.lowercased()) } ?? false
+        }
+        let left = missing.intersection(manifestPaths).union(unused)
+        let files = archive.files.filter { !left.contains($0.relativePath) } + moved
 
         /// The manifest that Ollama uses, and the file with its contents, which for a link is in `blobs/`.
         func usedManifest(files: [String], links: [SymlinkRecord]) -> (path: String, file: String)? {
@@ -2626,17 +2635,19 @@ public actor TransferEngine {
             links: archive.symlinks.filter { isOfModel($0.linkPath) && archivedPaths.contains(linkedBlobPath($0)) }
         )
         guard let now, let restored else { return asArchived }
-        // The names are digests, so they mean the same in capitals.
         let archivedBlobs = Dictionary(
             archive.archivedOllamaBlobNames.map { ($0.lowercased(), $0) }, uniquingKeysWith: { first, _ in first }
         )
         let restoredURL = ArchiveManifest.ollamaBlobName(atPath: restored.file).map(vault.ollamaBlobURL)
             ?? vault.payloadDirectoryURL(for: archive).appendingPathComponent(restored.file)
-        guard localHashes[now.file] == archive.files.first(where: { $0.relativePath == restored.file })?.sha256
-            || OllamaProvider.isSameVersion(
-                manifestAt: rootURL.appendingPathComponent(now.file).path, asManifestAt: restoredURL.path,
-                locateBlob: { name in archivedBlobs[name.lowercased()].map { .path(vault.ollamaBlobURL(for: $0).path) } ?? .missing }
-            ) else {
+        let isSameManifest = localHashes[now.file] == archive.files.first { $0.relativePath == restored.file }?.sha256
+        // The same list can lead to another version, if the archive has more of its manifests than this Mac.
+        guard isSameManifest && unused.isEmpty || OllamaProvider.isSameVersion(
+            manifestAt: rootURL.appendingPathComponent(now.file).path,
+            locateBlob: { isOnMac("blobs/\($0)") ? .path(rootURL.appendingPathComponent("blobs/\($0)").path) : .missing },
+            asManifestAt: restoredURL.path,
+            locateOtherBlob: { name in archivedBlobs[name.lowercased()].map { .path(vault.ollamaBlobURL(for: $0).path) } ?? .missing }
+        ) else {
             throw TransferError.localContentChanged(
                 model: model.displayName, detail: "\(now.path) is another version of the model than \(restored.path) in the archive"
             )

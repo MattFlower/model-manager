@@ -91,22 +91,24 @@ private struct OllamaStore {
     }
 
     /// `ollama pull` of a name that has a manifest for each kind of runner. Downloads only the first, whose config and layers
-    /// are given. `others` are the names of the blobs of the rest. With `inCapitals`, the list has the digests in capitals.
+    /// are given. `others` are the names of the blobs of the rest. Ollama prefers those on every Mac unless `isPreferred` is
+    /// set. With `inCapitals`, the list has the digests in capitals.
     @discardableResult
     func pullList(
-        _ name: String, config: String, layers: [String], others: [String], inCapitals: Bool = false
+        _ name: String, config: String, layers: [String], others: [String], isPreferred: Bool = false, inCapitals: Bool = false
     ) throws -> (list: String, child: String) {
+        let (runner, otherRunner) = isPreferred ? ("llamacpp", "ggml") : ("ggml", "llamacpp")
         let child = try addBlob(manifest(config: config, layers: layers.map { descriptor($0) }))
         let manifests = ([child] + others).map { blobName in
             let digest = blobName.dropFirst("sha256-".count)
             var object = descriptor("sha256-" + (inCapitals ? digest.uppercased() : String(digest)), type: Self.manifestType)
-            object["runner"] = blobName == child ? "ggml" : "mlx"
+            object["runner"] = blobName == child ? runner : otherRunner
             return object
         }
         let list = try addBlob(json(["schemaVersion": 2, "mediaType": Self.listType, "manifests": manifests]))
         try link(name, to: list)
         let anchors = [descriptor(list, type: Self.listType), descriptor(child, type: Self.manifestType)]
-        try writeLegacy(name, manifest(config: config, layers: layers.map { descriptor($0) } + anchors, runner: "ggml"))
+        try writeLegacy(name, manifest(config: config, layers: layers.map { descriptor($0) } + anchors, runner: runner))
         return (list, child)
     }
 
@@ -778,7 +780,7 @@ struct OllamaManifestsV2Tests {
         default: [fixture.weights, fixture.params]
         }
         if difference == .otherDownloadedVariant {
-            // Ollama may prefer the other one in the list, which has other parameters.
+            // Ollama prefers the other one in the list, which has other parameters.
             try store.pullList(Fixture.pulled, config: config, layers: layers, others: [fixture.derivedManifest])
         } else {
             let linked = try store.create(
@@ -848,6 +850,48 @@ struct OllamaManifestsV2Tests {
         }
         _ = try await fixture.engine.freeLocalSpaceIfArchived(model: moved, manifest: archive)
         #expect(await fixture.names() == ["derived:latest"])
+        _ = try await fixture.engine.restore(manifest: archive, options: fixture.options())
+        #expect(try await Set(fixture.model("all-minilm:latest").ollamaBlobDigests) == Set(model.ollamaBlobDigests))
+    }
+
+    enum Deleted: CaseIterable { case nothing, weights, everything }
+
+    @Test("A variant that the model doesn't use can be missing on the Mac, if Ollama still prefers the other one after restoring (MM-77)", arguments: [
+        (isMigrated: false, isPreferred: false), (false, true), (true, false), (true, true),
+    ], Deleted.allCases)
+    func freeingModelWithUnusedVariant(model state: (isMigrated: Bool, isPreferred: Bool), deleted: Deleted) async throws {
+        let (isMigrated, isPreferred) = state
+        let fixture = try Fixture()
+        defer { fixture.sandbox.cleanup() }
+        let (fm, store) = (FileManager.default, fixture.store)
+        let otherWeights = try store.addBlob(Data("weights for another engine".utf8))
+        let temporary = "library/temporary/latest"
+        let other = try store.create(temporary, config: fixture.config, layers: [otherWeights, fixture.params])
+        try fm.removeItem(at: store.entry(temporary, in: .v2))
+        try store.pullList(
+            Fixture.pulled, config: fixture.config, layers: [fixture.weights, fixture.params], others: [other], isPreferred: isPreferred
+        )
+        let model = try await fixture.model("all-minilm:latest")
+        #expect(Set(model.ollamaBlobDigests).isSuperset(of: [other, otherWeights]))
+        let archive = try await fixture.engine.archive(model: model, options: fixture.options(keepLocalCopy: true))
+
+        if isMigrated { try store.migrate(Fixture.pulled) }
+        for blob in deleted == .nothing ? [] : deleted == .weights ? [otherWeights] : [other, otherWeights] {
+            try fm.removeItem(at: store.blob(blob))
+        }
+        let changed = try await fixture.model("all-minilm:latest")
+        // Without the migration, the list still leads to the other variant. It's incomplete without its weights.
+        let canBeFreed = isMigrated ? isPreferred : deleted == .nothing || (deleted == .everything && isPreferred)
+        let before = store.blobs
+        guard canBeFreed else {
+            await expectLocalContentChanged { _ = try await fixture.engine.freeLocalSpaceIfArchived(model: changed, manifest: archive) }
+            #expect(fixture.hasEntry(Fixture.pulled, in: .v2))
+            #expect(store.blobs == before)
+            return
+        }
+        _ = try await fixture.engine.freeLocalSpaceIfArchived(model: changed, manifest: archive)
+        #expect(await fixture.names() == ["derived:latest"])
+        #expect(store.blobs.subtracting(fixture.derivedBlobs).isDisjoint(with: changed.ollamaBlobDigests))
         _ = try await fixture.engine.restore(manifest: archive, options: fixture.options())
         #expect(try await Set(fixture.model("all-minilm:latest").ollamaBlobDigests) == Set(model.ollamaBlobDigests))
     }

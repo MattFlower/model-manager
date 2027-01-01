@@ -461,33 +461,61 @@ public struct OllamaProvider: ModelProvider {
         return try? JSONDecoder().decode(OllamaManifestDocument.self, from: data)
     }
 
-    /// Whether the manifest at `path` is of the same version of a model as the one at `otherPath`. If that's a list, all
-    /// manifests in it that `locateBlob` finds must be, because any of them may be the one that Ollama prefers. False if one
-    /// can't be read, or if the one at `path` is a list.
+    /// The engines in the order in which Ollama looks for them in a list of manifests, which depends on the Mac.
+    #if arch(arm64)
+    private static let runnersInOrder = ["mlx", "llamacpp", "ggml"]
+    #else
+    private static let runnersInOrder = ["llamacpp", "ggml", "mlx"]
+    #endif
+
+    /// Whether Ollama would use the same version of a model with the manifest at `path` as with the one at `otherPath`. False
+    /// if it can't be told. Either can be a list, and then this is about the manifest in it that Ollama prefers of those that
+    /// `locateBlob` or `locateOtherBlob` finds.
     ///
-    /// They can still differ in the entries for other manifests: `ollama pull` adds some to the file in `manifests`, so that
-    /// older Ollama versions don't delete those manifests from `blobs/`.
+    /// The manifests can still differ in the entries for other manifests: `ollama pull` adds some to the file in `manifests`,
+    /// so that older Ollama versions don't delete those manifests from `blobs/`.
     static func isSameVersion(
-        manifestAt path: String, asManifestAt otherPath: String, locateBlob: (String) -> BlobLocation
+        manifestAt path: String, locateBlob: (String) -> BlobLocation,
+        asManifestAt otherPath: String, locateOtherBlob: (String) -> BlobLocation
     ) -> Bool {
-        guard let doc = document(at: path), let wanted = version(of: doc), let other = document(at: otherPath)
-        else { return false }
-        guard other.mediaType == OllamaManifestDocument.listMediaType else { return version(of: other) == wanted }
-        var isFound = false
-        for listed in other.manifests ?? [] {
-            var listedVersion = version(of: listed)
-            if let digest = listed.digest, listed.config == nil, listed.layers == nil {
-                guard let blob = validBlobName(fromDigest: digest) else { return false }
-                switch locateBlob(blob) {
-                case .missing: continue // `ollama pull` downloads only one.
-                case .damaged: return false
-                case .path(let path): listedVersion = document(at: path).flatMap { version(of: $0, runnerInList: listed.runner) }
-                }
+        guard let version = usedVersion(ofManifestAt: path, locateBlob: locateBlob) else { return false }
+        return version == usedVersion(ofManifestAt: otherPath, locateBlob: locateOtherBlob)
+    }
+
+    private static func usedVersion(ofManifestAt path: String, locateBlob: (String) -> BlobLocation) -> OllamaModelVersion? {
+        guard let doc = document(at: path) else { return nil }
+        guard doc.mediaType == OllamaManifestDocument.listMediaType else { return version(of: doc) }
+        enum Listed { case missing, unreadable, version(OllamaModelVersion) }
+        func find(_ listed: OllamaManifestDocument) -> Listed {
+            guard let digest = listed.digest, listed.config == nil, listed.layers == nil else {
+                return version(of: listed).map(Listed.version) ?? .unreadable
             }
-            guard listedVersion == wanted else { return false }
-            isFound = true
+            guard let blob = validBlobName(fromDigest: digest) else { return .unreadable }
+            switch locateBlob(blob) {
+            case .missing: return .missing // `ollama pull` downloads only one.
+            case .damaged: return .unreadable
+            case .path(let path):
+                return document(at: path).flatMap { version(of: $0, runnerInList: listed.runner) }.map(Listed.version) ?? .unreadable
+            }
         }
-        return isFound
+        let manifests = doc.manifests ?? []
+        for runner in runnersInOrder {
+            switch manifests.first(where: { $0.runner?.lowercased() == runner }).map(find) {
+            case .version(let version): return version
+            case .unreadable: return nil
+            case .missing, nil: continue
+            }
+        }
+        // For other engines, the order isn't known, so they must all be of the same version.
+        var found: OllamaModelVersion?
+        for listed in manifests {
+            switch find(listed) {
+            case .version(let version) where found == nil || found == version: found = version
+            case .version, .unreadable: return nil
+            case .missing: continue
+            }
+        }
+        return found
     }
 
     /// Nil for a list, and if the manifest is damaged.
