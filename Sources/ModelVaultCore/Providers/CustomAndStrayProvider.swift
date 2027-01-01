@@ -304,7 +304,10 @@ public struct StrayModelScanner: Sendable {
 
     private static func canonicalComponents(_ path: String) -> [Substring] {
         // Not through a `URL`, which can change how accents are encoded. Some shares have two folders that differ only in that.
-        guard let canonical = realpath(path, nil) else { return PathHelpers.components(path) }
+        guard let canonical = realpath(path, nil) else {
+            let start = PathHelpers.isAbsolute(path) ? "" : FileManager.default.currentDirectoryPath + "/"
+            return PathHelpers.components(start + path)
+        }
         defer { free(canonical) }
         return PathHelpers.components(String(cString: canonical))
     }

@@ -763,6 +763,17 @@ struct ProviderTests {
         for name in names { #expect(lookedUp.paths.contains { Data($0.utf8).suffix(name.utf8.count) == Data(name.utf8) }) }
     }
 
+    @Test("A relative location that is missing isn't taken for an absolute one (MM-86)")
+    func missingRelativeLocation() async throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        let file = try writeStrayFile("Scratch/weights.gguf", in: sandbox)
+        let folder = PathHelpers.canonicalFolder(file.deletingLastPathComponent()).path
+        let strays = try await StrayModelScanner(claimedRoots: [String(folder.dropFirst())])
+            .scan(directory: folder, env: sandbox.environment())
+        #expect(strays.map(\.displayName) == ["weights.gguf"])
+    }
+
     private final class LookedUpPaths: @unchecked Sendable {
         private let lock = NSLock()
         private var found: [String] = []
