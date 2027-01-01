@@ -679,6 +679,31 @@ struct TransferEngineTests {
 
         func exists(_ url: URL) -> Bool { FileManager.default.fileExists(atPath: url.path) }
 
+        /// Moves a folder of the vault to another disk, and leaves a link to it in its place, or mounts the disk there.
+        /// Returns the disk, which must be ejected before the sandbox is deleted.
+        func moveToOtherDisk(_ folder: String = "archives/ollama", isLink: Bool = true) throws -> CaseSensitiveVolume {
+            let fm = FileManager.default
+            let url = vault.rootURL.appendingPathComponent(folder)
+            let aside = sandbox.baseURL.appendingPathComponent("aside")
+            try fm.moveItem(at: url, to: aside)
+            let disk = try CaseSensitiveVolume(at: isLink ? nil : url)
+            let moved = isLink ? disk.url.appendingPathComponent("moved") : disk.url
+            try fm.createDirectory(at: moved, withIntermediateDirectories: true)
+            for name in try fm.contentsOfDirectory(atPath: aside.path) {
+                try fm.copyItem(at: aside.appendingPathComponent(name), to: moved.appendingPathComponent(name))
+            }
+            try fm.removeItem(at: aside)
+            if isLink { try fm.createSymbolicLink(at: url, withDestinationURL: moved) }
+            return disk
+        }
+
+        /// The names in `archives/ollama/` that start with a dot, other than what macOS puts on a disk.
+        func hiddenNames() throws -> [String] {
+            try FileManager.default.contentsOfDirectory(atPath: vault.archivesRootURL.path + "/ollama").filter {
+                $0.hasPrefix(".") && UUID(uuidString: String($0.dropFirst().prefix(36))) != nil
+            }
+        }
+
         /// What is in `ollama-blobs/`.
         func blobNames() throws -> [String] {
             try FileManager.default.contentsOfDirectory(atPath: vault.ollamaBlobsRootURL.path)
@@ -974,8 +999,8 @@ struct TransferEngineTests {
         #expect(try await archives.database.fetchManifests(of: archives.vault).map(\.archiveId) == [archives.kept.archiveId])
     }
 
-    /// Runs `action` before an archive folder is moved into `.staging/` or back, and `beforeDeleteLink` before the link that
-    /// was in its place is deleted.
+    /// Runs `action` before an archive folder is moved into `.staging/`, or hidden, or moved back, and `beforeDeleteLink`
+    /// before the link that was in its place is deleted.
     private struct ArchiveMoveHook: TransferFaultHook {
         let action: @Sendable (_ isMoveBack: Bool) throws -> Void
         var beforeDeleteLink: @Sendable (_ hidden: URL) throws -> Void = { _ in }
@@ -983,7 +1008,7 @@ struct TransferEngineTests {
         func beforeCopyFile(relativePath: String, destinationURL: URL) async throws {}
         func afterCopyBeforeVerify(relativePath: String, destinationURL: URL) async throws {}
         func beforeMoveArchiveFolder(from source: URL, to destination: URL) async throws {
-            try action(source.deletingLastPathComponent().lastPathComponent == ".staging")
+            try action(source.deletingLastPathComponent().lastPathComponent == ".staging" || source.lastPathComponent.hasPrefix("."))
         }
         func beforeDeleteLink(at url: URL) async throws { try beforeDeleteLink(url) }
     }
@@ -1015,10 +1040,12 @@ struct TransferEngineTests {
         #expect(FileManager.default.fileExists(atPath: restored))
     }
 
-    @Test("Deleting an archive keeps a different one that is put in its folder during the deletion")
-    func deletingArchiveKeepsArchiveThatReplacesIt() async throws {
+    @Test("Deleting an archive keeps a different one that is put in its folder during the deletion", arguments: [false, true])
+    func deletingArchiveKeepsArchiveThatReplacesIt(isOnOtherDisk: Bool) async throws {
         let archives = try await OllamaArchives(options: testOptions)
         defer { archives.sandbox.cleanup() }
+        let disk = isOnOtherDisk ? try archives.moveToOtherDisk() : nil
+        defer { disk?.cleanup() }
         let vault = archives.vault
 
         try await deleteArchiveWhileFolderIsReplaced(archives)
@@ -1049,10 +1076,12 @@ struct TransferEngineTests {
         #expect(archives.exists(archives.sharedBlob) && archives.exists(archives.unsharedBlob))
     }
 
-    @Test("An archive that a deletion couldn't move back from .staging stays there with its shared files", arguments: [false, true])
-    func archiveLeftInStagingIsKept(isInterrupted: Bool) async throws {
+    @Test("An archive that a deletion couldn't move back from .staging stays there with its shared files", arguments: [false, true], [false, true])
+    func archiveLeftInStagingIsKept(isInterrupted: Bool, isOnOtherDisk: Bool) async throws {
         let archives = try await OllamaArchives(options: testOptions)
         defer { archives.sandbox.cleanup() }
+        let disk = isOnOtherDisk ? try archives.moveToOtherDisk() : nil
+        defer { disk?.cleanup() }
         let vault = archives.vault
 
         let error = await #expect(throws: TransferError.self) {
@@ -1062,11 +1091,13 @@ struct TransferEngineTests {
             }
         }
         let left = try #require(vault.listStaleStagingEntries().first)
-        #expect(error?.localizedDescription.contains(".staging/\(left.jobId)") == true)
+        #expect(left.folder == (isOnOtherDisk ? "archives/ollama/." : ".staging/") + left.jobId)
+        #expect(error?.localizedDescription.contains(left.folder) == true)
         #expect(try vault.loadAllManifests().map(\.archiveId) == [archives.deleted.archiveId])
 
         // The app's cleanup of staging folders keeps it, and says where it belongs.
-        let refusal = #expect(throws: VaultStoreError.self) { try vault.removeStagingEntry(jobId: left.jobId) }
+        let refusal = #expect(throws: VaultStoreError.self) { try vault.removeStagingEntry(left) }
+        #expect(refusal?.localizedDescription.contains(left.folder) == true)
         #expect(refusal?.localizedDescription.contains(archives.kept.archiveFolderRelativePath) == true)
 
         // Deleting the other archive for good keeps the files that this one needs.
@@ -1077,10 +1108,12 @@ struct TransferEngineTests {
         try await expectKeptArchiveRestores(archives, from: left.url)
     }
 
-    @Test("An archive that is moved back from .staging while archives are being read isn't overlooked", arguments: [false, true])
-    func archiveMovedBackDuringScanIsFound(isReplacedMeanwhile: Bool) async throws {
+    @Test("An archive that is moved back from .staging while archives are being read isn't overlooked", arguments: [false, true], [false, true])
+    func archiveMovedBackDuringScanIsFound(isReplacedMeanwhile: Bool, isOnOtherDisk: Bool) async throws {
         let archives = try await OllamaArchives(options: testOptions)
         defer { archives.sandbox.cleanup() }
+        let disk = isOnOtherDisk ? try archives.moveToOtherDisk() : nil
+        defer { disk?.cleanup() }
         let vault = archives.vault
         let fm = FileManager.default
         let folder = vault.archiveDirectoryURL(for: archives.kept)
@@ -1096,10 +1129,12 @@ struct TransferEngineTests {
         #expect(kept.map(\.unlistedFolder) == [archives.kept.archiveFolderRelativePath])
     }
 
-    @Test("An archive in .staging that the index lists isn't reported as missing from the index")
-    func listedArchiveInStagingIsListedOnce() async throws {
+    @Test("An archive that a deletion moved and the index lists isn't reported as missing from the index", arguments: [false, true])
+    func listedArchiveInStagingIsListedOnce(isOnOtherDisk: Bool) async throws {
         let archives = try await OllamaArchives(options: testOptions)
         defer { archives.sandbox.cleanup() }
+        let disk = isOnOtherDisk ? try archives.moveToOtherDisk() : nil
+        defer { disk?.cleanup() }
         let vault = archives.vault
         _ = try vault.moveToStaging(vault.archiveDirectoryURL(for: archives.kept), deleting: archives.deleted.archiveId)
 
@@ -1242,10 +1277,12 @@ struct TransferEngineTests {
         #expect(!archives.exists(staged))
     }
 
-    @Test("What an interrupted deletion leaves of an archive can be cleaned up, and keeps no shared files", arguments: [false, true])
-    func leftoverOfDeletedArchiveIsCleanedUp(isPartlyDeleted: Bool) async throws {
+    @Test("What an interrupted deletion leaves of an archive can be cleaned up, and keeps no shared files", arguments: [false, true], [false, true])
+    func leftoverOfDeletedArchiveIsCleanedUp(isPartlyDeleted: Bool, isOnOtherDisk: Bool) async throws {
         let archives = try await OllamaArchives(options: testOptions)
         defer { archives.sandbox.cleanup() }
+        let disk = isOnOtherDisk ? try archives.moveToOtherDisk() : nil
+        defer { disk?.cleanup() }
         let vault = archives.vault
         var staged = try vault.moveToStaging(vault.archiveDirectoryURL(for: archives.deleted), deleting: archives.deleted.archiveId)
         try FileManager.default.removeItem(at: vault.indexFileURL(for: archives.deleted.archiveId))
@@ -1255,9 +1292,12 @@ struct TransferEngineTests {
         }
 
         #expect(try vault.ollamaArchiveBlobRefCounts()[archives.sharedBlob.lastPathComponent] == 1)
-        #expect(vault.listStaleStagingEntries().map(\.jobId) == [staged.lastPathComponent])
-        try vault.removeStagingEntry(jobId: staged.lastPathComponent)
+        let left = vault.listStaleStagingEntries()
+        #expect(left.map(\.folder) == ["\(isOnOtherDisk ? "archives/ollama" : ".staging")/\(staged.lastPathComponent)"])
+        #expect(left.map(\.isDeletedArchive) == [true])
+        try vault.removeStagingEntry(#require(left.first))
         #expect(!archives.exists(staged))
+        #expect(try archives.hiddenNames().isEmpty)
     }
 
     @Test("Discarding an unmarked deleted archive that fails halfway leaves a folder that can still be deleted", arguments: [true, false])
@@ -1316,17 +1356,20 @@ struct TransferEngineTests {
         )
     }
 
-    @Test("Files of a deleted archive that couldn't be deleted are reported, and deleted when another archive is")
-    func partlyDeletedArchiveIsFinishedByNextDeletion() async throws {
+    @Test("Files of a deleted archive that couldn't be deleted are reported, and deleted when another archive is", arguments: [false, true])
+    func partlyDeletedArchiveIsFinishedByNextDeletion(isOnOtherDisk: Bool) async throws {
         let archives = try await OllamaArchives(options: testOptions)
         defer { archives.sandbox.cleanup() }
+        let disk = isOnOtherDisk ? try archives.moveToOtherDisk() : nil
+        defer { disk?.cleanup() }
         let vault = archives.vault
         try setPayloadLocked(true, in: vault.archiveDirectoryURL(for: archives.deleted))
 
         let error = await #expect(throws: (any Error).self) { try await archives.engine.deleteArchive(manifest: archives.deleted) }
         let left = try #require(vault.listStaleStagingEntries().first)
         defer { try? setPayloadLocked(false, in: left.url) }
-        #expect(error?.localizedDescription.contains(".staging/\(left.jobId)") == true)
+        #expect(left.folder == (isOnOtherDisk ? "archives/ollama/." : ".staging/") + left.jobId)
+        #expect(error?.localizedDescription.contains(left.folder) == true)
         let audit = try await archives.database.fetchAuditLog().filter { $0.action == "delete_archive" }
         #expect(audit.map(\.status) == ["failed"])
         #expect(audit.first?.detail == error?.localizedDescription)
@@ -1377,10 +1420,12 @@ struct TransferEngineTests {
         #expect(archives.exists(staged))
     }
 
-    @Test("A deletion that stopped before the archive's folder was marked as deleted is finished by the next one")
-    func deletionThatStoppedBeforeMarkingIsFinished() async throws {
+    @Test("A deletion that stopped before the archive's folder was marked as deleted is finished by the next one", arguments: [false, true])
+    func deletionThatStoppedBeforeMarkingIsFinished(isOnOtherDisk: Bool) async throws {
         let archives = try await OllamaArchives(options: testOptions)
         defer { archives.sandbox.cleanup() }
+        let disk = isOnOtherDisk ? try archives.moveToOtherDisk() : nil
+        defer { disk?.cleanup() }
         let vault = archives.vault
         let folder = vault.archiveDirectoryURL(for: archives.deleted)
         let staged = try vault.moveToStaging(folder, deleting: archives.deleted.archiveId)
@@ -1434,15 +1479,16 @@ struct TransferEngineTests {
         let staged = try vault.markAsDeleted(
             vault.moveToStaging(vault.archiveDirectoryURL(for: archives.deleted), deleting: archives.deleted.archiveId)
         )
-        #expect(!vault.wasDeletedElsewhere(staged))
+        let parent = vault.parentIdentity(of: staged)
+        #expect(!vault.wasDeletedElsewhere(staged, from: parent))
 
         let unmounted = archives.sandbox.baseURL.appendingPathComponent("unmounted")
         try FileManager.default.moveItem(at: vault.rootURL, to: unmounted)
-        #expect(!vault.wasDeletedElsewhere(staged))
+        #expect(!vault.wasDeletedElsewhere(staged, from: parent))
 
         try FileManager.default.moveItem(at: unmounted, to: vault.rootURL)
         try FileManager.default.removeItem(at: staged)
-        #expect(vault.wasDeletedElsewhere(staged))
+        #expect(vault.wasDeletedElsewhere(staged, from: parent))
     }
 
     @Test("The error about a partly deleted Ollama archive says so if its shared files were kept")
@@ -1488,6 +1534,20 @@ struct TransferEngineTests {
         // In another case, this only leads back to `.staging/` if the volume ignores case.
         let ignoresCase = fm.fileExists(atPath: vault.rootURL.appendingPathComponent(".STAGING").path)
         #expect(vault.isReservedForDeletions(jobId: "../.STAGING/\(marked)") == ignoresCase)
+        // Where a deletion hides an archive on another disk. The transfer could create the provider's folder.
+        #expect(vault.isReservedForDeletions(jobId: "../archives/ollama/.\(marked)/resume"))
+        try fm.createDirectory(at: vault.archivesRootURL.appendingPathComponent("ollama"), withIntermediateDirectories: true)
+        try fm.setAttributes([.posixPermissions: 0o311], ofItemAtPath: vault.archivesRootURL.path) // It can't be listed.
+        #expect(vault.isReservedForDeletions(jobId: "../archives/ollama/.\(marked)/resume"))
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: vault.archivesRootURL.path)
+        #expect(vault.isReservedForDeletions(jobId: "../archives/ollama/.\(marked)/resume"))
+        #expect(!vault.isReservedForDeletions(jobId: "../archives/ollama/\(marked)/resume"))
+
+        // The folders that the vault is in don't matter.
+        let inMarkedFolder = VaultStore(rootURL: sandbox.baseURL.appendingPathComponent(".\(marked)/Vault"))
+        try fm.createDirectory(at: inMarkedFolder.rootURL, withIntermediateDirectories: true)
+        try inMarkedFolder.ensureInitialized()
+        #expect(!inMarkedFolder.isReservedForDeletions(jobId: UUID().uuidString))
     }
 
     @Test("A transfer can't use a folder name in .staging that a deletion uses", arguments: [
@@ -2064,6 +2124,147 @@ struct TransferEngineTests {
         #expect(audit.status == "completed")
         #expect(!audit.detail.contains("ollama-blobs/"))
         #expect(try await archives.engine.verifyArchive(manifest: archives.kept).isHealthy)
+    }
+
+    @Test("An archive on another disk than the vault can be deleted (MM-75)", arguments: [
+        (folder: "archives", isLink: true), ("archives/ollama", true), ("archives/ollama", false),
+    ])
+    func archiveOnOtherDiskIsDeleted(moved: (folder: String, isLink: Bool)) async throws {
+        let archives = try await OllamaArchives(options: testOptions)
+        defer { archives.sandbox.cleanup() }
+        let disk = try archives.moveToOtherDisk(moved.folder, isLink: moved.isLink)
+        defer { disk.cleanup() }
+        let vault = archives.vault
+        let link = vault.rootURL.appendingPathComponent(moved.folder)
+        let target = linkTarget(link)
+        // Otherwise, this tests nothing.
+        #expect(rename(vault.archiveDirectoryURL(for: archives.deleted).path, vault.rootURL.path + "/test") == -1 && errno == EXDEV)
+
+        try await archives.engine.deleteArchive(manifest: archives.deleted)
+        #expect(!archives.exists(vault.archiveDirectoryURL(for: archives.deleted)))
+        #expect(try archives.hiddenNames().isEmpty)
+        #expect(vault.listStaleStagingEntries().isEmpty)
+        #expect(linkTarget(link) == target)
+        #expect(Set(try archives.blobNames()) == Set(archives.kept.ollamaBlobNames))
+        #expect(try vault.loadAllManifests().map(\.archiveId) == [archives.kept.archiveId])
+        #expect(try await archives.engine.verifyArchive(manifest: archives.kept).isHealthy)
+        let audit = try await archives.database.fetchAuditLog().filter { $0.action == "delete_archive" }
+        #expect(audit.map(\.status) == ["completed"])
+    }
+
+    @Test("Move Back and archiving a model again delete the old archive if it's on another disk (MM-75)")
+    func archiveOnOtherDiskIsReplacedAndMovedBack() async throws {
+        let archives = try await OllamaArchives(options: testOptions)
+        defer { archives.sandbox.cleanup() }
+        let disk = try archives.moveToOtherDisk()
+        defer { disk.cleanup() }
+        let vault = archives.vault
+        var options = testOptions(home: archives.sandbox.homeURL)
+        _ = try await archives.engine.restore(manifest: archives.deleted, options: options)
+        let model = try #require(await ProviderRegistry().scanAll(env: archives.sandbox.environment()).models.first {
+            $0.id == archives.deleted.modelKey
+        })
+        let warnings = Warnings()
+
+        let newer = try await archives.engine.archive(model: model, options: options, onWarning: { await warnings.append($0) })
+        #expect(await warnings.messages.isEmpty)
+        #expect(!archives.exists(vault.archiveDirectoryURL(for: archives.deleted)))
+        #expect(Set(try vault.loadAllManifests().map(\.archiveId)) == [newer.archiveId, archives.kept.archiveId])
+
+        options.restoreBehavior = .moveRemoveArchive
+        let restored = try await archives.engine.restore(manifest: newer, options: options, onWarning: { await warnings.append($0) })
+        #expect(archives.exists(URL(fileURLWithPath: restored)))
+        #expect(await warnings.messages.isEmpty)
+        #expect(!archives.exists(vault.archiveDirectoryURL(for: newer)))
+        #expect(try vault.loadAllManifests().map(\.archiveId) == [archives.kept.archiveId])
+        #expect(try archives.hiddenNames().isEmpty)
+    }
+
+    @Test("An archive on another disk isn't moved if it isn't directly in a provider's folder, where an interrupted deletion is found")
+    func archiveDeeperOnOtherDiskStays() async throws {
+        let archives = try await OllamaArchives(options: testOptions)
+        defer { archives.sandbox.cleanup() }
+        let disk = try archives.moveToOtherDisk()
+        defer { disk.cleanup() }
+        let fm = FileManager.default
+        let folder = archives.vault.archiveDirectoryURL(for: archives.deleted)
+        let deeper = "archives/ollama/old/\(folder.lastPathComponent)"
+        let manifest = try archives.edit(archives.deleted) { $0["archiveFolderRelativePath"] = deeper }
+        try fm.createDirectory(at: folder.deletingLastPathComponent().appendingPathComponent("old"), withIntermediateDirectories: false)
+        try fm.moveItem(at: folder, to: archives.vault.rootURL.appendingPathComponent(deeper))
+
+        let error = await #expect(throws: TransferError.self) { try await archives.engine.deleteArchive(manifest: manifest) }
+        #expect(error?.localizedDescription.contains("was NOT deleted") == true)
+        #expect(archives.exists(archives.vault.archiveDirectoryURL(for: manifest).appendingPathComponent("payload")))
+        #expect(archives.exists(archives.vault.indexFileURL(for: manifest.archiveId)))
+        #expect(archives.exists(archives.unsharedBlob))
+    }
+
+    @Test("Only hidden folders that a deletion named are listed and deleted in a provider's folder")
+    func otherHiddenFoldersStay() async throws {
+        let archives = try await OllamaArchives(options: testOptions)
+        defer { archives.sandbox.cleanup() }
+        let fm = FileManager.default
+        let vault = archives.vault
+        let folder = vault.archiveDirectoryURL(for: archives.kept).deletingLastPathComponent()
+        let others = [".snapshots", ".Trash-deleted", ".cache-deleting-old", ".\(UUID().uuidString)", ".\(UUID().uuidString)-deleted-link"]
+        let fromDeletion = ".\(UUID().uuidString)-deleted"
+        for name in others + [fromDeletion, "\(UUID().uuidString)-deleted"] {
+            try fm.createDirectory(at: folder.appendingPathComponent(name), withIntermediateDirectories: false)
+        }
+        try Data("file".utf8).write(to: folder.appendingPathComponent(".\(UUID().uuidString)-deleted"))
+
+        #expect(vault.listStaleStagingEntries().map(\.folder) == ["archives/ollama/\(fromDeletion)"])
+        let names = Set(try fm.contentsOfDirectory(atPath: folder.path))
+        vault.retryUnfinishedDeletions()
+        #expect(names.subtracting(try fm.contentsOfDirectory(atPath: folder.path)) == [fromDeletion])
+    }
+
+    @Test("What a deletion left on a disk that isn't connected counts neither as gone nor as readable")
+    func leftoverOnDisconnectedDiskIsNotGone() async throws {
+        let archives = try await OllamaArchives(options: testOptions)
+        defer { archives.sandbox.cleanup() }
+        let fm = FileManager.default
+        let vault = archives.vault
+        let disk = try archives.moveToOtherDisk()
+        defer { disk.cleanup() }
+        let staged = try vault.moveToStaging(vault.archiveDirectoryURL(for: archives.kept), deleting: archives.deleted.archiveId)
+        let parent = vault.parentIdentity(of: staged)
+        let target = disk.url.appendingPathComponent("moved"), disconnected = disk.url.appendingPathComponent("disconnected")
+
+        try fm.moveItem(at: target, to: disconnected)
+        #expect(!vault.wasDeletedElsewhere(staged, from: parent))
+        #expect(vault.listStaleStagingEntries().isEmpty)
+        // It may hold any archive, so no shared file may be deleted now.
+        #expect(throws: (any Error).self) { try vault.ollamaArchiveBlobRefCounts() }
+
+        try fm.moveItem(at: disconnected, to: target)
+        #expect(vault.listStaleStagingEntries().map(\.isDeletedArchive) == [false])
+        #expect(try vault.ollamaArchiveBlobRefCounts()[archives.sharedBlob.lastPathComponent] == 2)
+        try fm.removeItem(at: staged)
+        #expect(vault.wasDeletedElsewhere(staged, from: parent))
+    }
+
+    @Test("What a deletion left on a disk that was mounted in the vault doesn't count as gone once the disk is disconnected")
+    func leftoverOnUnmountedDiskIsNotGone() async throws {
+        let archives = try await OllamaArchives(options: testOptions)
+        defer { archives.sandbox.cleanup() }
+        let vault = archives.vault
+        let disk = try archives.moveToOtherDisk(isLink: false)
+        let staged: URL, parent: FileIdentity?
+        do {
+            defer { disk.cleanup() }
+            staged = try vault.markAsDeleted(
+                vault.moveToStaging(vault.archiveDirectoryURL(for: archives.deleted), deleting: archives.deleted.archiveId)
+            )
+            parent = vault.parentIdentity(of: staged)
+            #expect(parent != nil)
+        }
+
+        // The folder that the disk was mounted on is still there.
+        #expect(archives.exists(staged.deletingLastPathComponent()) && !archives.exists(staged))
+        #expect(!vault.wasDeletedElsewhere(staged, from: parent))
+        #expect(vault.parentIdentity(of: staged) == nil)
     }
 
     @Test("Deleting an Ollama archive keeps every shared file if another provider's folder is a broken link")

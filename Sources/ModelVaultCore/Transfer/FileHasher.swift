@@ -7,7 +7,8 @@ public protocol TransferFaultHook: Sendable {
     func beforeCopyFile(relativePath: String, destinationURL: URL) async throws
     func afterCopyBeforeVerify(relativePath: String, destinationURL: URL) async throws
     /// Called when deleting an archive, before its folder is moved into `.staging/`, or the link in its place is hidden, and
-    /// before either is moved back.
+    /// before either is moved back. If the folder is on another disk, it's hidden where it is, but `destination` is still
+    /// `.staging/`.
     func beforeMoveArchiveFolder(from source: URL, to destination: URL) async throws
     /// Called when deleting an archive, before the hidden link that was in place of its folder is deleted.
     func beforeDeleteLink(at url: URL) async throws

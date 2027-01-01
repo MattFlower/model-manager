@@ -771,15 +771,15 @@ public final class AppState {
         }
     }
 
-    public func cleanStaleStaging(jobId: String) {
+    public func cleanStaleStaging(_ entry: StaleStagingEntry) {
         guard let vaultPath = config.vaultPath else { return }
         let store = VaultStore(rootPath: vaultPath)
         do {
-            try store.removeStagingEntry(jobId: jobId)
+            try store.removeStagingEntry(entry)
             if let db = database {
-                Task { try? await db.clearCheckpoints(jobId: jobId) }
+                Task { try? await db.clearCheckpoints(jobId: entry.jobId) }
             }
-            bannerMessage = "Cleaned temporary staging folder \(MessageText.singleLine(jobId, maxScalars: 8))."
+            bannerMessage = "Cleaned temporary staging folder \(MessageText.singleLine(entry.jobId, maxScalars: 8))."
         } catch {
             errorAlertMessage = MessageText.message(of: error)
         }

@@ -2204,12 +2204,13 @@ public actor TransferEngine {
         var linkNote: String?
         if let moved, let link = moved.link {
             linkNote = await deleteLink(moved.url, link, of: manifest)
-        } else if var folder = moved?.url {
+        } else if let moved {
+            var folder = moved.url
             do {
                 folder = try vault.markAsDeleted(folder)
                 try fm.removeItem(at: folder)
             } catch {
-                if !vault.wasDeletedElsewhere(folder) { leftover = (folder, MessageText.message(of: error)) }
+                if !vault.wasDeletedElsewhere(folder, from: moved.parent) { leftover = (folder, MessageText.message(of: error)) }
             }
         }
 
@@ -2242,7 +2243,7 @@ public actor TransferEngine {
         if let leftover {
             throw TransferError.archivePartlyDeleted(
                 model: manifest.displayName,
-                stagingFolder: "\(vault.stagingRootURL.lastPathComponent)/\(leftover.folder.lastPathComponent)",
+                stagingFolder: pathInVault(leftover.folder),
                 reason: leftover.reason
             )
         }
@@ -2260,6 +2261,8 @@ public actor TransferEngine {
     /// What was in place of an archive's folder, moved away until the archive's index entry is gone.
     private struct MovedFolder {
         let url: URL
+        /// The `parentIdentity` of `url`, if it's a folder.
+        var parent: FileIdentity?
         /// Set if it's only a link.
         var link: Link?
 
@@ -2273,8 +2276,9 @@ public actor TransferEngine {
         enum Found { case nothing, emptyFolder, files }
     }
 
-    /// Moves the folder of an archive that is being deleted into `.staging/`, and returns its new location. If there is only
-    /// a link in its place, hides that where it is instead, because a relative link leads somewhere else from `.staging/`.
+    /// Moves the folder of an archive that is being deleted into `.staging/`, or hides it where it is if it's on another disk,
+    /// and returns its new location. If there is only a link in its place, hides that where it is too, because a relative link
+    /// leads somewhere else from `.staging/`.
     /// Returns nil if there is nothing to delete: the folder is gone, or it holds a different archive, which stays.
     ///
     /// Another computer can replace the folder at any time, so what it holds is only certain once it has been moved.
@@ -2322,11 +2326,12 @@ public actor TransferEngine {
             )
         }
 
+        let parent = vault.parentIdentity(of: moved)
         let linkTarget = vault.linkTarget(moved)
         let wasSwapped = (linkTarget != nil) != isLink
         let after = Result { try check { try vault.contents(of: moved, expecting: manifest.archiveId) } }
         if case .success(let found) = after, found == .expectedArchive || found == before, !wasSwapped {
-            guard let linkTarget else { return MovedFolder(url: moved) }
+            guard let linkTarget else { return MovedFolder(url: moved, parent: parent) }
             // The full path, because a relative one doesn't tell the user where to look. If the folder's disk was just
             // disconnected, this is still `moved`.
             let target = PathHelpers.canonicalFolder(moved)
