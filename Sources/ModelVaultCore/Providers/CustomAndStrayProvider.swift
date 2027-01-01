@@ -229,13 +229,29 @@ public struct StrayModelScanner: Sendable {
 
     private func isInsideClaimedRoot(_ url: URL) -> Bool {
         let path = Self.canonicalComponents(url.path)
-        return claimedComponents.contains { path.starts(with: $0) }
+        return claimedComponents.contains { Self.isFolder($0, onTheWayTo: path) }
     }
 
     /// Whether a claimed root is in the folder at `url`, or can't be found without that folder.
     private func containsClaimedRoot(_ url: URL) -> Bool {
         let path = Self.canonicalComponents(url.path)
-        return (claimedComponents + foldersNeededByClaimed).contains { $0.starts(with: path) }
+        return (claimedComponents + foldersNeededByClaimed).contains { Self.isFolder(path, onTheWayTo: $0) }
+    }
+
+    /// Whether the path `path` is the folder `folder` or goes through it. Both are canonical.
+    /// Some volumes can hold two folders whose names are equal as strings but not as bytes. Others have one folder by both names
+    /// and don't always spell it as on disk, so only the folders themselves can tell. If they can't, they count as the same,
+    /// because then nothing that is needed gets removed.
+    static func isFolder(
+        _ folder: [Substring], onTheWayTo path: [Substring],
+        identify: (String) -> FileIdentity? = { (try? fileStatus($0, followLinks: false)).map(FileIdentity.init) }
+    ) -> Bool {
+        guard path.starts(with: folder) else { return false }
+        let name = "/" + folder.joined(separator: "/")
+        let otherName = "/" + path.prefix(folder.count).joined(separator: "/")
+        if name.utf8.elementsEqual(otherName.utf8) { return true }
+        guard let identity = identify(name), let otherIdentity = identify(otherName) else { return true }
+        return identity == otherIdentity
     }
 
     private static func canonicalComponents(_ path: String) -> [Substring] {

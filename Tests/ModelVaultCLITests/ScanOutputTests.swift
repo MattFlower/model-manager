@@ -36,6 +36,26 @@ struct ScanOutputTests {
         #expect(json.stderr.isEmpty)
     }
 
+    @Test("A line break in a file's name doesn't start a new line")
+    func lineBreakInName() throws {
+        let home = try temporaryHome()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let folder = home.appendingPathComponent("Downloads")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let file = folder.appendingPathComponent("weights\n[WARN] forged.gguf")
+        try Data(count: 4096).write(to: file)
+        // Large enough for the stray scan, but takes up little space.
+        let handle = try FileHandle(forWritingTo: file)
+        try handle.truncate(atOffset: 64 * 1024 * 1024)
+        try handle.close()
+
+        let scan = try runCLI(["scan", "--stray", folder.path], home: home)
+        #expect(scan.status == 0)
+        let lines = scan.stdout.split(separator: "\n")
+        #expect(!lines.contains { $0.hasPrefix("[WARN]") })
+        #expect(lines.contains { $0.hasPrefix("  weights\\n[WARN] forged.gguf ") })
+    }
+
     private final class BundleMarker {}
 
     private func temporaryHome() throws -> URL {

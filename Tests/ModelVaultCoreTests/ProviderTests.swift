@@ -600,6 +600,44 @@ struct ProviderTests {
         #expect(StrayModelScanner(claimedRoots: paths).claimedRoots.map { Data($0.utf8) } == paths.map { Data($0.utf8) })
     }
 
+    @Test("Folders whose names are equal as strings but not as bytes are told apart by what is on disk")
+    func foldersEqualAsStrings() throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        let one = FileIdentity(try fileStatus(sandbox.homeURL.path, followLinks: false))
+        let other = FileIdentity(try fileStatus(sandbox.binURL.path, followLinks: false))
+        try #require(one != other)
+        let folder = PathHelpers.components("/models/caf\u{e9}")
+        let path = PathHelpers.components("/models/cafe\u{301}/managed")
+        func isOnTheWay(_ identities: [Data: FileIdentity]) -> Bool {
+            StrayModelScanner.isFolder(folder, onTheWayTo: path) { identities[Data($0.utf8)] }
+        }
+        let (name, otherName) = (Data("/models/caf\u{e9}".utf8), Data("/models/cafe\u{301}".utf8))
+        // No volume that macOS can create holds both, but a network share can.
+        #expect(!isOnTheWay([name: one, otherName: other]))
+        #expect(isOnTheWay([name: one, otherName: one]))
+        #expect(isOnTheWay([name: one]))
+        #expect(isOnTheWay([:]))
+        #expect(!StrayModelScanner.isFolder(path, onTheWayTo: folder) { _ in one })
+    }
+
+    @Test("A location typed with an accent encoded in another way than on disk is still recognised", arguments: [
+        ("caf\u{e9}", "cafe\u{301}"), ("cafe\u{301}", "caf\u{e9}"),
+    ])
+    func accentTypedInAnotherWay(onDisk: String, typed: String) async throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        let shard = try writeStrayFile("Scratch/\(onDisk)/model-00001-of-00001.safetensors", in: sandbox)
+        try sandbox.writeFile("Scratch/\(onDisk)/model.safetensors.index.json", data: Data("{}".utf8))
+        _ = try writeStrayFile("Scratch/\(onDisk)/managed/B/weights.gguf", in: sandbox)
+
+        let scan = await ProviderRegistry().scanAll(
+            env: sandbox.environment(), customFolders: ["~/Scratch/\(typed)/managed"], includeStrayScanIn: ["~/Scratch"]
+        )
+        #expect(scan.models.filter { $0.providerId == .custom }.map(\.displayName) == ["B"])
+        #expect(scan.models.filter { $0.providerId == .stray }.map(\.displayName) == [shard.lastPathComponent])
+    }
+
     @Test("A location that was encoded without its other paths can still be decoded")
     func locationWithoutOtherPaths() throws {
         let json = #"{"providerId":"custom","path":"/a","canonicalPath":"/b","label":"L","source":"user","isCustom":true}"#
