@@ -214,7 +214,7 @@ public struct OllamaProvider: ModelProvider {
                 let bAttrs = PathHelpers.fileAttributes(at: blobURL)
                 let mayHaveOtherUsers = knownRefCounts.map { ($0[blobName.lowercased()] ?? 0) > 1 } ?? true
                 let hardLinkID = PathHelpers.hardLinkID(ofFileAt: blobURL)
-                let expectedSHA = blobName.hasPrefix("sha256-") ? String(blobName.dropFirst("sha256-".count)) : nil
+                let expectedSHA = blobName.hasPrefix("sha256-") ? blobName.dropFirst("sha256-".count).lowercased() : nil
 
                 files.append(ModelFileRecord(
                     relativePath: "blobs/\(blobName)",

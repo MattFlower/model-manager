@@ -689,6 +689,33 @@ struct OllamaUpdateTests {
         #expect(try await fixture.engine().verifyArchive(manifest: archive).isIntact)
     }
 
+    @Test("An interrupted transfer of a file whose name has an uppercase SHA-256 can be resumed (MM-84)")
+    func resumingFileWithUppercaseName() async throws {
+        let fixture = try Fixture()
+        defer { fixture.sandbox.cleanup() }
+        let sha = String(fixture.oldBlob.lastPathComponent.dropFirst("sha256-".count))
+        let name = "sha256-" + sha.uppercased()
+        let manifest = URL(fileURLWithPath: try await fixture.scan().fullPath)
+        let text = try String(contentsOf: manifest, encoding: .utf8)
+        try Data(text.replacingOccurrences(of: sha, with: sha.uppercased()).utf8).write(to: manifest)
+        try FileManager.default.moveItem(at: fixture.oldBlob, to: fixture.blobsFolder.appendingPathComponent(name))
+        let model = try await fixture.scan()
+
+        let data = try Data(contentsOf: fixture.blobsFolder.appendingPathComponent(name))
+        let jobId = TransferEngine.resumeJobId(for: model)
+        let staging = fixture.vault.stagingDirectoryURL(for: jobId).appendingPathComponent("ollama-blobs")
+        try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true)
+        try data.write(to: staging.appendingPathComponent(name))
+        try await fixture.database.saveCheckpoint(FileCheckpoint(
+            jobId: jobId, relativePath: "blobs/\(name)", expectedSize: Int64(data.count), sha256: sha, verified: true
+        ))
+
+        let operations = await fixture.preview([model]).dryRunOperations
+        #expect(operations.contains { $0.verb == "RESUME_SKIP" && $0.destination?.hasSuffix(name) == true })
+        let archive = try await fixture.engine().archive(model: model, options: fixture.options())
+        #expect(try await fixture.engine().verifyArchive(manifest: archive).isIntact)
+    }
+
     @Test("Copying a file replaces a link to it at the destination (MM-84)", arguments: [false, true])
     func copyingOntoLinkToSource(isHardLink: Bool) async throws {
         let sandbox = try SyntheticSandbox()
