@@ -287,6 +287,10 @@ public struct LocalModel: Encodable, Sendable, Hashable, Identifiable {
     public var hasIncompleteFiles: Bool
     /// True for tiny cache entries (e.g. Hugging Face metadata/config/.no_exist stubs) that contain no actual model weights.
     public var isMetadataStub: Bool
+    /// Whether the path in `id` leads to this model however its accents are encoded, so that an archive whose path differs only
+    /// in that is of this model too: see `PathHelpers.ignoresAccentEncoding`. Only `ProviderRegistry.scanAll` sets it, because
+    /// that takes a look at the disk.
+    var ignoresAccentEncoding = false
 
     /// For a Hugging Face model, the hub folder as `FileManager` spelled it during the scan (following any link on `rootPath`),
     /// kept so `isInSharedStore` and `huggingFaceRepoEntryURL` don't depend on the disk after the scan.
@@ -828,7 +832,15 @@ public struct ArchiveManifest: Codable, Sendable, Hashable, Identifiable {
 
 /// Unified UI/CLI item combining a local model, an archived manifest, or both.
 public struct CatalogEntry: Sendable, Hashable, Identifiable {
-    public let id: String
+    /// The ID of a model, compared by its bytes as in `ArchiveManifest.isReplaced`. Otherwise two models whose paths differ only
+    /// in how an accent is encoded would be one entry.
+    public struct ID: Sendable, Hashable {
+        private let bytes: Data
+
+        public init(modelID: String) { bytes = Data(modelID.utf8) }
+    }
+
+    public let id: ID
     public let providerId: ProviderID
     public let displayName: String
     public let local: LocalModel?
@@ -856,7 +868,7 @@ public struct CatalogEntry: Sendable, Hashable, Identifiable {
     }
 
     public init(
-        id: String,
+        id: ID,
         providerId: ProviderID,
         displayName: String,
         local: LocalModel?,
@@ -869,6 +881,59 @@ public struct CatalogEntry: Sendable, Hashable, Identifiable {
         self.local = local
         self.archive = archive
         self.isTransferring = isTransferring
+    }
+
+    /// One entry for each of `models`, with its archive if it has one, and one for each other archive. Of several archives with
+    /// the same key, only the newest is listed.
+    ///
+    /// An archive is of the model whose ID is its key. If there is none, it can also be of a model whose ID differs from the key
+    /// only in how accents are encoded, because restoring encodes them in its own way, and so may the user when adding a folder.
+    /// But that is only so if the model's volume ignores the difference. Otherwise it can be the archive of another model.
+    public static func entries(
+        models: [LocalModel], archives: [ArchiveManifest], transferring: Set<ID> = []
+    ) -> [CatalogEntry] {
+        var newestArchives: [ID: ArchiveManifest] = [:]
+        for archive in archives {
+            let id = ID(modelID: archive.modelKey)
+            if let other = newestArchives[id], other.archivedAt >= archive.archivedAt { continue }
+            newestArchives[id] = archive
+        }
+        // A model is listed twice if both it and the folder it is in were scanned.
+        var localModels: [ID: LocalModel] = [:]
+        var modelIDs: [ID] = []
+        for model in models {
+            let id = ID(modelID: model.id)
+            if localModels.updateValue(model, forKey: id) == nil { modelIDs.append(id) }
+        }
+
+        var archiveOfModel: [ID: ArchiveManifest] = [:]
+        for id in modelIDs { archiveOfModel[id] = newestArchives.removeValue(forKey: id) }
+        // By key with all accents encoded in the same way.
+        func comparable(_ key: String) -> ID { ID(modelID: PathHelpers.pathOpenedByFileManager("/" + key)) }
+        lazy var otherArchives = Dictionary(grouping: newestArchives.values) { comparable($0.modelKey) }
+        for id in modelIDs where archiveOfModel[id] == nil {
+            guard let model = localModels[id], model.ignoresAccentEncoding,
+                  let archive = otherArchives[comparable(model.id)]?
+                      .max(by: { ($0.archivedAt, $0.archiveId) < ($1.archivedAt, $1.archiveId) })
+            else { continue }
+            archiveOfModel[id] = newestArchives.removeValue(forKey: ID(modelID: archive.modelKey))
+        }
+
+        let local = modelIDs.compactMap { id in
+            localModels[id].map { model in
+                CatalogEntry(
+                    id: id, providerId: model.providerId, displayName: model.displayName,
+                    local: model, archive: archiveOfModel[id], isTransferring: transferring.contains(id)
+                )
+            }
+        }
+        let archivedOnly = newestArchives.map { id, archive in
+            CatalogEntry(
+                id: id, providerId: archive.providerId, displayName: archive.displayName,
+                local: nil, archive: archive, isTransferring: transferring.contains(id)
+            )
+        }
+        return local + archivedOnly
     }
 }
 
