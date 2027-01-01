@@ -1876,6 +1876,19 @@ struct SharedBlobStoreTests {
         let similar = try JSONDecoder().decode(ArchiveManifest.self, from: Data(contentsOf: file))
         try #require(similar.modelKey == model.id && !similar.isReplaced(byModelWithID: model.id))
         #expect(reclaimable(scan.models, in: scan, by: KnownArchives(manifests: [similar])) == scan.totalLocalAllocatedBytes - blobBytes)
+
+        // If both models are archived, one of them still replaces the archive.
+        let otherModel = LocalModel(
+            providerId: model.providerId, displayName: model.displayName, rootPath: model.rootPath,
+            relativePath: try #require(otherForm), fullPath: model.fullPath, totalBytes: model.totalBytes,
+            allocatedBytes: model.allocatedBytes, fileCount: model.fileCount, files: model.files, symlinks: model.symlinks
+        )
+        try #require(similar.isReplaced(byModelWithID: otherModel.id))
+        for manifest in [archive, similar] {
+            let needed = SharedFilesNeededByArchives(of: scan.models + [otherModel], by: KnownArchives(manifests: [manifest]))
+            #expect(needed.paths(whenArchiving: scan.models + [otherModel]).isEmpty)
+            #expect(needed.paths(whenArchiving: [manifest.isReplaced(byModelWithID: model.id) ? otherModel : model]).count == 1)
+        }
     }
 
     /// Archives `models` like the app, one at a time, and removes the local copies. Returns what the check before that said
