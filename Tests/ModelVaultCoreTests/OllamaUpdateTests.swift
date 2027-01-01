@@ -800,6 +800,27 @@ struct OllamaUpdateTests {
         #expect(fixture.hasLocalCopy(of: model) && fixture.exists(blob))
     }
 
+    @Test("A linked Ollama manifest whose name isn't a SHA-256 doesn't replace a file that was saved during the transfer (MM-84)")
+    func linkedManifestSavedMeanwhile() async throws {
+        let fixture = try Fixture()
+        defer { fixture.sandbox.cleanup() }
+        let manifest = URL(fileURLWithPath: try await fixture.scan().fullPath)
+        let blob = fixture.blobsFolder.appendingPathComponent("manifest")
+        try FileManager.default.moveItem(at: manifest, to: blob)
+        try FileManager.default.createSymbolicLink(at: manifest, withDestinationURL: blob)
+        let model = try await fixture.scan()
+
+        let pooled = fixture.vault.ollamaBlobURL(for: "manifest")
+        let other = Data("of another archive".utf8)
+        let hook = BeforeCopyHook(relativePath: "blobs/manifest") { try other.write(to: pooled) }
+        await #expect(throws: TransferError.self) {
+            _ = try await fixture.engine(hook: hook).archive(model: model, options: fixture.options())
+        }
+        #expect(try Data(contentsOf: pooled) == other)
+        #expect(fixture.hasLocalCopy(of: model) && fixture.exists(blob))
+        #expect(try fixture.vault.loadAllManifests().isEmpty)
+    }
+
     @Test("An interrupted transfer of a file whose name has an uppercase SHA-256 can be resumed (MM-84)")
     func resumingFileWithUppercaseName() async throws {
         let fixture = try Fixture()

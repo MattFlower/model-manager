@@ -1528,9 +1528,9 @@ public actor TransferEngine {
 
             // Not `moveItem`: if a folder in the vault leads to another disk by now, that copies the files, and nothing would
             // check those copies.
-            func moveVerified(_ staged: URL, to destination: URL) throws {
+            func moveVerified(_ staged: URL, to destination: URL, replacing: Bool = true) throws {
                 do {
-                    try vault.rename(staged, to: destination)
+                    try vault.rename(staged, to: destination, replacing: replacing)
                 } catch {
                     rmdir(finalArchiveDir.path) // Without a manifest, it would keep the app from reading every archive.
                     throw TransferError.ioFailure(
@@ -1547,8 +1547,10 @@ public actor TransferEngine {
                     let poolDest = vault.ollamaBlobURL(for: blobName)
                     // What is there already is damaged or a link, or another computer just saved it. The copy was checked, and
                     // the name is the SHA-256 of the contents, so the copy is right for every archive that uses the file. If the
-                    // name isn't a SHA-256, no other file was there before copying.
-                    try moveVerified(item.stagedURL, to: poolDest)
+                    // name isn't a SHA-256, another computer may have saved a different file there since the check above.
+                    let isSafeToReplace = OllamaProvider.sha256(inBlobName: blobName) != nil
+                        || (try? fileStatus(poolDest.path, followLinks: true)).map { Self.isLocalFile(item.record, $0) } ?? false
+                    try moveVerified(item.stagedURL, to: poolDest, replacing: isSafeToReplace)
                 }
             }
 
