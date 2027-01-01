@@ -592,21 +592,65 @@ struct OllamaUpdateTests {
         #expect(fixture.vault.listStaleStagingEntries().isEmpty)
     }
 
-    @Test("Archiving an Ollama model uses an intact file that a link in ollama-blobs/ leads to (MM-84)")
-    func keepsLinkToIntactPoolFile() async throws {
+    @Test("Archiving an Ollama model replaces a link in ollama-blobs/ with the file, even if it leads to the local one (MM-84)")
+    func replacesLinkToLocalFile() async throws {
         let fixture = try Fixture()
         defer { fixture.sandbox.cleanup() }
         let model = try await fixture.scan()
         _ = try await fixture.engine().archive(model: model, options: fixture.options(keepLocalCopy: true))
         let pooled = fixture.vault.ollamaBlobURL(for: fixture.oldBlob.lastPathComponent)
-        let moved = fixture.sandbox.homeURL.appendingPathComponent("moved-blob")
-        try FileManager.default.moveItem(at: pooled, to: moved)
-        try FileManager.default.createSymbolicLink(at: pooled, withDestinationURL: moved)
+        let good = try Data(contentsOf: pooled)
+        try FileManager.default.removeItem(at: pooled)
+        try FileManager.default.createSymbolicLink(at: pooled, withDestinationURL: fixture.oldBlob)
 
         let operation = try #require(await fixture.preview([model]).dryRunOperations.first { $0.destination == pooled.path })
-        #expect(operation.verb == "DEDUP_SKIP")
+        #expect(operation.verb == "COPY+VERIFY")
         let archive = try await fixture.engine().archive(model: model, options: fixture.options())
-        #expect(try FileManager.default.destinationOfSymbolicLink(atPath: pooled.path) == moved.path)
+        #expect(!fixture.exists(fixture.oldBlob))
+        #expect(try Data(contentsOf: pooled) == good)
         #expect(try await fixture.engine().verifyArchive(manifest: archive).isIntact)
+    }
+
+    @Test("A link that was left in .staging isn't moved to ollama-blobs/ (MM-84)")
+    func replacesStagedLink() async throws {
+        let fixture = try Fixture()
+        defer { fixture.sandbox.cleanup() }
+        let model = try await fixture.scan()
+        let name = fixture.oldBlob.lastPathComponent
+        let staging = fixture.vault.stagingDirectoryURL(for: TransferEngine.resumeJobId(for: model))
+            .appendingPathComponent("ollama-blobs")
+        try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(atPath: staging.appendingPathComponent(name).path, withDestinationPath: "tmp")
+
+        let archive = try await fixture.engine().archive(model: model, options: fixture.options())
+        #expect(throws: (any Error).self) {
+            try FileManager.default.destinationOfSymbolicLink(atPath: fixture.vault.ollamaBlobURL(for: name).path)
+        }
+        #expect(try await fixture.engine().verifyArchive(manifest: archive).isIntact)
+    }
+
+    @Test("A damaged local file isn't moved to ollama-blobs/ when a transfer resumes (MM-84)")
+    func resumingWithDamagedFile() async throws {
+        let fixture = try Fixture()
+        defer { fixture.sandbox.cleanup() }
+        let model = try await fixture.scan()
+        let name = fixture.oldBlob.lastPathComponent
+        let jobId = TransferEngine.resumeJobId(for: model)
+        var bad = try Data(contentsOf: fixture.oldBlob)
+        bad[bad.startIndex] ^= 0xFF
+        let staging = fixture.vault.stagingDirectoryURL(for: jobId).appendingPathComponent("ollama-blobs")
+        try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true)
+        try bad.write(to: fixture.oldBlob)
+        try bad.write(to: staging.appendingPathComponent(name))
+        try await fixture.database.saveCheckpoint(FileCheckpoint(
+            jobId: jobId, relativePath: "blobs/\(name)", expectedSize: Int64(bad.count),
+            sha256: SyntheticSandbox.sha256Hex(bad), verified: true
+        ))
+
+        await #expect(throws: TransferError.self) {
+            _ = try await fixture.engine().archive(model: model, options: fixture.options())
+        }
+        #expect(!fixture.exists(fixture.vault.ollamaBlobURL(for: name)))
+        #expect(fixture.hasLocalCopy(of: model))
     }
 }

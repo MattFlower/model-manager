@@ -1197,6 +1197,8 @@ public actor TransferEngine {
                     }
 
                     let dstURL = stagingOllamaDir.appendingPathComponent(blobName)
+                    // Copying would write to the file that a link leads to, and the commit would then move only the link.
+                    if vault.linkTarget(dstURL) != nil { try FileManager.default.removeItem(at: dstURL) }
                     if let cp = existingCheckpoints[file.relativePath],
                        cp.verified,
                        cp.expectedSize == file.sizeBytes,
@@ -1204,7 +1206,7 @@ public actor TransferEngine {
                        PathHelpers.fileAttributes(at: dstURL).size == file.sizeBytes {
                         // Confirm live local source file still matches checkpoint SHA-256 before reusing (F5)
                         let liveSrc = try await FileHasher.hashFile(at: srcURL, bypassCache: false)
-                        if liveSrc.sha256 == cp.sha256 && liveSrc.sizeBytes == cp.expectedSize {
+                        if liveSrc.sha256 == cp.sha256 && liveSrc.sizeBytes == cp.expectedSize && [nil, cp.sha256].contains(file.sha256) {
                             try await verifyStagedFile(
                                 record: file,
                                 stagedURL: dstURL,
@@ -1437,7 +1439,7 @@ public actor TransferEngine {
                 for item in stagedFiles where item.isPooledOllamaBlob && !item.alreadyInPool {
                     let blobName = item.stagedURL.lastPathComponent
                     let poolDest = vault.ollamaBlobURL(for: blobName)
-                    // A file that is there already is damaged, or another computer just saved it. The copy was checked, and
+                    // What is there already is damaged or a link, or another computer just saved it. The copy was checked, and
                     // the name is the SHA-256 of the contents, so the copy is right for every archive that uses the file.
                     try Self.place(item.stagedURL, at: poolDest)
                 }
@@ -1887,11 +1889,12 @@ public actor TransferEngine {
         }
     }
 
-    /// Whether `ollama-blobs/` has a file at `url`, or a link to one, with this size. Its contents may still be damaged.
+    /// Whether `ollama-blobs/` has a file at `url` with this size. Its contents may still be damaged. False for a link, because
+    /// it may lead to the local file, which is deleted after archiving.
     private static func isStored(_ url: URL, withSize size: Int64) -> Bool {
-        let file = url.resolvingSymlinksInPath()
-        return FileManager.default.fileExists(atPath: file.path) && !PathHelpers.isDirectory(at: file)
-            && PathHelpers.fileAttributes(at: file).size == size
+        // This doesn't follow links.
+        let attributes = try? FileManager.default.attributesOfItem(atPath: url.path)
+        return attributes?[.type] as? FileAttributeType == .typeRegular && (attributes?[.size] as? NSNumber)?.int64Value == size
     }
 
     /// Moves a file or link to `destination`, replacing the file or link there. If that is a link, replaces the link and not
