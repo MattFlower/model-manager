@@ -549,4 +549,64 @@ struct OllamaUpdateTests {
         #expect(report.mismatches.count == 1)
         #expect(report.mismatches.first?.hasPrefix(damagesManifest ? "Size mismatch on manifests/" : "Missing file: blobs/") == true)
     }
+
+    enum PoolDamage: CaseIterable { case changedByte, truncated, brokenLink }
+
+    @Test("Archiving an Ollama model again repairs a damaged file in ollama-blobs/ (MM-84)", arguments: PoolDamage.allCases)
+    func repairsDamagedPoolFile(damage: PoolDamage) async throws {
+        let fixture = try Fixture()
+        defer { fixture.sandbox.cleanup() }
+        let model = try await fixture.scan()
+        let shared = try #require(model.files.first { $0.isSharedBlob && $0.relativePath.hasPrefix("blobs/") })
+        let name = String(shared.relativePath.dropFirst("blobs/".count))
+        let pooled = fixture.vault.ollamaBlobURL(for: name)
+        // Another archive that uses the same file.
+        let other = try await fixture.engine().archive(
+            model: try await fixture.scan("llama3-coder:8b"), options: fixture.options(keepLocalCopy: true)
+        )
+        _ = try await fixture.engine().archive(model: model, options: fixture.options(keepLocalCopy: true))
+
+        let good = try Data(contentsOf: pooled)
+        switch damage {
+        case .changedByte:
+            var bad = good
+            bad[bad.startIndex] ^= 0xFF
+            try bad.write(to: pooled)
+        case .truncated:
+            try good.dropLast().write(to: pooled)
+        case .brokenLink:
+            try FileManager.default.removeItem(at: pooled)
+            try FileManager.default.createSymbolicLink(atPath: pooled.path, withDestinationPath: "gone")
+        }
+
+        // The check before archiving can't tell that a file with the right size is damaged.
+        let operation = try #require(await fixture.preview([model]).dryRunOperations.first { $0.destination == pooled.path })
+        #expect(operation.verb == (damage == .changedByte ? "DEDUP_SKIP" : "COPY+VERIFY"))
+
+        let archive = try await fixture.engine().archive(model: model, options: fixture.options())
+        #expect(!fixture.hasLocalCopy(of: model))
+        #expect(try Data(contentsOf: pooled) == good)
+        #expect(throws: (any Error).self) { try FileManager.default.destinationOfSymbolicLink(atPath: pooled.path) }
+        #expect(try await fixture.engine().verifyArchive(manifest: archive).isIntact)
+        #expect(try await fixture.engine().verifyArchive(manifest: other).isIntact)
+        #expect(fixture.vault.listStaleStagingEntries().isEmpty)
+    }
+
+    @Test("Archiving an Ollama model uses an intact file that a link in ollama-blobs/ leads to (MM-84)")
+    func keepsLinkToIntactPoolFile() async throws {
+        let fixture = try Fixture()
+        defer { fixture.sandbox.cleanup() }
+        let model = try await fixture.scan()
+        _ = try await fixture.engine().archive(model: model, options: fixture.options(keepLocalCopy: true))
+        let pooled = fixture.vault.ollamaBlobURL(for: fixture.oldBlob.lastPathComponent)
+        let moved = fixture.sandbox.homeURL.appendingPathComponent("moved-blob")
+        try FileManager.default.moveItem(at: pooled, to: moved)
+        try FileManager.default.createSymbolicLink(at: pooled, withDestinationURL: moved)
+
+        let operation = try #require(await fixture.preview([model]).dryRunOperations.first { $0.destination == pooled.path })
+        #expect(operation.verb == "DEDUP_SKIP")
+        let archive = try await fixture.engine().archive(model: model, options: fixture.options())
+        #expect(try FileManager.default.destinationOfSymbolicLink(atPath: pooled.path) == moved.path)
+        #expect(try await fixture.engine().verifyArchive(manifest: archive).isIntact)
+    }
 }

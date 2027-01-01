@@ -230,13 +230,13 @@ public actor TransferEngine {
                         let blobName = String(file.relativePath.dropFirst("blobs/".count))
                         let nasBlob = vault.ollamaBlobURL(for: blobName)
                         let stagedBlob = stagingOllamaDir.appendingPathComponent(blobName)
-                        if FileManager.default.fileExists(atPath: nasBlob.path) {
+                        if Self.isStored(nasBlob, withSize: file.sizeBytes) {
                             dryRun.append(DryRunOperation(
                                 verb: "DEDUP_SKIP",
                                 source: file.absolutePath,
                                 destination: nasBlob.path,
                                 bytes: file.sizeBytes,
-                                note: "Ollama blob already stored in NAS pool"
+                                note: "Ollama blob already stored in NAS pool (copied again if its SHA-256 turns out to be wrong)"
                             ))
                         } else if let cp = checkpoints[file.relativePath],
                                   cp.verified,
@@ -1170,31 +1170,28 @@ public actor TransferEngine {
                 if model.providerId == .ollama && file.relativePath.hasPrefix("blobs/") {
                     let blobName = String(file.relativePath.dropFirst("blobs/".count))
                     let poolURL = vault.ollamaBlobURL(for: blobName)
-                    if FileManager.default.fileExists(atPath: poolURL.path) {
-                        let poolAttrs = PathHelpers.fileAttributes(at: poolURL)
-                        if poolAttrs.size == file.sizeBytes {
-                            let expectedSHA = file.sha256 ?? (blobName.hasPrefix("sha256-") ? String(blobName.dropFirst("sha256-".count)) : "")
-                            if !expectedSHA.isEmpty {
-                                let verifiedPool = try await FileHasher.hashFile(at: poolURL, bypassCache: requireUncached)
-                                if requireUncached && !verifiedPool.uncachedReadUsed {
-                                    throw TransferError.uncachedVerificationUnavailable(file: file.relativePath)
-                                }
-                                if verifiedPool.sha256 == expectedSHA {
-                                    copiedBytesSoFar += file.sizeBytes
-                                    stagedFiles.append((file, poolURL, expectedSHA, true, true))
-                                    verifiedRecords.append(ModelFileRecord(
-                                        relativePath: file.relativePath,
-                                        absolutePath: nil,
-                                        sizeBytes: file.sizeBytes,
-                                        allocatedBytes: file.allocatedBytes,
-                                        sha256: expectedSHA,
-                                        modifiedAt: file.modifiedAt,
-                                        accessedAt: file.accessedAt,
-                                        isSharedBlob: file.isSharedBlob
-                                    ))
-                                    emit(phase: .staging, file: file.relativePath, completedFiles: idx + 1, bytesProcessed: copiedBytesSoFar, message: "Reused verified Ollama blob on share")
-                                    continue
-                                }
+                    if Self.isStored(poolURL, withSize: file.sizeBytes) {
+                        let expectedSHA = file.sha256 ?? (blobName.hasPrefix("sha256-") ? String(blobName.dropFirst("sha256-".count)) : "")
+                        if !expectedSHA.isEmpty {
+                            let verifiedPool = try await FileHasher.hashFile(at: poolURL, bypassCache: requireUncached)
+                            if requireUncached && !verifiedPool.uncachedReadUsed {
+                                throw TransferError.uncachedVerificationUnavailable(file: file.relativePath)
+                            }
+                            if verifiedPool.sha256 == expectedSHA {
+                                copiedBytesSoFar += file.sizeBytes
+                                stagedFiles.append((file, poolURL, expectedSHA, true, true))
+                                verifiedRecords.append(ModelFileRecord(
+                                    relativePath: file.relativePath,
+                                    absolutePath: nil,
+                                    sizeBytes: file.sizeBytes,
+                                    allocatedBytes: file.allocatedBytes,
+                                    sha256: expectedSHA,
+                                    modifiedAt: file.modifiedAt,
+                                    accessedAt: file.accessedAt,
+                                    isSharedBlob: file.isSharedBlob
+                                ))
+                                emit(phase: .staging, file: file.relativePath, completedFiles: idx + 1, bytesProcessed: copiedBytesSoFar, message: "Reused verified Ollama blob on share")
+                                continue
                             }
                         }
                     }
@@ -1440,11 +1437,9 @@ public actor TransferEngine {
                 for item in stagedFiles where item.isPooledOllamaBlob && !item.alreadyInPool {
                     let blobName = item.stagedURL.lastPathComponent
                     let poolDest = vault.ollamaBlobURL(for: blobName)
-                    if !fm.fileExists(atPath: poolDest.path) {
-                        try fm.moveItem(at: item.stagedURL, to: poolDest)
-                    } else {
-                        try? fm.removeItem(at: item.stagedURL)
-                    }
+                    // A file that is there already is damaged, or another computer just saved it. The copy was checked, and
+                    // the name is the SHA-256 of the contents, so the copy is right for every archive that uses the file.
+                    try Self.place(item.stagedURL, at: poolDest)
                 }
             }
 
@@ -1890,6 +1885,13 @@ public actor TransferEngine {
             emit(phase: .failed, message: error.localizedDescription)
             throw error
         }
+    }
+
+    /// Whether `ollama-blobs/` has a file at `url`, or a link to one, with this size. Its contents may still be damaged.
+    private static func isStored(_ url: URL, withSize size: Int64) -> Bool {
+        let file = url.resolvingSymlinksInPath()
+        return FileManager.default.fileExists(atPath: file.path) && !PathHelpers.isDirectory(at: file)
+            && PathHelpers.fileAttributes(at: file).size == size
     }
 
     /// Moves a file or link to `destination`, replacing the file or link there. If that is a link, replaces the link and not
