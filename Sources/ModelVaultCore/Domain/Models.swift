@@ -488,6 +488,12 @@ public struct ArchiveManifest: Codable, Sendable, Hashable, Identifiable {
         LocalModel.makeID(providerId: providerId, abbreviatedRoot: originalRoot, relativePath: originalRelativePath)
     }
 
+    /// Whether archiving the model with this ID replaces this archive. Compares bytes, because `==` ignores how an accent is
+    /// encoded, and some volumes can hold two models whose paths differ only in that.
+    func isReplaced(byModelWithID id: String) -> Bool {
+        modelKey.utf8.elementsEqual(id.utf8)
+    }
+
     /// Older versions take an archive with this key for one of the model that has the key as its ID, and delete it when they
     /// archive that model. They don't escape the root, so where there is more than one place that it could end, or something
     /// was escaped, the ID could be another model's there. The key then starts with something that no ID does, so that they

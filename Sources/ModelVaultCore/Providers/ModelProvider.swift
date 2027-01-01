@@ -269,13 +269,13 @@ public final class ProviderRegistry: Sendable {
 
         // Deduplicate roots pointing to the same canonical path; keep highest-specificity provider as owner
         // and track secondary providers that also reference the same directory.
-        var groupedByCanonical: [String: [DiscoveredRoot]] = [:]
+        var groupedByFolder: [LocationFolder: [DiscoveredRoot]] = [:]
         for root in rawRoots {
-            groupedByCanonical[root.canonicalPath, default: []].append(root)
+            groupedByFolder[LocationFolder(canonicalPath: root.canonicalPath), default: []].append(root)
         }
 
         var winningRoots: [(root: DiscoveredRoot, secondaryProviders: [ProviderID])] = []
-        for (_, group) in groupedByCanonical {
+        for (_, group) in groupedByFolder {
             let sorted = group.sorted { a, b in
                 if a.providerId.specificityRank != b.providerId.specificityRank {
                     return a.providerId.specificityRank < b.providerId.specificityRank

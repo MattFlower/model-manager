@@ -115,6 +115,35 @@ struct ReviewRegressionTests {
         #expect(all[0].archiveId != first.archiveId)
     }
 
+    @Test("Archiving a model keeps the archive of one whose path differs only in how an accent is encoded")
+    func archivingKeepsArchiveOfSimilarPath() async throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        try sandbox.writeFile("caf\u{e9}/B/weights.gguf", data: Data(repeating: 1, count: 4096))
+        // The Mac's own volume has one folder by both names, but the IDs are those of two models on a volume that has two.
+        var models: [LocalModel] = []
+        for name in ["caf\u{e9}", "cafe\u{301}"] {
+            let scan = await ProviderRegistry().scanAll(env: sandbox.environment(), customFolders: ["~/" + name])
+            models.append(try #require(scan.models.first))
+        }
+        try #require(models[0].id == models[1].id && !models[0].id.utf8.elementsEqual(models[1].id.utf8))
+
+        let vault = VaultStore(rootURL: sandbox.vaultURL)
+        let engine = TransferEngine(vault: vault, database: try CatalogDatabase(path: sandbox.dbURL.path))
+        let options = TransferOptions(
+            nasSafetyBufferBytes: 1024 * 1024, restoreHomeDirectory: sandbox.homeURL.path, keepLocalCopyOnArchive: true
+        )
+        let first = try await engine.archive(model: models[0], options: options)
+        let preflight = await engine.preflightArchive(models: [models[1]], options: options, checkProcesses: false)
+        #expect(!preflight.warnings.contains { $0.title.contains("Archive already exists") })
+        let second = try await engine.archive(model: models[1], options: options)
+        #expect(Set(try vault.loadAllManifests().map(\.archiveId)) == [first.archiveId, second.archiveId])
+
+        // Each is still replaced by its own model.
+        let third = try await engine.archive(model: models[0], options: options)
+        #expect(Set(try vault.loadAllManifests().map(\.archiveId)) == [second.archiveId, third.archiveId])
+    }
+
     @Test("F11: Stray scanner groups a sharded model folder selected directly at depth 0")
     func strayScannerHandlesDepthZeroShardedFolder() async throws {
         let sandbox = try SyntheticSandbox()

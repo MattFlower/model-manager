@@ -260,19 +260,22 @@ public struct SharedFilesNeededByArchives: Sendable {
     /// What will still need files of `models` when cleanup gets to them, with only those files.
     func needs(whenArchiving models: [LocalModel]) -> [Need] {
         guard !needs.isEmpty else { return [] }
-        var position: [String: Int] = [:]
+        // By ID in UTF-8, as in `ArchiveManifest.isReplaced`.
+        var position: [Data: Int] = [:]
+        func step(of id: String) -> Int? { position[Data(id.utf8)] }
         var lastUse: [String: Int] = [:]
         let storePaths = models.map(Self.storePaths(of:))
         for (step, index) in archiveOrder(of: models, storePaths: storePaths).enumerated() {
-            position[models[index].id] = position[models[index].id] ?? step
+            let id = Data(models[index].id.utf8)
+            position[id] = position[id] ?? step
             for path in storePaths[index] { lastUse[path] = step }
         }
         return needs.compactMap { need in
-            if need.isForOtherName, need.endsWithModel.flatMap({ position[$0] }) == nil { return nil }
-            let end = need.endsWithModel.flatMap { position[$0] } ?? .max
+            if need.isForOtherName, need.endsWithModel.flatMap(step(of:)) == nil { return nil }
+            let end = need.endsWithModel.flatMap(step(of:)) ?? .max
             let paths = need.paths.filter { path in
                 guard let last = lastUse[path], last < end else { return false }
-                return need.linkedModel.map { position[$0] == last } ?? true
+                return need.linkedModel.map { step(of: $0) == last } ?? true
             }
             guard !paths.isEmpty else { return nil }
             return Need(archive: need.archive, linkedModel: need.linkedModel, isForOtherName: need.isForOtherName, endsWithModel: need.endsWithModel, paths: paths)

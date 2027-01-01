@@ -1855,6 +1855,42 @@ struct SharedBlobStoreTests {
         #expect(fixture.storeBlobExists)
     }
 
+    @Test("A stored file that a links-only archive needs isn't reclaimable if the archive's ID only looks like the model's")
+    func archiveOfSimilarPathStillNeedsBlob() async throws {
+        let fixture = try Fixture(repos: ["caf\u{e9}", "B"])
+        defer { fixture.sandbox.cleanup() }
+        let blobBytes = PathHelpers.fileAttributes(at: fixture.storeBlob).allocated
+        let scan = await fixture.scan()
+        let model = try #require(scan.models.first { $0.displayName == "org/caf\u{e9}" })
+        try fixture.archiveLinksOnly(model)
+        let archive = try #require(try fixture.vault.loadAllManifests().first)
+        #expect(reclaimable(scan.models, in: scan, by: KnownArchives(manifests: [archive])) == scan.totalLocalAllocatedBytes)
+
+        let file = fixture.sandbox.baseURL.appendingPathComponent("similar.json")
+        try JSONEncoder().encode(archive).write(to: file)
+        // The form that isn't on disk.
+        let path = archive.originalRelativePath
+        let otherForm = [path.precomposedStringWithCanonicalMapping, path.decomposedStringWithCanonicalMapping]
+            .first { !$0.utf8.elementsEqual(path.utf8) }
+        try setJSONField("originalRelativePath", to: try #require(otherForm), in: file)
+        let similar = try JSONDecoder().decode(ArchiveManifest.self, from: Data(contentsOf: file))
+        try #require(similar.modelKey == model.id && !similar.isReplaced(byModelWithID: model.id))
+        #expect(reclaimable(scan.models, in: scan, by: KnownArchives(manifests: [similar])) == scan.totalLocalAllocatedBytes - blobBytes)
+
+        // If both models are archived, one of them still replaces the archive.
+        let otherModel = LocalModel(
+            providerId: model.providerId, displayName: model.displayName, rootPath: model.rootPath,
+            relativePath: try #require(otherForm), fullPath: model.fullPath, totalBytes: model.totalBytes,
+            allocatedBytes: model.allocatedBytes, fileCount: model.fileCount, files: model.files, symlinks: model.symlinks
+        )
+        try #require(similar.isReplaced(byModelWithID: otherModel.id))
+        for manifest in [archive, similar] {
+            let needed = SharedFilesNeededByArchives(of: scan.models + [otherModel], by: KnownArchives(manifests: [manifest]))
+            #expect(needed.paths(whenArchiving: scan.models + [otherModel]).isEmpty)
+            #expect(needed.paths(whenArchiving: [manifest.isReplaced(byModelWithID: model.id) ? otherModel : model]).count == 1)
+        }
+    }
+
     /// Archives `models` like the app, one at a time, and removes the local copies. Returns what the check before that said
     /// it would free, and what it freed.
     private func archiveAll(_ models: [LocalModel], in fixture: Fixture) async throws -> (promised: Int64, freed: Int64) {
