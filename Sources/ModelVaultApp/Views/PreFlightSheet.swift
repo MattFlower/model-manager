@@ -19,6 +19,12 @@ struct PreFlightSheet: View {
         return "\(plan.entries.count) of \(selected) selected model(s) will be archived"
     }
 
+    private var freeSpaceLabel: String {
+        guard isArchive else { return "Mac Free Space After Restore" }
+        let otherDisk = report.targetFoldersOnOtherDisk.map(MessageText.singleLine).joined(separator: " and ")
+        return otherDisk.isEmpty ? "Share Free Space After Move" : "Free Space After Move, Disk with \(otherDisk)"
+    }
+
     private var displayedDryRunOperations: [DryRunOperation] {
         if isArchive && keepLocalCopy {
             return report.dryRunOperations.filter { $0.verb != "DELETE_LOCAL" && $0.verb != "TRASH_LOCAL" }
@@ -58,10 +64,7 @@ struct PreFlightSheet: View {
                         LabeledContent("After Restore", value: state.config.restoreBehavior.displayName)
                     }
                     if let freeAfter = report.targetFreeAfterBytes {
-                        LabeledContent(
-                            isArchive ? "Share Free Space After Move" : "Mac Free Space After Restore",
-                            value: ByteFormatting.format(max(0, freeAfter))
-                        )
+                        LabeledContent(freeSpaceLabel, value: ByteFormatting.format(max(0, freeAfter)))
                     }
                 }
                 .font(.callout)
