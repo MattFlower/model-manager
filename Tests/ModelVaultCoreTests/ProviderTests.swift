@@ -676,19 +676,9 @@ struct ProviderTests {
             }
         }
         let home = PathHelpers.canonicalFolder(sandbox.homeURL).path
-        let scanner = StrayModelScanner(
-            claimedRoots: [home + "/Primary/" + location], minimumSingleFileBytes: 1024
-        ) { path in
-            for mount in ["Primary", "Secondary"] where (path + "/").hasPrefix("\(home)/\(mount)/") {
-                let primary = home + "/Primary" + path.dropFirst("\(home)/\(mount)".count)
-                guard let info = try? fileStatus(primary, followLinks: true) else { return [] }
-                return NetworkFolderIdentity.identities(
-                    path: path, mountPoint: "\(home)/\(mount)",
-                    source: mountsHaveSameSource ? "//nas/share" : "//\(mount)/share", info: info
-                )
-            }
-            return []
-        }
+        let scanner = scannerOfMounts(
+            ["Primary", "Secondary"], in: home, claimedRoots: [home + "/Primary/" + location], haveSameSource: mountsHaveSameSource
+        )
 
         let strays = try await scanner.scan(directory: home + "/Secondary", env: sandbox.environment())
         #expect(Set(strays.map(\.relativePath)) == (location == "Pack/managed"
@@ -702,6 +692,84 @@ struct ProviderTests {
         }
     }
 
+    /// A scanner that takes the folders `mounts` in `home`, which are copies of each other, for mounts of one share.
+    private func scannerOfMounts(
+        _ mounts: [String], in home: String, claimedRoots: [String], haveSameSource: Bool
+    ) -> StrayModelScanner {
+        StrayModelScanner(claimedRoots: claimedRoots, minimumSingleFileBytes: 1024, networkIdentities: { path in
+            for mount in mounts where (path + "/").hasPrefix("\(home)/\(mount)/") {
+                let original = "\(home)/\(mounts[0])" + path.dropFirst("\(home)/\(mount)".count)
+                guard let info = try? fileStatus(original, followLinks: true) else { return [] }
+                return NetworkFolderIdentity.identities(
+                    path: path, mountPoint: "\(home)/\(mount)",
+                    source: haveSameSource ? "//nas/share" : "//\(mount)/share", info: info
+                )
+            }
+            return []
+        }, networkMountPoints: { mounts.map { "\(home)/\($0)" } })
+    }
+
+    @Test("A stray scan doesn't list a local folder as one model if a share with another location is mounted in it (MM-86)", arguments: [true, false])
+    func strayFolderAroundSecondMount(mountsHaveSameSource: Bool) async throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        let weights = Data(repeating: 0x21, count: 8 * 1024)
+        for folder in ["Local/Pack", "Local/Whole"] {
+            try sandbox.writeFile("\(folder)/model.safetensors.index.json", data: Data("{}".utf8))
+            try sandbox.writeFile("\(folder)/model-00001-of-00001.safetensors", data: weights)
+        }
+        for mount in ["Primary", "Local/Pack/share"] { try sandbox.writeFile("\(mount)/managed/B/weights.gguf", data: weights) }
+        let home = PathHelpers.canonicalFolder(sandbox.homeURL).path
+        let scanner = scannerOfMounts(
+            ["Primary", "Local/Pack/share"], in: home, claimedRoots: [home + "/Primary/managed"], haveSameSource: mountsHaveSameSource
+        )
+        let strays = try await scanner.scan(directory: home + "/Local", env: sandbox.environment())
+        #expect(Set(strays.map(\.relativePath)) == ["Pack/model-00001-of-00001.safetensors", "Whole"])
+    }
+
+    @Test("A stray scan looks up the folders of locations on a share again each time (MM-86)")
+    func replacedLocationOnSecondMount() async throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        let weights = Data(repeating: 0x21, count: 8 * 1024)
+        for mount in ["Primary", "Secondary"] { try sandbox.writeFile("\(mount)/managed/B/weights.gguf", data: weights) }
+        let home = PathHelpers.canonicalFolder(sandbox.homeURL).path
+        let scanner = scannerOfMounts(
+            ["Primary", "Secondary"], in: home, claimedRoots: [home + "/Primary/managed"], haveSameSource: false
+        )
+        try FileManager.default.moveItem(atPath: home + "/Primary/managed", toPath: home + "/Primary/old")
+        try sandbox.writeFile("Primary/managed/B/weights.gguf", data: weights)
+        #expect(try await scanner.scan(directory: home + "/Secondary", env: sandbox.environment()).isEmpty)
+    }
+
+    @Test("Folders on a share whose names are equal as strings but not as bytes are told apart (MM-86)")
+    func networkFoldersWithEquivalentNames() async throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        let names = ["caf\u{E9}", "cafe\u{301}"]
+        let places = names.map {
+            NetworkFolderIdentity.identities(path: "/Volumes/A/" + $0, mountPoint: "/Volumes/A", source: "//nas/s", info: stat())
+        }
+        #expect(places[0].isDisjoint(with: places[1]))
+
+        // The disk may not be able to hold both names, so only the lookups are checked.
+        let lookedUp = LookedUpPaths()
+        let share = "/Volumes/missing-\(UUID().uuidString)"
+        let scanner = StrayModelScanner(
+            claimedRoots: names.map { "\(share)/\($0)/managed" }, minimumSingleFileBytes: 1024,
+            networkIdentities: { lookedUp.add($0); return [] }, networkMountPoints: { [] }
+        )
+        _ = try await scanner.scan(directory: sandbox.homeURL.path, env: sandbox.environment())
+        for name in names { #expect(lookedUp.paths.contains { Data($0.utf8).suffix(name.utf8.count) == Data(name.utf8) }) }
+    }
+
+    private final class LookedUpPaths: @unchecked Sendable {
+        private let lock = NSLock()
+        private var found: [String] = []
+        var paths: [String] { lock.withLock { found } }
+        func add(_ path: String) { lock.withLock { found.append(path) } }
+    }
+
     @Test("A folder on a share is recognised by its place or its number and date, and one on a local disk by neither (MM-86)")
     func networkFolderIdentities() throws {
         let sandbox = try SyntheticSandbox()
@@ -709,6 +777,10 @@ struct ProviderTests {
         let folder = PathHelpers.canonicalFolder(sandbox.homeURL).path
         #expect(NetworkFolderIdentity.identities(ofFolderAt: folder).isEmpty)
         #expect(NetworkFolderIdentity.identities(ofFolderAt: folder + "/missing").isEmpty)
+
+        let volumes = FileManager.default.mountedVolumeURLs(includingResourceValuesForKeys: [.volumeIsLocalKey]) ?? []
+        let shares = volumes.filter { (try? $0.resourceValues(forKeys: [.volumeIsLocalKey]))?.volumeIsLocal == false }
+        #expect(Set(NetworkFolderIdentity.mountPoints()) == Set(shares.map(\.path)))
 
         func identities(_ path: String, on mount: String, source: String, inode: ino_t, created: Int) -> Set<NetworkFolderIdentity> {
             var info = stat()
