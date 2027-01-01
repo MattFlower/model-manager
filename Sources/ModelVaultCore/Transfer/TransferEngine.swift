@@ -234,7 +234,7 @@ public actor TransferEngine {
                         let blobName = String(file.relativePath.dropFirst("blobs/".count))
                         let nasBlob = vault.ollamaBlobURL(for: blobName)
                         let stagedBlob = stagingOllamaDir.appendingPathComponent(blobName)
-                        if Self.isStored(nasBlob, withSize: file.sizeBytes) {
+                        if Self.isStored(file, at: nasBlob) {
                             dryRun.append(DryRunOperation(
                                 verb: "DEDUP_SKIP",
                                 source: file.absolutePath,
@@ -245,8 +245,8 @@ public actor TransferEngine {
                         } else if let cp = checkpoints[file.relativePath],
                                   cp.verified,
                                   cp.expectedSize == file.sizeBytes,
-                                  [nil, cp.sha256].contains(file.sha256),
-                                  Self.isStored(stagedBlob, withSize: file.sizeBytes) {
+                                  [nil, cp.sha256].contains(Self.expectedSHA(ofBlob: file)),
+                                  Self.isStored(file, at: stagedBlob) {
                             dryRun.append(DryRunOperation(
                                 verb: "RESUME_SKIP",
                                 source: file.absolutePath,
@@ -280,8 +280,7 @@ public actor TransferEngine {
                     if let cp = checkpoints[file.relativePath],
                        cp.verified,
                        cp.expectedSize == file.sizeBytes,
-                       FileManager.default.fileExists(atPath: stagedFile.path),
-                       PathHelpers.fileAttributes(at: stagedFile).size == file.sizeBytes {
+                       Self.isStored(file, at: stagedFile) {
                         continue
                     }
                     modelRemainingBytes += file.sizeBytes
@@ -1246,9 +1245,16 @@ public actor TransferEngine {
                 if model.providerId == .ollama && file.relativePath.hasPrefix("blobs/") {
                     let blobName = String(file.relativePath.dropFirst("blobs/".count))
                     let poolURL = vault.ollamaBlobURL(for: blobName)
-                    if Self.isStored(poolURL, withSize: file.sizeBytes) {
-                        let expectedSHA = file.sha256 ?? (blobName.hasPrefix("sha256-") ? String(blobName.dropFirst("sha256-".count)) : "")
-                        if !expectedSHA.isEmpty {
+                    var expectedSHA = Self.expectedSHA(ofBlob: file)
+                    // A linked manifest can have any name, so another archive may need a file with this name and other contents.
+                    var isNameTaken = false
+                    if try OllamaProvider.sha256(inBlobName: blobName) == nil && vault.exists(poolURL, followLinks: false) {
+                        // Before comparing the files, so that a local file that is replaced after that isn't copied.
+                        expectedSHA = try await FileHasher.hashFile(at: srcURL, bypassCache: false).sha256
+                        isNameTaken = !((try? fileStatus(poolURL.path, followLinks: true)).map { Self.isLocalFile(file, $0) } ?? false)
+                    }
+                    if Self.isStored(file, at: poolURL) {
+                        if let expectedSHA {
                             var verifiedPool: FileVerifyResult?
                             do {
                                 verifiedPool = try await FileHasher.hashFile(at: poolURL, bypassCache: requireUncached)
@@ -1280,14 +1286,21 @@ public actor TransferEngine {
                         }
                     }
 
+                    guard !isNameTaken else {
+                        throw TransferError.ioFailure(
+                            path: poolURL.path,
+                            underlying: "The vault has another file with this name, and another archive may need it. Local copy was NOT touched."
+                        )
+                    }
+
                     let dstURL = stagingOllamaDir.appendingPathComponent(blobName)
                     if let cp = existingCheckpoints[file.relativePath],
                        cp.verified,
                        cp.expectedSize == file.sizeBytes,
-                       Self.isStored(dstURL, withSize: file.sizeBytes) { // Not a link, because the commit would move only that.
+                       Self.isStored(file, at: dstURL) {
                         // Confirm live local source file still matches checkpoint SHA-256 before reusing (F5)
                         let liveSrc = try await FileHasher.hashFile(at: srcURL, bypassCache: false)
-                        if liveSrc.sha256 == cp.sha256 && liveSrc.sizeBytes == cp.expectedSize && [nil, cp.sha256].contains(file.sha256) {
+                        if liveSrc.sha256 == cp.sha256 && liveSrc.sizeBytes == cp.expectedSize && [nil, cp.sha256].contains(expectedSHA) {
                             try await verifyStagedFile(
                                 record: file,
                                 stagedURL: dstURL,
@@ -1347,8 +1360,8 @@ public actor TransferEngine {
                     totalTransferred += copyRes.sizeBytes
 
                     // Verify against Ollama's embedded sha256 digest if present
-                    if let expectedBlobSHA = file.sha256, expectedBlobSHA != copyRes.sha256 {
-                        throw TransferError.verificationFailed(file: file.relativePath, expected: expectedBlobSHA, actual: copyRes.sha256)
+                    if let expectedSHA, expectedSHA != copyRes.sha256 {
+                        throw TransferError.verificationFailed(file: file.relativePath, expected: expectedSHA, actual: copyRes.sha256)
                     }
 
                     emit(phase: .verifying, file: file.relativePath, completedFiles: idx, bytesProcessed: midBytes, message: "Verifying SHA-256 on share")
@@ -1397,8 +1410,7 @@ public actor TransferEngine {
                 if let cp = existingCheckpoints[file.relativePath],
                    cp.verified,
                    cp.expectedSize == file.sizeBytes,
-                   FileManager.default.fileExists(atPath: dstURL.path),
-                   PathHelpers.fileAttributes(at: dstURL).size == file.sizeBytes {
+                   Self.isStored(file, at: dstURL) {
                     let liveSrc = try await FileHasher.hashFile(at: srcURL, bypassCache: false)
                     if liveSrc.sha256 == cp.sha256 && liveSrc.sizeBytes == cp.expectedSize && [nil, cp.sha256].contains(ollamaSHA) {
                         try await verifyStagedFile(
@@ -1517,9 +1529,9 @@ public actor TransferEngine {
 
             // Not `moveItem`: if a folder in the vault leads to another disk by now, that copies the files, and nothing would
             // check those copies.
-            func moveVerified(_ staged: URL, to destination: URL) throws {
+            func moveVerified(_ staged: URL, to destination: URL, replacing: Bool = true) throws {
                 do {
-                    try vault.rename(staged, to: destination)
+                    try vault.rename(staged, to: destination, replacing: replacing)
                 } catch {
                     rmdir(finalArchiveDir.path) // Without a manifest, it would keep the app from reading every archive.
                     throw TransferError.ioFailure(
@@ -1535,8 +1547,11 @@ public actor TransferEngine {
                     let blobName = item.stagedURL.lastPathComponent
                     let poolDest = vault.ollamaBlobURL(for: blobName)
                     // What is there already is damaged or a link, or another computer just saved it. The copy was checked, and
-                    // the name is the SHA-256 of the contents, so the copy is right for every archive that uses the file.
-                    try moveVerified(item.stagedURL, to: poolDest)
+                    // the name is the SHA-256 of the contents, so the copy is right for every archive that uses the file. If the
+                    // name isn't a SHA-256, another computer may have saved a different file there since the check above.
+                    let isSafeToReplace = OllamaProvider.sha256(inBlobName: blobName) != nil
+                        || (try? fileStatus(poolDest.path, followLinks: true)).map { Self.isLocalFile(item.record, $0) } ?? false
+                    try moveVerified(item.stagedURL, to: poolDest, replacing: isSafeToReplace)
                 }
             }
 
@@ -1982,12 +1997,25 @@ public actor TransferEngine {
         }
     }
 
-    /// Whether `ollama-blobs/`, in the vault or in staging, has a file at `url` with this size. Its contents may still be
-    /// damaged. False for a link, because it may lead to the local file, which is deleted after archiving.
-    private static func isStored(_ url: URL, withSize size: Int64) -> Bool {
-        // This doesn't follow links.
-        let attributes = try? FileManager.default.attributesOfItem(atPath: url.path)
-        return attributes?[.type] as? FileAttributeType == .typeRegular && (attributes?[.size] as? NSNumber)?.int64Value == size
+    /// Whether there is a file with the size of `file`, which is from a scan, at `url` in the vault or in staging. Its contents
+    /// may still be damaged. False for a link to another file, and if it's the local file itself, as a hard link: the archive
+    /// needs a copy of its own.
+    private static func isStored(_ file: ModelFileRecord, at url: URL) -> Bool {
+        guard let stored = try? fileStatus(url.path, followLinks: false),
+              stored.st_mode & S_IFMT == S_IFREG, stored.st_size == file.sizeBytes else { return false }
+        return !isLocalFile(file, stored)
+    }
+
+    /// Whether `other` is the local file that `file` from a scan is about.
+    private static func isLocalFile(_ file: ModelFileRecord, _ other: stat) -> Bool {
+        guard let path = file.absolutePath, let local = try? fileStatus(path, followLinks: true) else { return false }
+        return FileIdentity(local) == FileIdentity(other)
+    }
+
+    /// The SHA-256 that a file in an Ollama model's `blobs/` must have. Its name decides, because archives share the file by
+    /// that. Nil if it isn't known, such as for a linked manifest with another name.
+    private static func expectedSHA(ofBlob file: ModelFileRecord) -> String? {
+        OllamaProvider.sha256(inBlobName: (file.relativePath as NSString).lastPathComponent) ?? file.sha256
     }
 
     /// Moves a file or link to `destination`, replacing the file or link there. If that is a link, replaces the link and not
