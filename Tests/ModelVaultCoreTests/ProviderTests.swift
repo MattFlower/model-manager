@@ -594,6 +594,22 @@ struct ProviderTests {
         }
     }
 
+    @Test("A stray scan looks at both of two paths that are equal as strings but not as bytes")
+    func claimedPathsEqualAsStrings() {
+        let paths = ["/nowhere/caf\u{e9}", "/nowhere/cafe\u{301}"]
+        #expect(StrayModelScanner(claimedRoots: paths).claimedRoots.map { Data($0.utf8) } == paths.map { Data($0.utf8) })
+    }
+
+    @Test("A location that was encoded without its other paths can still be decoded")
+    func locationWithoutOtherPaths() throws {
+        let json = #"{"providerId":"custom","path":"/a","canonicalPath":"/b","label":"L","source":"user","isCustom":true}"#
+        let root = try JSONDecoder().decode(DiscoveredRoot.self, from: Data(json.utf8))
+        #expect(root == DiscoveredRoot(providerId: .custom, path: "/a", canonicalPath: "/b", label: "L", source: "user", isCustom: true))
+
+        let withOthers = DiscoveredRoot(providerId: .custom, path: "/a", canonicalPath: "/b", otherPaths: ["/c"], label: "L", source: "user")
+        #expect(try JSONDecoder().decode(DiscoveredRoot.self, from: JSONEncoder().encode(withOthers)) == withOthers)
+    }
+
     @Test("The links in a relative path are looked for from the working directory")
     func linksInRelativePath() {
         // `/tmp` is a link. Nothing is there by the other name.
@@ -621,10 +637,10 @@ struct ProviderTests {
             try sandbox.writeFile("Scratch/\(model)/config.json", data: Data("{}".utf8))
             try sandbox.writeFile("Scratch/\(model)/weight.bin", data: weights)
         }
-        var claimed: Set<String> = []
+        var claimed: [String] = []
         for model in ["org/A", "org/C.mlmodelc"] {
             let file = try sandbox.writeFile("Scratch/\(model)/managed/B/weights.gguf", data: weights)
-            claimed.insert(file.deletingLastPathComponent().deletingLastPathComponent().resolvingSymlinksInPath().path)
+            claimed.append(file.deletingLastPathComponent().deletingLastPathComponent().resolvingSymlinksInPath().path)
         }
 
         let scanner = StrayModelScanner(claimedRoots: claimed, minimumSingleFileBytes: 1024)

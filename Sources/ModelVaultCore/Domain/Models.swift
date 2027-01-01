@@ -131,6 +131,18 @@ public struct DiscoveredRoot: Codable, Sendable, Hashable, Identifiable {
         self.source = source
         self.isCustom = isCustom
     }
+
+    public init(from decoder: any Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        providerId = try fields.decode(ProviderID.self, forKey: .providerId)
+        path = try fields.decode(String.self, forKey: .path)
+        canonicalPath = try fields.decode(String.self, forKey: .canonicalPath)
+        // Roots that were encoded before MM-78 don't have it.
+        otherPaths = try fields.decodeIfPresent([String].self, forKey: .otherPaths) ?? []
+        label = try fields.decode(String.self, forKey: .label)
+        source = try fields.decode(String.self, forKey: .source)
+        isCustom = try fields.decode(Bool.self, forKey: .isCustom)
+    }
 }
 
 public struct ModelFileRecord: Codable, Sendable, Hashable {
