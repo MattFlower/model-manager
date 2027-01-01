@@ -775,6 +775,21 @@ struct ProviderTests {
         })
     }
 
+    @Test("A stray location on a second mount of a share goes with the model", arguments: [true, false])
+    func removedLocationOnSecondMount(mountsHaveSameSource: Bool) throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        for path in ["Primary/M", "Primary/Other", "Secondary/M", "Secondary/Other"] {
+            try sandbox.writeFile("\(path)/weights.gguf", data: Data(count: 16))
+        }
+        let home = PathHelpers.canonicalFolder(sandbox.homeURL).path
+        let scanner = scannerOfMounts(
+            ["Primary", "Secondary"], in: home, claimedRoots: [home + "/Primary/M"], haveSameSource: mountsHaveSameSource
+        )
+        let locations = ["/Primary/M", "/Secondary/M", "/Secondary/M/weights.gguf", "/Secondary/Other", "/Secondary"].map { home + $0 }
+        #expect(scanner.locationsInsideClaimedRoots(locations, env: sandbox.environment()) == Array(locations.prefix(3)))
+    }
+
     @Test("A stray scan doesn't list a local folder as one model if a share with another location is mounted in it (MM-86)", arguments: [true, false])
     func strayFolderAroundSecondMount(mountsHaveSameSource: Bool) async throws {
         let sandbox = try SyntheticSandbox()

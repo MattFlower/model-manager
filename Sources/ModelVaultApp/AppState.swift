@@ -411,6 +411,15 @@ public final class AppState {
         }.value
     }
 
+    /// Stops scanning `removed`, apart from what is there now, such as if a link was changed to lead to another folder.
+    private func forgetStrayFolders(_ removed: [String]) async {
+        let gone = await Task.detached(priority: .userInitiated) {
+            let env = ProviderEnvironment()
+            return removed.filter { !FileManager.default.fileExists(atPath: env.expand($0)) }
+        }.value
+        scannedStrayFolders.removeAll { gone.contains($0) }
+    }
+
     public func refreshAll(includeStrayScanIn: [String] = []) async {
         isScanning = true
         defer { isScanning = false }
@@ -661,7 +670,7 @@ public final class AppState {
                         }, onWarning: { @MainActor warning in
                             warnings.append(warning)
                         })
-                        scannedStrayFolders.removeAll { removedFolders.contains($0) }
+                        await forgetStrayFolders(removedFolders)
                         succeeded += 1
                     case .restore:
                         guard let manifest = entry.archive else { continue }
@@ -749,7 +758,7 @@ public final class AppState {
             do {
                 let removedFolders = await strayFolders(removedWith: local)
                 let reclaimed = try await engine.freeLocalSpaceIfArchived(model: local, manifest: manifest, cleanupMode: mode)
-                scannedStrayFolders.removeAll { removedFolders.contains($0) }
+                await forgetStrayFolders(removedFolders)
                 await refreshAll()
                 bannerMessage = "Verified archive and freed \(ByteFormatting.format(reclaimed)) on Mac."
             } catch {
