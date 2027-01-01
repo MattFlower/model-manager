@@ -50,7 +50,7 @@ public struct StrayModelScanner: Sendable {
     /// `..`. Without such a link or folder, its provider can't find the root any more.
     private let foldersNeededByClaimed: [[Substring]]
     private let networkIdentities: @Sendable (String) -> Set<NetworkFolderIdentity>
-    private let networkMountPoints: @Sendable () -> [String]
+    private let networkMounts: @Sendable () -> [NetworkMount]
 
     /// Claimed roots on network shares, which can be mounted a second time at another path. Looked up for each scan, because
     /// folders can be replaced and shares mounted between scans.
@@ -61,6 +61,8 @@ public struct StrayModelScanner: Sendable {
         let rootsAndFoldersAround: Set<NetworkFolderIdentity>
         /// The components of the path of each share that is mounted.
         let mountPoints: [[Substring]]
+        /// Those where a folder inside a claimed root is mounted. The claimed root isn't above it there.
+        let mountPointsInsideRoots: [[Substring]]
     }
 
     /// `claimedRoots` can have links in their paths. Give them as their providers have them, so that those links are kept.
@@ -72,17 +74,17 @@ public struct StrayModelScanner: Sendable {
         self.init(
             claimedRoots: claimedRoots, minimumSingleFileBytes: minimumSingleFileBytes, maxDepth: maxDepth,
             networkIdentities: NetworkFolderIdentity.identities(ofFolderAt:),
-            networkMountPoints: NetworkFolderIdentity.mountPoints
+            networkMounts: NetworkFolderIdentity.mounts
         )
     }
 
-    /// `networkIdentities` and `networkMountPoints` are parameters so that tests don't need a network share.
+    /// `networkIdentities` and `networkMounts` are parameters so that tests don't need a network share.
     init(
         claimedRoots: [String],
         minimumSingleFileBytes: Int64,
         maxDepth: Int = 4,
         networkIdentities: @escaping @Sendable (String) -> Set<NetworkFolderIdentity>,
-        networkMountPoints: @escaping @Sendable () -> [String]
+        networkMounts: @escaping @Sendable () -> [NetworkMount]
     ) {
         self.claimedRoots = claimedRoots
         self.minimumSingleFileBytes = minimumSingleFileBytes
@@ -90,7 +92,7 @@ public struct StrayModelScanner: Sendable {
         self.claimedComponents = claimedRoots.map(Self.canonicalComponents)
         self.foldersNeededByClaimed = claimedRoots.flatMap(PathHelpers.foldersNeeded).map(Self.canonicalComponents)
         self.networkIdentities = networkIdentities
-        self.networkMountPoints = networkMountPoints
+        self.networkMounts = networkMounts
     }
 
     public func scan(directory: String, env: ProviderEnvironment) async throws -> [LocalModel] {
@@ -265,11 +267,32 @@ public struct StrayModelScanner: Sendable {
         let paths = (claimedComponents + foldersNeededByClaimed).flatMap(Self.withFoldersAbove)
             .filter { seenPaths.insert(Data($0.utf8)).inserted }
         let around = Set(paths.flatMap(networkIdentities))
+        let roots = claimedComponents.map { (path: Self.path($0), identities: networkIdentities(Self.path($0))) }
+            .filter { !$0.identities.isEmpty }
+        let mounts = around.isEmpty ? [] : networkMounts()
         return ClaimedNetworkFolders(
-            roots: Set(claimedComponents.flatMap { networkIdentities(Self.path($0)) }),
+            roots: Set(roots.flatMap(\.identities)),
             rootsAndFoldersAround: around,
-            mountPoints: around.isEmpty ? [] : networkMountPoints().map(PathHelpers.components)
+            mountPoints: mounts.map { PathHelpers.components($0.path) },
+            mountPointsInsideRoots: mounts.filter { mount in
+                roots.contains { isFolder(mountedAt: mount, insideRootAt: $0.path, $0.identities) }
+            }.map { PathHelpers.components($0.path) }
         )
+    }
+
+    /// Whether what is mounted at `mount` is a folder inside the claimed root at `root`, which is on a network share too.
+    private func isFolder(
+        mountedAt mount: NetworkMount, insideRootAt root: String, _ rootIdentities: Set<NetworkFolderIdentity>
+    ) -> Bool {
+        let names = mount.sourceComponents
+        let pathFromServer = names.map { Data($0.utf8) }
+        if rootIdentities.contains(where: { $0.pathFromServer.map { pathFromServer.starts(with: $0) } ?? false }) { return true }
+        // The two mounts may name the server differently, so look in the root for a folder that the source can end in.
+        // The mount itself is looked at only if there is one, because its server may not answer.
+        return names.indices.dropFirst().contains { start in
+            let inRoot = networkIdentities(root + "/" + names[start...].joined(separator: "/"))
+            return !inRoot.isEmpty && !inRoot.isDisjoint(with: networkIdentities(mount.path))
+        }
     }
 
     private func isInsideClaimedRoot(
@@ -278,6 +301,7 @@ public struct StrayModelScanner: Sendable {
         let path = Self.canonicalComponents(url.path)
         if claimedComponents.contains(where: { Self.isFolder($0, onTheWayTo: path) }) { return true }
         guard !claimedOnNetwork.roots.isEmpty else { return false }
+        if claimedOnNetwork.mountPointsInsideRoots.contains(where: { Self.isFolder($0, onTheWayTo: path) }) { return true }
         let folders = checkingFoldersAbove ? Self.withFoldersAbove(path) : [Self.path(path)]
         return folders.contains { !networkIdentities($0).isDisjoint(with: claimedOnNetwork.roots) }
     }
@@ -288,6 +312,7 @@ public struct StrayModelScanner: Sendable {
         if (claimedComponents + foldersNeededByClaimed).contains(where: { Self.isFolder(path, onTheWayTo: $0) }) { return true }
         guard !claimedOnNetwork.rootsAndFoldersAround.isEmpty else { return false }
         // A share can also be mounted somewhere in the folder.
+        if claimedOnNetwork.mountPointsInsideRoots.contains(where: { Self.isFolder(path, onTheWayTo: $0) }) { return true }
         return ([path] + claimedOnNetwork.mountPoints.filter { Self.isFolder(path, onTheWayTo: $0) }).contains {
             !networkIdentities(Self.path($0)).isDisjoint(with: claimedOnNetwork.rootsAndFoldersAround)
         }
