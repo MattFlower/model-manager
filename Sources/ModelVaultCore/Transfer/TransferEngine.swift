@@ -1246,9 +1246,12 @@ public actor TransferEngine {
                     let poolURL = vault.ollamaBlobURL(for: blobName)
                     var expectedSHA = Self.expectedSHA(ofBlob: file)
                     // A linked manifest can have any name, so another archive may need a file with this name and other contents.
-                    let isNameTaken = try OllamaProvider.sha256(inBlobName: blobName) == nil
-                        && vault.exists(poolURL, followLinks: false) && !Self.isLocalFile(file, at: poolURL)
-                    if isNameTaken { expectedSHA = try await FileHasher.hashFile(at: srcURL, bypassCache: false).sha256 }
+                    var isNameTaken = false
+                    if try OllamaProvider.sha256(inBlobName: blobName) == nil && vault.exists(poolURL, followLinks: false) {
+                        // Before comparing the files, so that a local file that is replaced after that isn't copied.
+                        expectedSHA = try await FileHasher.hashFile(at: srcURL, bypassCache: false).sha256
+                        isNameTaken = !((try? fileStatus(poolURL.path, followLinks: true)).map { Self.isLocalFile(file, $0) } ?? false)
+                    }
                     if Self.isStored(file, at: poolURL) {
                         if let expectedSHA {
                             var verifiedPool: FileVerifyResult?
@@ -1997,13 +2000,12 @@ public actor TransferEngine {
     private static func isStored(_ file: ModelFileRecord, at url: URL) -> Bool {
         guard let stored = try? fileStatus(url.path, followLinks: false),
               stored.st_mode & S_IFMT == S_IFREG, stored.st_size == file.sizeBytes else { return false }
-        return !isLocalFile(file, at: url)
+        return !isLocalFile(file, stored)
     }
 
-    /// Whether `url` is the local file that `file` from a scan is about, as a hard link or through a link.
-    private static func isLocalFile(_ file: ModelFileRecord, at url: URL) -> Bool {
-        guard let path = file.absolutePath, let local = try? fileStatus(path, followLinks: true),
-              let other = try? fileStatus(url.path, followLinks: true) else { return false }
+    /// Whether `other` is the local file that `file` from a scan is about.
+    private static func isLocalFile(_ file: ModelFileRecord, _ other: stat) -> Bool {
+        guard let path = file.absolutePath, let local = try? fileStatus(path, followLinks: true) else { return false }
         return FileIdentity(local) == FileIdentity(other)
     }
 
