@@ -147,6 +147,12 @@ public struct VaultStore: Sendable {
         FileManager.default.fileExists(atPath: metadataURL.path)
     }
 
+    /// Whether the vault is here, judging by its metadata, index and archives. Its folder alone doesn't count, because an empty
+    /// one can stay behind where a share was mounted.
+    var isPresent: Bool {
+        isInitialized || [indexRootURL, archivesRootURL].contains { FileManager.default.fileExists(atPath: $0.path) }
+    }
+
     public func isWritable() -> Bool {
         let fm = FileManager.default
         if fm.fileExists(atPath: rootURL.path) {
