@@ -617,14 +617,25 @@ struct OllamaUpdateTests {
         defer { fixture.sandbox.cleanup() }
         let model = try await fixture.scan()
         let name = fixture.oldBlob.lastPathComponent
-        let staging = fixture.vault.stagingDirectoryURL(for: TransferEngine.resumeJobId(for: model))
-            .appendingPathComponent("ollama-blobs")
+        let jobId = TransferEngine.resumeJobId(for: model)
+        let staging = fixture.vault.stagingDirectoryURL(for: jobId).appendingPathComponent("ollama-blobs")
         try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true)
-        try FileManager.default.createSymbolicLink(atPath: staging.appendingPathComponent(name).path, withDestinationPath: "tmp")
+        let size = try Data(contentsOf: fixture.oldBlob).count
+        let target = String(repeating: "t", count: size)
+        try FileManager.default.createSymbolicLink(atPath: staging.appendingPathComponent(name).path, withDestinationPath: target)
+        // The link's own size is that of the file, so only its type shows that the copy can't be resumed.
+        try Data(contentsOf: fixture.oldBlob).write(to: staging.appendingPathComponent(target))
+        try await fixture.database.saveCheckpoint(FileCheckpoint(
+            jobId: jobId, relativePath: "blobs/\(name)", expectedSize: Int64(size),
+            sha256: String(name.dropFirst("sha256-".count)), verified: true
+        ))
+        let pooled = fixture.vault.ollamaBlobURL(for: name)
+        let operation = try #require(await fixture.preview([model]).dryRunOperations.first { $0.destination == pooled.path })
+        #expect(operation.verb == "COPY+VERIFY")
 
         let archive = try await fixture.engine().archive(model: model, options: fixture.options())
         #expect(throws: (any Error).self) {
-            try FileManager.default.destinationOfSymbolicLink(atPath: fixture.vault.ollamaBlobURL(for: name).path)
+            try FileManager.default.destinationOfSymbolicLink(atPath: pooled.path)
         }
         #expect(try await fixture.engine().verifyArchive(manifest: archive).isIntact)
     }

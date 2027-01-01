@@ -241,8 +241,7 @@ public actor TransferEngine {
                         } else if let cp = checkpoints[file.relativePath],
                                   cp.verified,
                                   cp.expectedSize == file.sizeBytes,
-                                  FileManager.default.fileExists(atPath: stagedBlob.path),
-                                  PathHelpers.fileAttributes(at: stagedBlob).size == file.sizeBytes {
+                                  Self.isStored(stagedBlob, withSize: file.sizeBytes) {
                             dryRun.append(DryRunOperation(
                                 verb: "RESUME_SKIP",
                                 source: file.absolutePath,
@@ -1889,8 +1888,8 @@ public actor TransferEngine {
         }
     }
 
-    /// Whether `ollama-blobs/` has a file at `url` with this size. Its contents may still be damaged. False for a link, because
-    /// it may lead to the local file, which is deleted after archiving.
+    /// Whether `ollama-blobs/`, in the vault or in staging, has a file at `url` with this size. Its contents may still be
+    /// damaged. False for a link, because it may lead to the local file, which is deleted after archiving.
     private static func isStored(_ url: URL, withSize size: Int64) -> Bool {
         // This doesn't follow links.
         let attributes = try? FileManager.default.attributesOfItem(atPath: url.path)
