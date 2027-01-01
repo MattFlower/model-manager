@@ -239,11 +239,12 @@ public actor TransferEngine {
                                 source: file.absolutePath,
                                 destination: nasBlob.path,
                                 bytes: file.sizeBytes,
-                                note: "Ollama blob already stored in NAS pool (copied again if its SHA-256 turns out to be wrong)"
+                                note: "Ollama blob already stored in NAS pool (copied again if it turns out to be damaged)"
                             ))
                         } else if let cp = checkpoints[file.relativePath],
                                   cp.verified,
                                   cp.expectedSize == file.sizeBytes,
+                                  [nil, cp.sha256].contains(file.sha256),
                                   Self.isStored(stagedBlob, withSize: file.sizeBytes) {
                             dryRun.append(DryRunOperation(
                                 verb: "RESUME_SKIP",
@@ -1247,11 +1248,19 @@ public actor TransferEngine {
                     if Self.isStored(poolURL, withSize: file.sizeBytes) {
                         let expectedSHA = file.sha256 ?? (blobName.hasPrefix("sha256-") ? String(blobName.dropFirst("sha256-".count)) : "")
                         if !expectedSHA.isEmpty {
-                            let verifiedPool = try await FileHasher.hashFile(at: poolURL, bypassCache: requireUncached)
-                            if requireUncached && !verifiedPool.uncachedReadUsed {
+                            var verifiedPool: FileVerifyResult?
+                            do {
+                                verifiedPool = try await FileHasher.hashFile(at: poolURL, bypassCache: requireUncached)
+                            } catch let error as CancellationError {
+                                throw error
+                            } catch {
+                                // It can't be read, such as because of a bad block. So it's damaged, and the local file replaces
+                                // it. If the share is gone instead, copying fails too.
+                            }
+                            if let verifiedPool, requireUncached && !verifiedPool.uncachedReadUsed {
                                 throw TransferError.uncachedVerificationUnavailable(file: file.relativePath)
                             }
-                            if verifiedPool.sha256 == expectedSHA {
+                            if verifiedPool?.sha256 == expectedSHA {
                                 copiedBytesSoFar += file.sizeBytes
                                 stagedFiles.append((file, poolURL, expectedSHA, true, true))
                                 verifiedRecords.append(ModelFileRecord(
@@ -1271,13 +1280,10 @@ public actor TransferEngine {
                     }
 
                     let dstURL = stagingOllamaDir.appendingPathComponent(blobName)
-                    // Copying would write to the file that a link leads to, and the commit would then move only the link.
-                    if vault.linkTarget(dstURL) != nil { try FileManager.default.removeItem(at: dstURL) }
                     if let cp = existingCheckpoints[file.relativePath],
                        cp.verified,
                        cp.expectedSize == file.sizeBytes,
-                       FileManager.default.fileExists(atPath: dstURL.path),
-                       PathHelpers.fileAttributes(at: dstURL).size == file.sizeBytes {
+                       Self.isStored(dstURL, withSize: file.sizeBytes) { // Not a link, because the commit would move only that.
                         // Confirm live local source file still matches checkpoint SHA-256 before reusing (F5)
                         let liveSrc = try await FileHasher.hashFile(at: srcURL, bypassCache: false)
                         if liveSrc.sha256 == cp.sha256 && liveSrc.sizeBytes == cp.expectedSize && [nil, cp.sha256].contains(file.sha256) {

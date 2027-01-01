@@ -44,6 +44,7 @@ public enum FileHasher {
     /// Streams `sourceURL` -> `destinationURL` while computing SHA-256 of the source bytes on the fly.
     /// When `bypassDestinationCache` is true, sets `F_NOCACHE` on the destination fd so written pages
     /// do not populate macOS's unified buffer cache (ensuring a subsequent read-back reads from target storage).
+    /// Replaces a file or link at `destinationURL` instead of writing to it, because it may be a link to the source.
     public static func copyAndHash(
         from sourceURL: URL,
         to destinationURL: URL,
@@ -66,7 +67,10 @@ public enum FileHasher {
         // Advise sequential read on source
         _ = fcntl(srcFD, F_RDAHEAD, 1)
 
-        let dstFD = open(destinationURL.path, O_WRONLY | O_CREAT | O_TRUNC, 0o644)
+        guard unlink(destinationURL.path) == 0 || errno == ENOENT else {
+            throw TransferError.ioFailure(path: destinationURL.path, underlying: String(cString: strerror(errno)))
+        }
+        let dstFD = open(destinationURL.path, O_WRONLY | O_CREAT | O_EXCL, 0o644)
         guard dstFD >= 0 else {
             throw TransferError.ioFailure(path: destinationURL.path, underlying: String(cString: strerror(errno)))
         }
