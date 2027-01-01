@@ -5,7 +5,10 @@ private struct OllamaManifestDocument: Decodable {
         let mediaType: String?
         let digest: String
         let size: Int64?
+        /// Which tensor a layer has, for a model with a file for each.
+        let name: String?
     }
+    static let manifestMediaType = "application/vnd.docker.distribution.manifest.v2+json"
     static let listMediaType = "application/vnd.ollama.manifest.list.v2+json"
 
     let mediaType: String?
@@ -17,8 +20,10 @@ private struct OllamaManifestDocument: Decodable {
     let manifests: [OllamaManifestDocument]?
     /// Set for a manifest in a list if that has only the digest of the manifest's file in `blobs/`, which is usual.
     let digest: String?
+    /// Which engine runs the model. Only newer manifests have it, and it may be only in the list.
+    let runner: String?
 
-    private enum CodingKeys: String, CodingKey { case mediaType, config, layers, manifests, digest }
+    private enum CodingKeys: String, CodingKey { case mediaType, config, layers, manifests, digest, runner }
 
     init(from decoder: any Decoder) throws {
         let fields = try decoder.container(keyedBy: CodingKeys.self)
@@ -28,7 +33,21 @@ private struct OllamaManifestDocument: Decodable {
         hasLayersField = fields.contains(.layers)
         manifests = try fields.decodeIfPresent([OllamaManifestDocument].self, forKey: .manifests)
         digest = try fields.decodeIfPresent(String.self, forKey: .digest)
+        runner = try? fields.decodeIfPresent(String.self, forKey: .runner)
     }
+}
+
+/// What a manifest that isn't a list says about the model.
+private struct OllamaModelVersion: Equatable {
+    struct Layer: Equatable {
+        let mediaType: String?
+        let blob: String
+        /// As bytes, because strings are equal if they differ only in how an accent is encoded.
+        let name: [UInt8]?
+    }
+    let config: String
+    let layers: [Layer]
+    let runner: String
 }
 
 /// Where a model has a manifest: a file, or a link to a file in `blobs/`.
@@ -407,10 +426,7 @@ public struct OllamaProvider: ModelProvider {
     private static func blobNames(
         inDocumentAt path: String, locateBlob: (String) -> BlobLocation, isInList: Bool
     ) -> Set<String>? {
-        // Reading something else, such as a named pipe, may never end.
-        guard let file = try? fileStatus(path, followLinks: true), file.st_mode & S_IFMT == S_IFREG,
-              let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
-              let doc = try? JSONDecoder().decode(OllamaManifestDocument.self, from: data) else { return nil }
+        guard let doc = document(at: path) else { return nil }
         guard doc.mediaType == OllamaManifestDocument.listMediaType else { return blobNames(in: doc) }
 
         // Ollama doesn't support lists in lists, and an empty one is damaged.
@@ -437,6 +453,57 @@ public struct OllamaProvider: ModelProvider {
         }
         // With none of them, the model is incomplete.
         return names.isEmpty ? missingManifests : names
+    }
+
+    private static func document(at path: String) -> OllamaManifestDocument? {
+        // Reading something else, such as a named pipe, may never end.
+        guard let file = try? fileStatus(path, followLinks: true), file.st_mode & S_IFMT == S_IFREG,
+              let data = try? Data(contentsOf: URL(fileURLWithPath: path)) else { return nil }
+        return try? JSONDecoder().decode(OllamaManifestDocument.self, from: data)
+    }
+
+    /// Whether the manifest at `path` is of the same version of a model as `otherBlob`, a manifest in `blobs/`. If that's a
+    /// list, all manifests in it that `locateBlob` finds must be, because any of them may be the one that Ollama prefers. False
+    /// if one can't be read, or if the one at `path` is a list.
+    ///
+    /// They can still differ in the entries for other manifests: `ollama pull` adds some to the file in `manifests`, so that
+    /// older Ollama versions don't delete those manifests from `blobs/`.
+    static func isSameVersion(
+        manifestAt path: String, asManifestBlob otherBlob: String, locateBlob: (String) -> BlobLocation
+    ) -> Bool {
+        func otherDocument(_ blobName: String) -> OllamaManifestDocument? {
+            guard case .path(let path) = locateBlob(blobName) else { return nil }
+            return document(at: path)
+        }
+        guard let doc = document(at: path), let wanted = version(of: doc), let other = otherDocument(otherBlob)
+        else { return false }
+        guard other.mediaType == OllamaManifestDocument.listMediaType else { return version(of: other) == wanted }
+        var isFound = false
+        for listed in other.manifests ?? [] {
+            var listedVersion = version(of: listed)
+            if let digest = listed.digest, listed.config == nil, listed.layers == nil {
+                guard let blob = validBlobName(fromDigest: digest) else { return false }
+                if case .missing = locateBlob(blob) { continue } // `ollama pull` downloads only one.
+                listedVersion = otherDocument(blob).flatMap { version(of: $0, runnerInList: listed.runner) }
+            }
+            guard listedVersion == wanted else { return false }
+            isFound = true
+        }
+        return isFound
+    }
+
+    /// Nil for a list, and if the manifest is damaged.
+    private static func version(of doc: OllamaManifestDocument, runnerInList: String? = nil) -> OllamaModelVersion? {
+        guard doc.mediaType != OllamaManifestDocument.listMediaType, blobNames(in: doc) != nil, let config = doc.config
+        else { return nil }
+        func blob(_ descriptor: OllamaManifestDocument.Descriptor) -> String { blobFileName(fromDigest: descriptor.digest) }
+        let manifestTypes = [OllamaManifestDocument.manifestMediaType, OllamaManifestDocument.listMediaType]
+        let layers = (doc.layers ?? []).filter { !manifestTypes.contains($0.mediaType ?? "") }
+        return OllamaModelVersion(
+            config: blob(config),
+            layers: layers.map { .init(mediaType: $0.mediaType, blob: blob($0), name: $0.name.map { Array($0.utf8) }) },
+            runner: [doc.runner, runnerInList].compactMap { $0?.lowercased() }.first { !$0.isEmpty } ?? ""
+        )
     }
 
     /// The blobs that a manifest that isn't a list uses. Nil if it lacks something that Ollama always writes, because then it

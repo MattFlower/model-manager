@@ -2193,7 +2193,7 @@ public actor TransferEngine {
     /// Removes a local model copy ONLY after verifying BOTH that the NAS archive is intact
     /// AND that the current local files still match the archived manifest byte-for-byte.
     /// The archive of an Ollama model may lack files that the model needs, if the local copy lacks them too. It may have the
-    /// model's manifest in another place, because Ollama can move it.
+    /// model's manifest in another place, because Ollama can move it, even to where another manifest of the same version was.
     public func freeLocalSpaceIfArchived(
         model: LocalModel,
         manifest: ArchiveManifest,
@@ -2207,12 +2207,12 @@ public actor TransferEngine {
         guard report.isIntact else {
             throw TransferError.archiveNotHealthy(model: model.displayName, problems: report.mismatches)
         }
-        let archivedFiles = try await Self.files(of: manifest, whereOllamaMovedThemFor: model)
+        let (archivedFiles, archivedSymlinks) = try await contents(of: manifest, whereOllamaMovedThemFor: model)
         // CRITICAL (F2): Confirm live local content still matches the archived manifest before deleting!
         try await verifyLocalMatchesArchivedContent(
             model: model,
             expectedFiles: archivedFiles,
-            expectedSymlinks: manifest.symlinks
+            expectedSymlinks: archivedSymlinks
         )
         let cleanup = try await performLocalCleanup(model: model, archivedFiles: archivedFiles, mode: cleanupMode)
         let reclaimed = cleanup.reclaimedBytes
@@ -2530,16 +2530,19 @@ public actor TransferEngine {
 
     // MARK: - Provider-Aware Local Verification & Cleanup
 
-    /// The files in an archive, with an Ollama model's manifests where `model`, the local copy, has them. Ollama can move a
-    /// manifest without changing it, such as from a file in `manifests` to one in `blobs/` that `manifests-v2` links to, or
-    /// delete one of two.
+    /// The files and links in an archive, with an Ollama model's manifests where `model`, the local copy, has them. Ollama can
+    /// move a manifest without changing it, such as from a file in `manifests` to one in `blobs/` that `manifests-v2` links
+    /// to, or delete one of two.
     ///
-    /// These are the files as archived if the local copy has a manifest whose contents aren't those of one in the archive.
-    /// This only compares manifests, so `verifyLocalMatchesArchivedContent` still has to check the files.
-    private static func files(
+    /// These are as archived if the local copy has a manifest whose contents aren't those of one in the archive. A link is as
+    /// archived unless it now leads to a manifest of the same version of the model: restoring the archive makes it lead to the
+    /// old manifest again, and Ollama then uses that one, even if the other is in `manifests`.
+    /// This only compares manifests, so `verifyLocalMatchesArchivedContent` still has to check the files and links.
+    private func contents(
         of archive: ArchiveManifest, whereOllamaMovedThemFor model: LocalModel
-    ) async throws -> [ModelFileRecord] {
-        guard model.providerId == .ollama, archive.modelKey == model.id else { return archive.files }
+    ) async throws -> (files: [ModelFileRecord], symlinks: [SymlinkRecord]) {
+        let asArchived = (archive.files, archive.symlinks)
+        guard model.providerId == .ollama, archive.modelKey == model.id else { return asArchived }
         let rootURL = URL(fileURLWithPath: model.rootPath, isDirectory: true)
         func isOnMac(_ path: String) -> Bool {
             FileManager.default.fileExists(atPath: rootURL.appendingPathComponent(path).path)
@@ -2556,21 +2559,41 @@ public actor TransferEngine {
 
         let archivedPaths = Set(archive.files.map(\.relativePath))
         var moved: [ModelFileRecord] = []
-        for path in Set(model.ollamaManifestFiles + model.symlinks.map(linkedBlobPath)) where isOnMac(path) {
+        let localPaths = Set(model.ollamaManifestFiles + model.symlinks.map(linkedBlobPath))
+        for path in localPaths where isOnMac(path) {
             let url = rootURL.appendingPathComponent(path)
             // Reading something else, such as a named pipe, may never end.
             guard let status = try? fileStatus(url.path, followLinks: true), status.st_mode & S_IFMT == S_IFREG else {
-                return archive.files
+                return asArchived
             }
             let hash = try await FileHasher.hashFile(at: url, bypassCache: false).sha256
-            guard let archived = manifestsByHash[hash] else { return archive.files }
+            guard let archived = manifestsByHash[hash] else { return asArchived }
             guard !archivedPaths.contains(path) else { continue }
             // Restoring the archive would bring back a link to this file, but not the file.
-            guard !linkedPaths.contains(path) else { return archive.files }
+            guard !linkedPaths.contains(path) else { return asArchived }
             moved.append(ModelFileRecord(relativePath: path, sizeBytes: archived.sizeBytes, sha256: hash))
         }
         let missing = Set(manifests.map(\.relativePath).filter { !isOnMac($0) })
-        return archive.files.filter { !missing.contains($0.relativePath) } + moved
+        let files = archive.files.filter { !missing.contains($0.relativePath) } + moved
+
+        // The names are digests, so they mean the same in capitals.
+        let archivedBlobs = Dictionary(
+            archive.archivedOllamaBlobNames.map { ($0.lowercased(), $0) }, uniquingKeysWith: { first, _ in first }
+        )
+        func locateArchivedBlob(_ name: String) -> OllamaProvider.BlobLocation {
+            archivedBlobs[name.lowercased()].map { .path(vault.ollamaBlobURL(for: $0).path) } ?? .missing
+        }
+        let symlinks = archive.symlinks.map { link in
+            let archivedBlob = (link.target as NSString).lastPathComponent
+            let blob = OllamaProvider.linkedBlobName(at: rootURL.path + "/" + link.linkPath, modelsRootPath: rootURL.path)
+            // `localPaths` has the manifests that were compared above. The link may have changed since the scan.
+            guard let blob, blob != archivedBlob, isOfModel(link.linkPath), localPaths.contains("blobs/\(blob)"),
+                  OllamaProvider.isSameVersion(
+                      manifestAt: rootURL.path + "/blobs/" + blob, asManifestBlob: archivedBlob, locateBlob: locateArchivedBlob
+                  ) else { return link }
+            return SymlinkRecord(linkPath: link.linkPath, target: "blobs/\(blob)")
+        }
+        return (files, symlinks)
     }
 
     /// Confirms that the live local files on disk still match the archived file list, symlinks, sizes, and SHA-256 hashes
