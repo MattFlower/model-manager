@@ -26,19 +26,27 @@ private struct OllamaStore {
         return name
     }
 
-    private func descriptor(_ blobName: String, type: String = "application/vnd.ollama.image.model") -> [String: Any] {
-        ["mediaType": type, "digest": blobName.replacingOccurrences(of: "sha256-", with: "sha256:"), "size": 1]
+    private func descriptor(
+        _ blobName: String, type: String = "application/vnd.ollama.image.model", tensor: String? = nil
+    ) -> [String: Any] {
+        var object: [String: Any] = [
+            "mediaType": type, "digest": blobName.replacingOccurrences(of: "sha256-", with: "sha256:"), "size": 1,
+        ]
+        object["name"] = tensor
+        return object
     }
 
     private func json(_ object: [String: Any]) throws -> Data {
         try JSONSerialization.data(withJSONObject: object, options: .sortedKeys)
     }
 
-    private func manifest(config: String, layers: [[String: Any]]) throws -> Data {
-        try json([
+    private func manifest(config: String, layers: [[String: Any]], runner: String? = nil) throws -> Data {
+        var object: [String: Any] = [
             "schemaVersion": 2, "mediaType": Self.manifestType,
             "config": descriptor(config, type: "application/vnd.docker.container.image.v1+json"), "layers": layers,
-        ])
+        ]
+        object["runner"] = runner
+        return try json(object)
     }
 
     func link(_ name: String, to blobName: String) throws {
@@ -56,8 +64,11 @@ private struct OllamaStore {
 
     /// `ollama create` and `ollama cp`. Returns the name of the manifest's blob.
     @discardableResult
-    func create(_ name: String, config: String, layers: [String]) throws -> String {
-        let blobName = try addBlob(manifest(config: config, layers: layers.map { descriptor($0) }))
+    func create(
+        _ name: String, config: String, layers: [String], tensor: String? = nil, runner: String? = nil
+    ) throws -> String {
+        let descriptors = layers.map { descriptor($0, tensor: tensor) }
+        let blobName = try addBlob(manifest(config: config, layers: descriptors, runner: runner))
         try link(name, to: blobName)
         try? fm.removeItem(at: entry(name, in: .legacy))
         return blobName
@@ -67,24 +78,46 @@ private struct OllamaStore {
     @discardableResult
     func pull(_ name: String, config: String, layers: [String]) throws -> String {
         let blobName = try create(name, config: config, layers: layers)
-        let descriptors = layers.map { descriptor($0) } + [descriptor(blobName, type: Self.manifestType)]
-        try writeLegacy(name, manifest(config: config, layers: descriptors))
+        try writeLegacy(name, config: config, layers: layers, manifest: blobName)
         return blobName
     }
 
+    /// Writes the file in `manifests`, which also lists `manifestBlob`, so that older Ollama versions don't delete that.
+    func writeLegacy(
+        _ name: String, config: String, layers: [String], manifest manifestBlob: String, tensor: String? = nil, runner: String? = nil
+    ) throws {
+        let descriptors = layers.map { descriptor($0, tensor: tensor) } + [descriptor(manifestBlob, type: Self.manifestType)]
+        try writeLegacy(name, manifest(config: config, layers: descriptors, runner: runner))
+    }
+
     /// `ollama pull` of a name that has a manifest for each kind of runner. Downloads only the first, whose config and layers
-    /// are given. `others` are the names of the blobs of the rest.
+    /// are given. `others` are the names of the blobs of the rest. With `inCapitals`, the list has the digests in capitals.
     @discardableResult
-    func pullList(_ name: String, config: String, layers: [String], others: [String]) throws -> (list: String, child: String) {
+    func pullList(
+        _ name: String, config: String, layers: [String], others: [String], inCapitals: Bool = false
+    ) throws -> (list: String, child: String) {
         let child = try addBlob(manifest(config: config, layers: layers.map { descriptor($0) }))
-        let list = try addBlob(json([
-            "schemaVersion": 2, "mediaType": Self.listType,
-            "manifests": ([child] + others).map { descriptor($0, type: Self.manifestType) },
-        ]))
+        let manifests = ([child] + others).map { blobName in
+            let digest = blobName.dropFirst("sha256-".count)
+            var object = descriptor("sha256-" + (inCapitals ? digest.uppercased() : String(digest)), type: Self.manifestType)
+            object["runner"] = blobName == child ? "ggml" : "mlx"
+            return object
+        }
+        let list = try addBlob(json(["schemaVersion": 2, "mediaType": Self.listType, "manifests": manifests]))
         try link(name, to: list)
         let anchors = [descriptor(list, type: Self.listType), descriptor(child, type: Self.manifestType)]
-        try writeLegacy(name, manifest(config: config, layers: layers.map { descriptor($0) } + anchors))
+        try writeLegacy(name, manifest(config: config, layers: layers.map { descriptor($0) } + anchors, runner: "ggml"))
         return (list, child)
+    }
+
+    /// `MigrateManifestLinks`, which Ollama doesn't call yet. Returns the name of the manifest's blob.
+    @discardableResult
+    func migrate(_ name: String) throws -> String {
+        let legacy = entry(name, in: .legacy)
+        let blobName = try addBlob(Data(contentsOf: legacy))
+        try link(name, to: blobName)
+        try fm.removeItem(at: legacy)
+        return blobName
     }
 }
 
@@ -663,6 +696,115 @@ struct OllamaManifestsV2Tests {
         #expect(fixture.store.blobs == fixture.derivedBlobs)
         _ = try await fixture.engine.restore(manifest: archive, options: fixture.options())
         #expect(fixture.works(Fixture.pulled, in: .legacy) && fixture.works(Fixture.pulled, in: .v2))
+    }
+
+    enum PulledKind: CaseIterable { case plain, list }
+
+    @Test("The local copy can be freed after Ollama moved a pulled model's manifest to where the link was (MM-77)", arguments: PulledKind.allCases)
+    func freeingMigratedModel(kind: PulledKind) async throws {
+        let fixture = try Fixture()
+        defer { fixture.sandbox.cleanup() }
+        let store = fixture.store
+        if kind != .plain {
+            let notDownloaded = "sha256-" + String(repeating: "0", count: 64)
+            try store.pullList(
+                Fixture.pulled, config: fixture.config, layers: [fixture.weights, fixture.params],
+                others: [notDownloaded]
+            )
+        }
+        let model = try await fixture.model("all-minilm:latest")
+        let archive = try await fixture.engine.archive(model: model, options: fixture.options(keepLocalCopy: true))
+
+        let manifest = try store.migrate(Fixture.pulled)
+        let migrated = try await fixture.model("all-minilm:latest")
+        #expect(migrated.id == model.id && migrated.ollamaBlobDigests.contains(manifest))
+        _ = try await fixture.engine.freeLocalSpaceIfArchived(model: migrated, manifest: archive)
+        #expect(await fixture.names() == ["derived:latest"])
+        #expect(fixture.works(Fixture.derived, in: .v2))
+        #expect(store.blobs.subtracting(fixture.derivedBlobs).isDisjoint(with: migrated.ollamaBlobDigests))
+        let audit = try #require(try await fixture.database.fetchAuditLog().first { $0.action == "delete_local" })
+        #expect(!audit.detail.contains("stayed on the Mac"))
+
+        _ = try await fixture.engine.restore(manifest: archive, options: fixture.options())
+        #expect(fixture.works(Fixture.pulled, in: .legacy) && fixture.works(Fixture.pulled, in: .v2))
+        #expect(try await Set(fixture.model("all-minilm:latest").ollamaBlobDigests) == Set(model.ollamaBlobDigests))
+    }
+
+    @Test("The local copy can be freed after the move if the list in the archive has the digests in capitals (MM-77)")
+    func freeingMigratedModelWithListInCapitals() async throws {
+        let fixture = try Fixture()
+        defer { fixture.sandbox.cleanup() }
+        let store = fixture.store
+        let layers = [fixture.weights, fixture.params]
+        try store.pullList(Fixture.pulled, config: fixture.config, layers: layers, others: [])
+        let saved = try await fixture.engine.archive(
+            model: fixture.model("all-minilm:latest"), options: fixture.options(keepLocalCopy: true)
+        )
+
+        // The app doesn't archive such a list itself, so put one into the archive.
+        let other = "library/other/latest"
+        let (list, _) = try store.pullList(other, config: fixture.config, layers: layers, others: [], inCapitals: true)
+        for folder in [OllamaStore.Folder.legacy, .v2] { try FileManager.default.removeItem(at: store.entry(other, in: folder)) }
+        try FileManager.default.moveItem(at: store.blob(list), to: fixture.vault.ollamaBlobURL(for: list))
+        let size = PathHelpers.fileAttributes(at: fixture.vault.ollamaBlobURL(for: list)).size
+        let archive = changed(
+            saved,
+            files: saved.files + [ModelFileRecord(
+                relativePath: "blobs/\(list)", sizeBytes: size, sha256: String(list.dropFirst("sha256-".count))
+            )],
+            symlinks: saved.symlinks.map { SymlinkRecord(linkPath: $0.linkPath, target: "../../../../blobs/\(list)") }
+        )
+        try fixture.vault.writeManifestAtomically(archive)
+
+        try store.migrate(Fixture.pulled)
+        _ = try await fixture.engine.freeLocalSpaceIfArchived(model: fixture.model("all-minilm:latest"), manifest: archive)
+        #expect(await fixture.names() == ["derived:latest"])
+    }
+
+    enum Difference: CaseIterable { case params, config, missingLayer, layerOrder, accentInTensorName, runner, otherDownloadedVariant }
+
+    @Test("The local copy isn't removed if its moved manifest is of another version than the one that Ollama would use after restoring (MM-77)", arguments: Difference.allCases)
+    func freeingMigratedModelOfOtherVersion(difference: Difference) async throws {
+        let fixture = try Fixture()
+        defer { fixture.sandbox.cleanup() }
+        let store = fixture.store
+        // The link stays at the version that `pull` made. The file in `manifests` gets another one that still names the linked
+        // manifest, as if an older Ollama version had changed the model.
+        let config = difference == .config ? fixture.otherConfig : fixture.config
+        let layers = switch difference {
+        case .params: [fixture.weights, fixture.otherParams]
+        case .missingLayer: [fixture.weights]
+        case .layerOrder: [fixture.params, fixture.weights]
+        default: [fixture.weights, fixture.params]
+        }
+        if difference == .otherDownloadedVariant {
+            // Ollama may prefer the other one in the list, which has other parameters.
+            try store.pullList(Fixture.pulled, config: config, layers: layers, others: [fixture.derivedManifest])
+        } else {
+            let linked = try store.create(
+                Fixture.pulled, config: fixture.config, layers: [fixture.weights, fixture.params],
+                tensor: difference == .accentInTensorName ? "caf\u{E9}" : nil, runner: difference == .runner ? "mlx" : nil
+            )
+            try store.writeLegacy(
+                Fixture.pulled, config: config, layers: layers, manifest: linked,
+                tensor: difference == .accentInTensorName ? "cafe\u{301}" : nil, runner: difference == .runner ? "ggml" : nil
+            )
+        }
+        let archive = try await fixture.engine.archive(
+            model: fixture.model("all-minilm:latest"), options: fixture.options(keepLocalCopy: true)
+        )
+
+        try store.migrate(Fixture.pulled)
+        let migrated = try await fixture.model("all-minilm:latest")
+        let before = store.blobs
+        await #expect {
+            _ = try await fixture.engine.freeLocalSpaceIfArchived(model: migrated, manifest: archive)
+        } throws: { error in
+            guard case TransferError.localContentChanged(_, let detail) = error else { return false }
+            return detail == "manifests-v2/ollama.com/\(Fixture.pulled) links to another file"
+        }
+        #expect(fixture.works(Fixture.pulled, in: .v2))
+        #expect(store.blobs == before)
     }
 
     @Test("An archive can't be used to free a copy of its model with another name")
