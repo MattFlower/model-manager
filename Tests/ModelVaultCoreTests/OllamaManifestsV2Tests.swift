@@ -801,10 +801,64 @@ struct OllamaManifestsV2Tests {
             _ = try await fixture.engine.freeLocalSpaceIfArchived(model: migrated, manifest: archive)
         } throws: { error in
             guard case TransferError.localContentChanged(_, let detail) = error else { return false }
-            return detail == "manifests-v2/ollama.com/\(Fixture.pulled) links to another file"
+            let path = "manifests-v2/ollama.com/\(Fixture.pulled)"
+            return detail == "\(path) is another version of the model than \(path) in the archive"
         }
         #expect(fixture.works(Fixture.pulled, in: .v2))
         #expect(store.blobs == before)
+    }
+
+    enum OtherPlace: CaseIterable { case fromOtherRegistryName, toOtherRegistryName, toManifests }
+
+    @Test("The versions are also compared if the link isn't where the archive has it (MM-77)", arguments: OtherPlace.allCases, [false, true])
+    func freeingModelWithLinkElsewhere(place: OtherPlace, isSameVersion: Bool) async throws {
+        let fixture = try Fixture()
+        defer { fixture.sandbox.cleanup() }
+        let (fm, store) = (FileManager.default, fixture.store)
+        let usual = store.entry(Fixture.pulled, in: .v2)
+        // Ollama takes this for the same registry.
+        let other = store.root.appendingPathComponent("manifests-v2/registry.ollama.ai/\(Fixture.pulled)")
+        try fm.createDirectory(at: other.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try store.writeLegacy(
+            Fixture.pulled, config: fixture.config, layers: [fixture.weights, isSameVersion ? fixture.params : fixture.otherParams],
+            manifest: fixture.pulledManifest
+        )
+        if place == .fromOtherRegistryName { try fm.moveItem(at: usual, to: other) }
+        let model = try await fixture.model("all-minilm:latest")
+        let archive = try await fixture.engine.archive(model: model, options: fixture.options(keepLocalCopy: true))
+
+        switch place {
+        case .fromOtherRegistryName:
+            try store.migrate(Fixture.pulled)
+            try fm.removeItem(at: other)
+        case .toOtherRegistryName:
+            try store.migrate(Fixture.pulled)
+            try fm.moveItem(at: usual, to: other)
+        case .toManifests:
+            try fm.removeItem(at: usual)
+        }
+        let moved = try await fixture.model("all-minilm:latest")
+        #expect(moved.id == model.id)
+        let before = store.blobs
+        guard isSameVersion else {
+            await expectLocalContentChanged { _ = try await fixture.engine.freeLocalSpaceIfArchived(model: moved, manifest: archive) }
+            #expect(try await fixture.model("all-minilm:latest").ollamaBlobDigests == moved.ollamaBlobDigests)
+            #expect(store.blobs == before)
+            return
+        }
+        _ = try await fixture.engine.freeLocalSpaceIfArchived(model: moved, manifest: archive)
+        #expect(await fixture.names() == ["derived:latest"])
+        _ = try await fixture.engine.restore(manifest: archive, options: fixture.options())
+        #expect(try await Set(fixture.model("all-minilm:latest").ollamaBlobDigests) == Set(model.ollamaBlobDigests))
+    }
+
+    @Test("Ollama prefers manifests-v2, and there the registry's new name (MM-77)")
+    func preferredManifest() {
+        let inOrder = [
+            "manifests-v2/ollama.com/library/a/b", "manifests-v2/registry.ollama.ai/library/a/b",
+            "manifests/registry.ollama.ai/library/a/b", "manifests/ollama.com/library/a/b",
+        ]
+        #expect(inOrder.reversed().sorted { OllamaModelName.isPreferred($0, to: $1) } == inOrder)
     }
 
     @Test("An archive can't be used to free a copy of its model with another name")

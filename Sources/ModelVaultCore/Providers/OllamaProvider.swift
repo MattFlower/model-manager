@@ -461,20 +461,16 @@ public struct OllamaProvider: ModelProvider {
         return try? JSONDecoder().decode(OllamaManifestDocument.self, from: data)
     }
 
-    /// Whether the manifest at `path` is of the same version of a model as `otherBlob`, a manifest in `blobs/`. If that's a
-    /// list, all manifests in it that `locateBlob` finds must be, because any of them may be the one that Ollama prefers. False
-    /// if one can't be read, or if the one at `path` is a list.
+    /// Whether the manifest at `path` is of the same version of a model as the one at `otherPath`. If that's a list, all
+    /// manifests in it that `locateBlob` finds must be, because any of them may be the one that Ollama prefers. False if one
+    /// can't be read, or if the one at `path` is a list.
     ///
     /// They can still differ in the entries for other manifests: `ollama pull` adds some to the file in `manifests`, so that
     /// older Ollama versions don't delete those manifests from `blobs/`.
     static func isSameVersion(
-        manifestAt path: String, asManifestBlob otherBlob: String, locateBlob: (String) -> BlobLocation
+        manifestAt path: String, asManifestAt otherPath: String, locateBlob: (String) -> BlobLocation
     ) -> Bool {
-        func otherDocument(_ blobName: String) -> OllamaManifestDocument? {
-            guard case .path(let path) = locateBlob(blobName) else { return nil }
-            return document(at: path)
-        }
-        guard let doc = document(at: path), let wanted = version(of: doc), let other = otherDocument(otherBlob)
+        guard let doc = document(at: path), let wanted = version(of: doc), let other = document(at: otherPath)
         else { return false }
         guard other.mediaType == OllamaManifestDocument.listMediaType else { return version(of: other) == wanted }
         var isFound = false
@@ -482,8 +478,11 @@ public struct OllamaProvider: ModelProvider {
             var listedVersion = version(of: listed)
             if let digest = listed.digest, listed.config == nil, listed.layers == nil {
                 guard let blob = validBlobName(fromDigest: digest) else { return false }
-                if case .missing = locateBlob(blob) { continue } // `ollama pull` downloads only one.
-                listedVersion = otherDocument(blob).flatMap { version(of: $0, runnerInList: listed.runner) }
+                switch locateBlob(blob) {
+                case .missing: continue // `ollama pull` downloads only one.
+                case .damaged: return false
+                case .path(let path): listedVersion = document(at: path).flatMap { version(of: $0, runnerInList: listed.runner) }
+                }
             }
             guard listedVersion == wanted else { return false }
             isFound = true

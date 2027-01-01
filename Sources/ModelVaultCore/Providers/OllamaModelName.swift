@@ -66,6 +66,18 @@ struct OllamaModelName: Hashable {
         return OllamaModelName(manifestPath: (parts + rest).joined(separator: "/")) == self
     }
 
+    /// Whether Ollama uses the manifest at `path` rather than the one at `otherPath`, if a model has both. The paths are
+    /// relative to the models folder.
+    static func isPreferred(_ path: String, to otherPath: String) -> Bool {
+        func rank(_ path: String) -> Int {
+            let host = path.split(separator: "/").dropFirst().first.map(String.init) ?? ""
+            // The name that current versions give the registry in this folder.
+            let isUsualHost = host.caseInsensitiveCompare(defaultHosts[isPath(path, in: manifestsV2Folder) ? 1 : 0]) == .orderedSame
+            return (isPath(path, in: manifestsV2Folder) ? 0 : 2) + (isUsualHost ? 0 : 1)
+        }
+        return (rank(path), path) < (rank(otherPath), otherPath)
+    }
+
     /// Where Ollama looks for the model's manifest, relative to the models folder. Empty if it doesn't look for one with this
     /// name. The name can be from a damaged archive, so these never lead out of the folders for manifests.
     var usualManifestPaths: [String] {
