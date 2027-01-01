@@ -108,6 +108,8 @@ public struct DiscoveredRoot: Codable, Sendable, Hashable, Identifiable {
     public let providerId: ProviderID
     public let path: String
     public let canonicalPath: String
+    /// The provider's other paths that lead to the same folder. It is scanned only by `path`, but these must keep working too.
+    public let otherPaths: [String]
     public let label: String
     public let source: String // e.g., "default", "env:HF_HOME", "config:settings.json", "user"
     public let isCustom: Bool
@@ -116,6 +118,7 @@ public struct DiscoveredRoot: Codable, Sendable, Hashable, Identifiable {
         providerId: ProviderID,
         path: String,
         canonicalPath: String? = nil,
+        otherPaths: [String] = [],
         label: String,
         source: String,
         isCustom: Bool = false
@@ -123,9 +126,22 @@ public struct DiscoveredRoot: Codable, Sendable, Hashable, Identifiable {
         self.providerId = providerId
         self.path = path
         self.canonicalPath = canonicalPath ?? URL(fileURLWithPath: path).resolvingSymlinksInPath().path
+        self.otherPaths = otherPaths
         self.label = label
         self.source = source
         self.isCustom = isCustom
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let fields = try decoder.container(keyedBy: CodingKeys.self)
+        providerId = try fields.decode(ProviderID.self, forKey: .providerId)
+        path = try fields.decode(String.self, forKey: .path)
+        canonicalPath = try fields.decode(String.self, forKey: .canonicalPath)
+        // Roots that were encoded before MM-78 don't have it.
+        otherPaths = try fields.decodeIfPresent([String].self, forKey: .otherPaths) ?? []
+        label = try fields.decode(String.self, forKey: .label)
+        source = try fields.decode(String.self, forKey: .source)
+        isCustom = try fields.decode(Bool.self, forKey: .isCustom)
     }
 }
 

@@ -40,7 +40,8 @@ public struct CustomFolderProvider: ModelProvider {
 /// and never splitting sharded model directories apart, unless a claimed root is inside one or the way to one goes through it.
 /// Removing such a folder as one model would remove the claimed root or the way to it, so its files are listed one by one.
 public struct StrayModelScanner: Sendable {
-    public let claimedRoots: Set<String>
+    /// Not a set, because some volumes can hold two links whose names are equal as strings but not as bytes.
+    public let claimedRoots: [String]
     public let minimumSingleFileBytes: Int64
     public let maxDepth: Int
     /// The components of each claimed root's path, with links followed and names spelled as on disk.
@@ -51,7 +52,7 @@ public struct StrayModelScanner: Sendable {
 
     /// `claimedRoots` can have links in their paths. Give them as their providers have them, so that those links are kept.
     public init(
-        claimedRoots: Set<String>,
+        claimedRoots: [String],
         minimumSingleFileBytes: Int64 = 50 * 1024 * 1024, // 50 MB default threshold for stray files
         maxDepth: Int = 4
     ) {

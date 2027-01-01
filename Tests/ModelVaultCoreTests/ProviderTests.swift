@@ -539,6 +539,77 @@ struct ProviderTests {
         #expect(FileManager.default.fileExists(atPath: path + "/B/weights.gguf"))
     }
 
+    @Test(
+        "A stray scan doesn't list a folder as one model if a second path to a location needs it (MM-78)",
+        arguments: [["Scratch/managed", "provider"], ["Scratch/managed", "Scratch/A/managed"], ["provider", "Scratch/managed"]],
+        [ProviderID.custom, .ollama, .mtplx]
+    )
+    func strayFolderOnTheSecondWayToClaimedLocation(paths: [String], provider: ProviderID) async throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        let shard = try writeStrayFile("Scratch/A/model-00001-of-00001.safetensors", in: sandbox)
+        try sandbox.writeFile("Scratch/A/model.safetensors.index.json", data: Data("{}".utf8))
+        _ = try writeStrayFile("Scratch/managed/B/weights.gguf", in: sandbox)
+        // A model beside it that isn't on the way is still one model.
+        _ = try writeStrayFile("Scratch/Whole/model-00001-of-00001.safetensors", in: sandbox)
+        try sandbox.writeFile("Scratch/Whole/model.safetensors.index.json", data: Data("{}".utf8))
+
+        let home = sandbox.homeURL.path
+        func link(_ path: String, to target: String) throws {
+            let url = sandbox.homeURL.appendingPathComponent(path)
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try FileManager.default.createSymbolicLink(atPath: url.path, withDestinationPath: target)
+        }
+        try link("provider", to: "Scratch/A/../managed")
+        try link("Scratch/A/managed", to: "../managed")
+
+        // Providers look at their environment variable first, and then at their default folder.
+        var envVars: [String: String] = [:]
+        var customFolders: [String] = []
+        switch provider {
+        case .ollama:
+            envVars["OLLAMA_MODELS"] = "\(home)/\(paths[0])"
+            try link(".ollama/models", to: "\(home)/\(paths[1])")
+        case .mtplx:
+            envVars["MTPLX_MODEL_DIR"] = "\(home)/\(paths[0])"
+            try link(".mtplx/models", to: "\(home)/\(paths[1])")
+        default:
+            customFolders = paths.map { "~/" + $0 }
+        }
+
+        let scan = await ProviderRegistry().scanAll(
+            env: sandbox.environment(extraEnv: envVars), customFolders: customFolders, includeStrayScanIn: ["~/Scratch"]
+        )
+        // The folder is still scanned only once.
+        #expect(scan.roots.filter { $0.providerId == provider }.count == 1)
+        if provider != .ollama {
+            #expect(scan.models.filter { $0.providerId == provider }.map(\.displayName) == ["B"])
+        }
+        let strays = scan.models.filter { $0.providerId == .stray }
+        #expect(Set(strays.map(\.displayName)) == [shard.lastPathComponent, "Whole"])
+
+        for stray in strays { try FileManager.default.removeItem(atPath: stray.fullPath) }
+        for path in paths {
+            #expect(FileManager.default.fileExists(atPath: "\(home)/\(path)/B/weights.gguf"))
+        }
+    }
+
+    @Test("A stray scan looks at both of two paths that are equal as strings but not as bytes")
+    func claimedPathsEqualAsStrings() {
+        let paths = ["/nowhere/caf\u{e9}", "/nowhere/cafe\u{301}"]
+        #expect(StrayModelScanner(claimedRoots: paths).claimedRoots.map { Data($0.utf8) } == paths.map { Data($0.utf8) })
+    }
+
+    @Test("A location that was encoded without its other paths can still be decoded")
+    func locationWithoutOtherPaths() throws {
+        let json = #"{"providerId":"custom","path":"/a","canonicalPath":"/b","label":"L","source":"user","isCustom":true}"#
+        let root = try JSONDecoder().decode(DiscoveredRoot.self, from: Data(json.utf8))
+        #expect(root == DiscoveredRoot(providerId: .custom, path: "/a", canonicalPath: "/b", label: "L", source: "user", isCustom: true))
+
+        let withOthers = DiscoveredRoot(providerId: .custom, path: "/a", canonicalPath: "/b", otherPaths: ["/c"], label: "L", source: "user")
+        #expect(try JSONDecoder().decode(DiscoveredRoot.self, from: JSONEncoder().encode(withOthers)) == withOthers)
+    }
+
     @Test("The links in a relative path are looked for from the working directory")
     func linksInRelativePath() {
         // `/tmp` is a link. Nothing is there by the other name.
@@ -566,10 +637,10 @@ struct ProviderTests {
             try sandbox.writeFile("Scratch/\(model)/config.json", data: Data("{}".utf8))
             try sandbox.writeFile("Scratch/\(model)/weight.bin", data: weights)
         }
-        var claimed: Set<String> = []
+        var claimed: [String] = []
         for model in ["org/A", "org/C.mlmodelc"] {
             let file = try sandbox.writeFile("Scratch/\(model)/managed/B/weights.gguf", data: weights)
-            claimed.insert(file.deletingLastPathComponent().deletingLastPathComponent().resolvingSymlinksInPath().path)
+            claimed.append(file.deletingLastPathComponent().deletingLastPathComponent().resolvingSymlinksInPath().path)
         }
 
         let scanner = StrayModelScanner(claimedRoots: claimed, minimumSingleFileBytes: 1024)
