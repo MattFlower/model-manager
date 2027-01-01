@@ -642,11 +642,22 @@ struct OllamaUpdateTests {
         #expect(try await fixture.engine().verifyArchive(manifest: archive).isIntact)
     }
 
-    @Test("A damaged local file isn't moved to ollama-blobs/ when a transfer resumes (MM-84)")
-    func resumingWithDamagedFile() async throws {
+    @Test("A damaged local file isn't moved to ollama-blobs/ when a transfer resumes (MM-84)", arguments: [false, true])
+    func resumingWithDamagedFile(scanLacksSHA: Bool) async throws {
         let fixture = try Fixture()
         defer { fixture.sandbox.cleanup() }
-        let model = try await fixture.scan()
+        var model = try await fixture.scan()
+        if scanLacksSHA {
+            model = LocalModel(
+                providerId: model.providerId, displayName: model.displayName, rootPath: model.rootPath,
+                relativePath: model.relativePath, fullPath: model.fullPath, totalBytes: model.totalBytes,
+                allocatedBytes: model.allocatedBytes, fileCount: model.fileCount,
+                files: model.files.map {
+                    ModelFileRecord(relativePath: $0.relativePath, absolutePath: $0.absolutePath, sizeBytes: $0.sizeBytes)
+                },
+                ollamaBlobDigests: model.ollamaBlobDigests
+            )
+        }
         let name = fixture.oldBlob.lastPathComponent
         let jobId = TransferEngine.resumeJobId(for: model)
         var bad = try Data(contentsOf: fixture.oldBlob)
@@ -671,22 +682,108 @@ struct OllamaUpdateTests {
         #expect(fixture.hasLocalCopy(of: model))
     }
 
-    @Test("A hard link to the local file that was left in .staging doesn't empty the local file (MM-84)")
-    func replacesStagedHardLink() async throws {
+    @Test("A hard link to the local file that was left in .staging is replaced with a copy (MM-84)", arguments: [false, true])
+    func replacesStagedHardLink(hasCheckpoint: Bool) async throws {
         let fixture = try Fixture()
         defer { fixture.sandbox.cleanup() }
         let model = try await fixture.scan()
         let name = fixture.oldBlob.lastPathComponent
         let good = try Data(contentsOf: fixture.oldBlob)
-        let staging = fixture.vault.stagingDirectoryURL(for: TransferEngine.resumeJobId(for: model))
-            .appendingPathComponent("ollama-blobs")
+        let jobId = TransferEngine.resumeJobId(for: model)
+        let staging = fixture.vault.stagingDirectoryURL(for: jobId).appendingPathComponent("ollama-blobs")
         try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true)
         try FileManager.default.linkItem(at: fixture.oldBlob, to: staging.appendingPathComponent(name))
+        if hasCheckpoint {
+            try await fixture.database.saveCheckpoint(FileCheckpoint(
+                jobId: jobId, relativePath: "blobs/\(name)", expectedSize: Int64(good.count),
+                sha256: SyntheticSandbox.sha256Hex(good), verified: true
+            ))
+        }
+        let pooled = fixture.vault.ollamaBlobURL(for: name)
+        #expect(await fixture.preview([model]).dryRunOperations.contains { $0.verb == "COPY+VERIFY" && $0.destination == pooled.path })
 
         let archive = try await fixture.engine().archive(model: model, options: fixture.options(keepLocalCopy: true))
         #expect(try Data(contentsOf: fixture.oldBlob) == good)
         #expect(PathHelpers.hardLinkID(ofFileAt: fixture.oldBlob) == nil)
         #expect(try await fixture.engine().verifyArchive(manifest: archive).isIntact)
+    }
+
+    @Test("A hard link to the local file in ollama-blobs/ is replaced with a copy (MM-84)")
+    func replacesHardLinkToLocalFile() async throws {
+        let fixture = try Fixture()
+        defer { fixture.sandbox.cleanup() }
+        let model = try await fixture.scan()
+        _ = try await fixture.engine().archive(model: model, options: fixture.options(keepLocalCopy: true))
+        let pooled = fixture.vault.ollamaBlobURL(for: fixture.oldBlob.lastPathComponent)
+        try FileManager.default.removeItem(at: pooled)
+        try FileManager.default.linkItem(at: fixture.oldBlob, to: pooled)
+
+        let archive = try await fixture.engine().archive(model: model, options: fixture.options(keepLocalCopy: true))
+        #expect(PathHelpers.hardLinkID(ofFileAt: pooled) == nil)
+        #expect(try await fixture.engine().verifyArchive(manifest: archive).isIntact)
+    }
+
+    @Test("A link to the local file of another provider's model that was left in .staging is replaced with a copy (MM-84)",
+          arguments: [false, true])
+    func replacesStagedLinkOfOtherProvider(isHardLink: Bool) async throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        // As long as the path in the link, so that the link has the same size as the file.
+        let source = sandbox.homeURL.appendingPathComponent(".omlx/models/org/A/model.safetensors")
+        try sandbox.writeFile(".omlx/models/org/A/model.safetensors", data: Data(repeating: 1, count: source.path.utf8.count))
+        let data = try Data(contentsOf: source)
+        let model = try #require(await ProviderRegistry().scanAll(env: sandbox.environment()).models.first)
+        let file = try #require(model.files.first)
+        let vault = VaultStore(rootURL: sandbox.vaultURL)
+        let database = try CatalogDatabase(path: sandbox.dbURL.path)
+        let jobId = TransferEngine.resumeJobId(for: model)
+        let staged = vault.stagingDirectoryURL(for: jobId).appendingPathComponent("payload/\(file.relativePath)")
+        try FileManager.default.createDirectory(at: staged.deletingLastPathComponent(), withIntermediateDirectories: true)
+        if isHardLink {
+            try FileManager.default.linkItem(at: source, to: staged)
+        } else {
+            try FileManager.default.createSymbolicLink(atPath: staged.path, withDestinationPath: source.path)
+        }
+        try await database.saveCheckpoint(FileCheckpoint(
+            jobId: jobId, relativePath: file.relativePath, expectedSize: Int64(data.count),
+            sha256: SyntheticSandbox.sha256Hex(data), verified: true
+        ))
+
+        let archive = try await TransferEngine(vault: vault, database: database).archive(model: model, options: TransferOptions(
+            nasSafetyBufferBytes: 1024 * 1024, restoreHomeDirectory: sandbox.homeURL.path, keepLocalCopyOnArchive: true
+        ))
+        let archived = vault.payloadDirectoryURL(for: archive).appendingPathComponent(file.relativePath)
+        #expect(throws: (any Error).self) { try FileManager.default.destinationOfSymbolicLink(atPath: archived.path) }
+        #expect(PathHelpers.hardLinkID(ofFileAt: source) == nil)
+        #expect(try Data(contentsOf: source) == data && Data(contentsOf: archived) == data)
+    }
+
+    @Test("A linked Ollama manifest whose name isn't a SHA-256 is archived, but doesn't replace another file (MM-84)",
+          arguments: ["sha256-ABCD", "manifest"])
+    func linkedManifestWithOtherName(name: String) async throws {
+        let fixture = try Fixture()
+        defer { fixture.sandbox.cleanup() }
+        let manifest = URL(fileURLWithPath: try await fixture.scan().fullPath)
+        let blob = fixture.blobsFolder.appendingPathComponent(name)
+        try FileManager.default.moveItem(at: manifest, to: blob)
+        try FileManager.default.createSymbolicLink(at: manifest, withDestinationURL: blob)
+        let model = try await fixture.scan()
+        #expect(try #require(model.files.first { $0.relativePath == "blobs/\(name)" }).sha256 == nil)
+
+        // The second time, the file is there already.
+        for _ in 0..<2 {
+            let archive = try await fixture.engine().archive(model: model, options: fixture.options(keepLocalCopy: true))
+            #expect(try await fixture.engine().verifyArchive(manifest: archive).isIntact)
+        }
+
+        let pooled = fixture.vault.ollamaBlobURL(for: name)
+        let other = Data("of another archive".utf8)
+        try other.write(to: pooled)
+        await #expect(throws: TransferError.self) {
+            _ = try await fixture.engine().archive(model: model, options: fixture.options())
+        }
+        #expect(try Data(contentsOf: pooled) == other)
+        #expect(fixture.hasLocalCopy(of: model) && fixture.exists(blob))
     }
 
     @Test("An interrupted transfer of a file whose name has an uppercase SHA-256 can be resumed (MM-84)")
