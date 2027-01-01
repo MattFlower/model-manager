@@ -1,6 +1,20 @@
 import Darwin
 import Foundation
 
+/// A network share, or a folder of one, that is mounted.
+struct NetworkMount {
+    let path: String
+    /// Such as `//user@server/share/folder` or `server:/share/folder`.
+    let source: String
+
+    /// The names in `source`: the server's, and those of the folders on the way to the one that is mounted.
+    var sourceComponents: [String] {
+        // Sources that are URLs have names with `%20` and the like.
+        let isURL = source.hasPrefix("//") || source.contains("://")
+        return PathHelpers.components(source).map { isURL ? $0.removingPercentEncoding ?? String($0) : String($0) }
+    }
+}
+
 /// Recognises a folder on a network share, whichever mount of the share its path goes through. The system gives each mount
 /// its own device number and path, so `FileIdentity` and `realpath` don't.
 enum NetworkFolderIdentity: Hashable {
@@ -40,14 +54,23 @@ enum NetworkFolderIdentity: Hashable {
         return found
     }
 
-    /// The paths at which network shares are mounted now.
-    static func mountPoints() -> [String] {
+    /// The names on the way to the folder from the server on, in UTF-8, whichever folder of the share is mounted. Nil if this
+    /// isn't a place.
+    var pathFromServer: [Data]? {
+        guard case .place(let source, let path) = self else { return nil }
+        return NetworkMount(path: "", source: source).sourceComponents.map { Data($0.utf8) } + path
+    }
+
+    /// The network shares that are mounted now.
+    static func mounts() -> [NetworkMount] {
         let count = getfsstat(nil, 0, MNT_NOWAIT)
         guard count > 0 else { return [] }
         // With room for some that are mounted in the meantime.
         var volumes = Array(repeating: statfs(), count: Int(count) + 8)
         let found = getfsstat(&volumes, Int32(volumes.count * MemoryLayout<statfs>.stride), MNT_NOWAIT)
-        return volumes.prefix(Int(max(0, found))).filter(isOnNetwork).map { string($0.f_mntonname) }
+        return volumes.prefix(Int(max(0, found))).filter(isOnNetwork).map {
+            NetworkMount(path: string($0.f_mntonname), source: string($0.f_mntfromname))
+        }
     }
 
     private static func isOnNetwork(_ volume: statfs) -> Bool {
