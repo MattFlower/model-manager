@@ -187,27 +187,29 @@ public struct HuggingFaceProvider: ModelProvider {
     }
 }
 
+/// The folders that `candidates` lead to, each once. The first path to a folder is its root's `path`, and the rest are its
+/// `otherPaths`.
 func dedupeExistingDirectories(
     _ candidates: [(path: String, label: String, source: String)],
     providerId: ProviderID,
     isCustom: Bool = false
 ) -> [DiscoveredRoot] {
-    var seen = Set<String>()
-    var results: [DiscoveredRoot] = []
-    for item in candidates {
+    let existing = candidates.compactMap { item -> (item: (path: String, label: String, source: String), canonical: String)? in
         let url = URL(fileURLWithPath: item.path)
-        guard PathHelpers.isDirectory(at: url) else { continue }
-        let canonical = url.resolvingSymlinksInPath().path
-        if seen.insert(canonical).inserted {
-            results.append(DiscoveredRoot(
-                providerId: providerId,
-                path: item.path,
-                canonicalPath: canonical,
-                label: item.label,
-                source: item.source,
-                isCustom: isCustom
-            ))
-        }
+        guard PathHelpers.isDirectory(at: url) else { return nil }
+        return (item, url.resolvingSymlinksInPath().path)
     }
-    return results
+    let pathsByCanonical = Dictionary(grouping: existing, by: \.canonical).mapValues { $0.map(\.item.path) }
+    var seen = Set<String>()
+    return existing.filter { seen.insert($0.canonical).inserted }.map { item, canonical in
+        DiscoveredRoot(
+            providerId: providerId,
+            path: item.path,
+            canonicalPath: canonical,
+            otherPaths: Array(pathsByCanonical[canonical, default: []].dropFirst()),
+            label: item.label,
+            source: item.source,
+            isCustom: isCustom
+        )
+    }
 }

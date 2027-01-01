@@ -347,8 +347,9 @@ public final class ProviderRegistry: Sendable {
 
         // Optional stray model scan in requested directories, skipping already-claimed roots
         if !includeStrayScanIn.isEmpty {
-            // With the paths that providers have too, because those can lead through links in a stray folder.
-            let strayScanner = StrayModelScanner(claimedRoots: claimedCanonicalPaths.union(rawRoots.map(\.path)))
+            // With every path that providers have too, because those can lead through links in a stray folder.
+            let providerPaths = rawRoots.flatMap { [$0.path] + $0.otherPaths }
+            let strayScanner = StrayModelScanner(claimedRoots: claimedCanonicalPaths.union(providerPaths))
             for dir in includeStrayScanIn {
                 let expanded = env.expand(dir)
                 if let strays = try? await strayScanner.scan(directory: expanded, env: env) {

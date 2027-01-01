@@ -108,6 +108,8 @@ public struct DiscoveredRoot: Codable, Sendable, Hashable, Identifiable {
     public let providerId: ProviderID
     public let path: String
     public let canonicalPath: String
+    /// The provider's other paths that lead to the same folder. It is scanned only by `path`, but these must keep working too.
+    public let otherPaths: [String]
     public let label: String
     public let source: String // e.g., "default", "env:HF_HOME", "config:settings.json", "user"
     public let isCustom: Bool
@@ -116,6 +118,7 @@ public struct DiscoveredRoot: Codable, Sendable, Hashable, Identifiable {
         providerId: ProviderID,
         path: String,
         canonicalPath: String? = nil,
+        otherPaths: [String] = [],
         label: String,
         source: String,
         isCustom: Bool = false
@@ -123,6 +126,7 @@ public struct DiscoveredRoot: Codable, Sendable, Hashable, Identifiable {
         self.providerId = providerId
         self.path = path
         self.canonicalPath = canonicalPath ?? URL(fileURLWithPath: path).resolvingSymlinksInPath().path
+        self.otherPaths = otherPaths
         self.label = label
         self.source = source
         self.isCustom = isCustom
