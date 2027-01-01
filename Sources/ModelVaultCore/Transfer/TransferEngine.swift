@@ -1246,7 +1246,8 @@ public actor TransferEngine {
                     let poolURL = vault.ollamaBlobURL(for: blobName)
                     var expectedSHA = Self.expectedSHA(ofBlob: file)
                     // A linked manifest can have any name, so another archive may need a file with this name and other contents.
-                    let isNameTaken = try OllamaProvider.sha256(inBlobName: blobName) == nil && vault.exists(poolURL, followLinks: false)
+                    let isNameTaken = try OllamaProvider.sha256(inBlobName: blobName) == nil
+                        && vault.exists(poolURL, followLinks: false) && !Self.isLocalFile(file, at: poolURL)
                     if isNameTaken { expectedSHA = try await FileHasher.hashFile(at: srcURL, bypassCache: false).sha256 }
                     if Self.isStored(file, at: poolURL) {
                         if let expectedSHA {
@@ -1543,7 +1544,7 @@ public actor TransferEngine {
                     let poolDest = vault.ollamaBlobURL(for: blobName)
                     // What is there already is damaged or a link, or another computer just saved it. The copy was checked, and
                     // the name is the SHA-256 of the contents, so the copy is right for every archive that uses the file. If the
-                    // name isn't a SHA-256, nothing was there.
+                    // name isn't a SHA-256, no other file was there before copying.
                     try moveVerified(item.stagedURL, to: poolDest)
                 }
             }
@@ -1996,8 +1997,14 @@ public actor TransferEngine {
     private static func isStored(_ file: ModelFileRecord, at url: URL) -> Bool {
         guard let stored = try? fileStatus(url.path, followLinks: false),
               stored.st_mode & S_IFMT == S_IFREG, stored.st_size == file.sizeBytes else { return false }
-        let local = file.absolutePath.flatMap { try? fileStatus($0, followLinks: true) }
-        return local.map(FileIdentity.init) != FileIdentity(stored)
+        return !isLocalFile(file, at: url)
+    }
+
+    /// Whether `url` is the local file that `file` from a scan is about, as a hard link or through a link.
+    private static func isLocalFile(_ file: ModelFileRecord, at url: URL) -> Bool {
+        guard let path = file.absolutePath, let local = try? fileStatus(path, followLinks: true),
+              let other = try? fileStatus(url.path, followLinks: true) else { return false }
+        return FileIdentity(local) == FileIdentity(other)
     }
 
     /// The SHA-256 that a file in an Ollama model's `blobs/` must have. Its name decides, because archives share the file by

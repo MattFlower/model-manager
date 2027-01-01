@@ -776,7 +776,21 @@ struct OllamaUpdateTests {
             #expect(try await fixture.engine().verifyArchive(manifest: archive).isIntact)
         }
 
+        // A link to the local file isn't another file, so a copy replaces it.
         let pooled = fixture.vault.ollamaBlobURL(for: name)
+        for isHardLink in [false, true] {
+            try FileManager.default.removeItem(at: pooled)
+            if isHardLink {
+                try FileManager.default.linkItem(at: blob, to: pooled)
+            } else {
+                try FileManager.default.createSymbolicLink(at: pooled, withDestinationURL: blob)
+            }
+            let archive = try await fixture.engine().archive(model: model, options: fixture.options(keepLocalCopy: true))
+            #expect(throws: (any Error).self) { try FileManager.default.destinationOfSymbolicLink(atPath: pooled.path) }
+            #expect(PathHelpers.hardLinkID(ofFileAt: pooled) == nil)
+            #expect(try await fixture.engine().verifyArchive(manifest: archive).isIntact)
+        }
+
         let other = Data("of another archive".utf8)
         try other.write(to: pooled)
         await #expect(throws: TransferError.self) {
