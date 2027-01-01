@@ -130,6 +130,9 @@ public struct PreFlightReport: Sendable {
     public let targetAvailableBytes: Int64?
     public let targetFreeAfterBytes: Int64?
     public let requiredSafetyBufferBytes: Int64
+    /// If the sizes of the target are about another disk than the vault's own: the folders in the vault that lead there and get
+    /// files, as paths relative to the vault.
+    public let targetFoldersOnOtherDisk: [String]
     public let warnings: [SafetyWarning]
     public let dryRunOperations: [DryRunOperation]
 
@@ -155,6 +158,7 @@ public struct PreFlightReport: Sendable {
         targetAvailableBytes: Int64?,
         targetFreeAfterBytes: Int64?,
         requiredSafetyBufferBytes: Int64,
+        targetFoldersOnOtherDisk: [String] = [],
         warnings: [SafetyWarning],
         dryRunOperations: [DryRunOperation] = []
     ) {
@@ -168,6 +172,7 @@ public struct PreFlightReport: Sendable {
         self.targetAvailableBytes = targetAvailableBytes
         self.targetFreeAfterBytes = targetFreeAfterBytes
         self.requiredSafetyBufferBytes = requiredSafetyBufferBytes
+        self.targetFoldersOnOtherDisk = targetFoldersOnOtherDisk
         self.warnings = warnings
         self.dryRunOperations = dryRunOperations
     }

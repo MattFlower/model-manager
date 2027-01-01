@@ -25,7 +25,9 @@ public struct StaleStagingEntry: Sendable, Identifiable, Hashable {
     /// For a folder that a deletion moved, the name it was given.
     public let jobId: String
     /// Where it is, relative to the vault.
-    public let folder: String
+    public var folder: String { folders[0] }
+    /// `folder`, and for a transfer also its folders on other disks: see `VaultStore.stagingDirectoryURL(for:into:)`.
+    public let folders: [String]
     public let url: URL
     public let sizeBytes: Int64
     public let modifiedAt: Date?
@@ -105,7 +107,8 @@ enum ArchiveFolderContents {
     case unknown
 }
 
-/// A folder in `.staging/`, or one that `moveToStaging` hid in a provider's folder instead.
+/// A folder in `.staging/`, or one that `moveToStaging` hid in a provider's folder instead, or the folder of a transfer that is
+/// elsewhere: see `VaultStore.stagingDirectoryURL(for:into:)`.
 private struct StagingFolder {
     /// Relative to the vault.
     let path: String
@@ -145,6 +148,12 @@ public struct VaultStore: Sendable {
 
     public var isInitialized: Bool {
         FileManager.default.fileExists(atPath: metadataURL.path)
+    }
+
+    /// Whether the vault is here, judging by its metadata, index and archives. Its folder alone doesn't count, because an empty
+    /// one can stay behind where a share was mounted.
+    var isPresent: Bool {
+        isInitialized || [indexRootURL, archivesRootURL].contains { FileManager.default.fileExists(atPath: $0.path) }
     }
 
     public func isWritable() -> Bool {
@@ -423,13 +432,26 @@ public struct VaultStore: Sendable {
     /// disk that isn't connected, relative to the vault, and the path that is written in the link. The archive's folder may
     /// then still be there, although it isn't found. Returns nil if there is no such link.
     func brokenLink(aboveFolderOf manifest: ArchiveManifest) throws -> (folder: String, target: String)? {
-        let parents = PathHelpers.components(manifest.archiveFolderRelativePath).dropLast()
-        for end in parents.indices {
-            let folder = parents[...end].joined(separator: "/")
+        try brokenLink(among: PathHelpers.components(manifest.archiveFolderRelativePath).dropLast())
+    }
+
+    /// Like `brokenLink(aboveFolderOf:)`, for `folder`, which is in the vault, and the folders above it.
+    func brokenLink(onWayTo folder: URL) throws -> (folder: String, target: String)? {
+        try brokenLink(among: PathHelpers.components(pathInVault(folder))[...])
+    }
+
+    private func brokenLink(among parts: ArraySlice<Substring>) throws -> (folder: String, target: String)? {
+        for end in parts.indices {
+            let folder = parts[...end].joined(separator: "/")
             let url = rootURL.appendingPathComponent(folder, isDirectory: true)
             if let target = linkTarget(url), try !exists(url) { return (folder, target) }
         }
         return nil
+    }
+
+    /// The path of `url`, which is in the vault, relative to the vault.
+    func pathInVault(_ url: URL) -> String {
+        PathHelpers.components(url.path).dropFirst(PathHelpers.components(rootURL.path).count).joined(separator: "/")
     }
 
     /// The link where `manifest` says its folder is. If the link is broken, no manifest tells which archive it's for, so this
@@ -713,6 +735,90 @@ public struct VaultStore: Sendable {
         stagingRootURL.appendingPathComponent(jobId, isDirectory: true)
     }
 
+    /// The folder with the archives of `provider`.
+    func archivesURL(for provider: ProviderID) -> URL {
+        archivesRootURL.appendingPathComponent(provider.rawValue, isDirectory: true)
+    }
+
+    /// Where a transfer keeps the files that go into `destination`, a folder in the vault, until they are checked. That has to
+    /// be on the disk of `destination`: moving them to another disk would copy them again, and nothing would check that copy.
+    /// So this is in `.staging/` only if that is on the same disk, and otherwise in a hidden folder in `destination`. It isn't
+    /// on the same disk if `destination` is a link to another one, for example. Nothing here needs to exist.
+    func stagingDirectoryURL(for jobId: String, into destination: URL) -> URL {
+        let other = Self.stagingRootURL(in: destination).appendingPathComponent(jobId, isDirectory: true)
+        // If it exists, `createStagingDirectory` may have found out something that the disks don't tell.
+        if (try? exists(other)) == true { return other }
+        return disk(of: destination)?.id == disk(of: stagingRootURL)?.id ? stagingDirectoryURL(for: jobId) : other
+    }
+
+    /// Creates the folder from `stagingDirectoryURL(for:into:)`, and `destination` if it's missing. `.staging/` must exist.
+    /// Returns its path without links, so that it stays the same folder if a link in the vault is changed during the transfer.
+    /// Otherwise, the files that are moved to the archive in the end could be others than those that were checked.
+    func createStagingDirectory(for jobId: String, into destination: URL) throws -> URL {
+        let fm = FileManager.default
+        try fm.createDirectory(at: destination, withIntermediateDirectories: true)
+        var folder = stagingDirectoryURL(for: jobId, into: destination)
+        if folder == stagingDirectoryURL(for: jobId), try !canMove(fromStagingInto: destination) {
+            folder = Self.stagingRootURL(in: destination).appendingPathComponent(jobId, isDirectory: true)
+        }
+        try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+        return PathHelpers.canonicalFolder(folder)
+    }
+
+    /// Whether something in `.staging/` can be moved into `destination` without copying it. Tries it with an empty folder,
+    /// because the disks that the Mac sees don't always tell: a NAS can have links of its own to its other disks, and those
+    /// look like any other folder from here.
+    func canMove(fromStagingInto destination: URL) throws -> Bool {
+        let name = ".\(UUID().uuidString)-move-test"
+        let folder = stagingRootURL.appendingPathComponent(name, isDirectory: true)
+        let moved = destination.appendingPathComponent(name, isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        defer { for url in [folder, moved] { rmdir(url.path) } }
+        do {
+            try rename(folder, to: moved)
+            return true
+        } catch POSIXError.EXDEV {
+            return false
+        }
+    }
+
+    /// The disk that `folder`, which is in the vault, is on or would be created on, and the folder that tells: `folder` itself
+    /// or the closest one above it that exists. Nil if the vault isn't there.
+    func disk(of folder: URL) -> (id: dev_t, folder: URL)? {
+        var folder = folder
+        for _ in 0...PathHelpers.components(pathInVault(folder)).count {
+            if let status = try? fileStatus(folder.path, followLinks: true) { return (status.st_dev, folder) }
+            folder.deleteLastPathComponent()
+        }
+        return nil
+    }
+
+    private static func stagingRootURL(in destination: URL) -> URL {
+        destination.appendingPathComponent(".staging", isDirectory: true)
+    }
+
+    /// The folders like `.staging/` in other folders of the vault, relative to the vault: see `stagingDirectoryURL(for:into:)`.
+    /// Leaves out those that can't be found now, such as because they are on a disk that isn't connected, and links, because
+    /// the app doesn't create any there, and what they lead to may be needed.
+    private func otherStagingRoots() -> [String] {
+        var found = Set((try? fileStatus(stagingRootURL.path, followLinks: true)).map { [FileIdentity($0)] } ?? [])
+        let folders = [ollamaBlobsRootURL.lastPathComponent] + ((try? subfolders(of: archivesRootURL.lastPathComponent)) ?? [])
+        return folders.map { "\($0)/\(stagingRootURL.lastPathComponent)" }.filter { root in
+            guard let status = try? fileStatus(rootURL.appendingPathComponent(root).path, followLinks: false),
+                  status.st_mode & S_IFMT == S_IFDIR else { return false }
+            return found.insert(FileIdentity(status)).inserted // Two links above it can lead to the same folder.
+        }
+    }
+
+    /// The folders of transfers and deletions in `root`, a folder like `.staging/`, relative to the vault.
+    private func stagingFolders(in root: String) -> [StagingFolder] {
+        ((try? FileManager.default.contentsOfDirectory(
+            at: rootURL.appendingPathComponent(root, isDirectory: true), includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]
+        )) ?? []).filter(PathHelpers.isDirectory).map {
+            StagingFolder(path: "\(root)/\($0.lastPathComponent)", name: $0.lastPathComponent)
+        }
+    }
+
     public func writeManifestAtomically(_ manifest: ArchiveManifest) throws {
         let archiveDir = archiveDirectoryURL(for: manifest)
         try FileManager.default.createDirectory(at: archiveDir, withIntermediateDirectories: true)
@@ -773,35 +879,50 @@ public struct VaultStore: Sendable {
         return try files(named: deleted.ollamaBlobNames).subtracting(files(named: stillUsed)).map(ollamaBlobURL)
     }
 
-    /// Lists what interrupted transfers and deletions left in `.staging/`, and what deletions left in providers' folders.
+    /// Lists what interrupted transfers and deletions left in `.staging/`, and what they left in other folders instead, such as
+    /// on other disks. All folders of one transfer are one entry, because its checkpoints are about all of them.
     public func listStaleStagingEntries() -> [StaleStagingEntry] {
-        let names = (try? FileManager.default.contentsOfDirectory(
-            at: stagingRootURL, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]
-        ))?.map(\.lastPathComponent) ?? []
-        return (names.map(stagingFolder) + reachableHiddenStagingFolders()).compactMap { folder in
-            let url = url(of: folder)
-            guard PathHelpers.isDirectory(at: url) else { return nil }
+        // Deletions don't use the other folders like `.staging/`.
+        let elsewhere = otherStagingRoots().flatMap(stagingFolders).filter { !Self.isNameFromDeletion($0.name) }
+        let inStaging = stagingFolders(in: stagingRootURL.lastPathComponent)
+        let ownNames = Set(inStaging.map(\.name))
+        var entries = inStaging.map { folder in [folder] + elsewhere.filter { $0.name == folder.name } }
+        for (_, folders) in Dictionary(grouping: elsewhere.filter { !ownNames.contains($0.name) }, by: \.name).sorted(by: { $0.key < $1.key }) {
+            entries.append(folders)
+        }
+        entries += reachableHiddenStagingFolders().filter { PathHelpers.isDirectory(at: url(of: $0)) }.map { [$0] }
+        return entries.map { folders in
+            let urls = folders.map(url)
             return StaleStagingEntry(
-                jobId: folder.name,
-                folder: folder.path,
-                url: url,
-                sizeBytes: (try? PathHelpers.walkDirectory(rootURL: url))?.totalBytes ?? 0,
-                modifiedAt: (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate,
-                isDeletedArchive: isRestOfDeletedArchive(folder)
+                jobId: folders[0].name,
+                folders: folders.map(\.path),
+                url: urls[0],
+                sizeBytes: urls.reduce(0) { $0 + ((try? PathHelpers.walkDirectory(rootURL: $1))?.totalBytes ?? 0) },
+                modifiedAt: urls.compactMap {
+                    (try? $0.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+                }.max(),
+                isDeletedArchive: isRestOfDeletedArchive(folders[0])
             )
         }
     }
 
-    /// Deletes the folder of a transfer, or one that a deletion moved into `.staging/`.
+    /// Deletes all folders of a transfer that can be found now, or one that a deletion moved into `.staging/`.
     /// Throws, and deletes nothing, if the folder may hold an archive that is still needed: see `moveToStaging`.
     public func removeStagingEntry(jobId: String) throws {
         try remove(stagingFolder(named: jobId))
+        guard !Self.isNameFromDeletion(jobId) else { return }
+        for root in otherStagingRoots() { try remove(StagingFolder(path: "\(root)/\(jobId)", name: jobId)) }
     }
 
-    /// Deletes a folder that `listStaleStagingEntries` listed.
+    /// Deletes what `listStaleStagingEntries` listed.
     /// Throws, and deletes nothing, if the folder may hold an archive that is still needed: see `moveToStaging`.
     public func removeStagingEntry(_ entry: StaleStagingEntry) throws {
-        try remove(StagingFolder(path: entry.folder, name: entry.jobId))
+        // The folder above may have been replaced with a link since, and what that leads to may be needed.
+        let roots = [stagingRootURL.lastPathComponent] + otherStagingRoots()
+        for folder in entry.folders
+        where Self.isNameFromDeletion(entry.jobId) || roots.contains((folder as NSString).deletingLastPathComponent) {
+            try remove(StagingFolder(path: folder, name: entry.jobId))
+        }
     }
 
     private func remove(_ folder: StagingFolder) throws {

@@ -960,23 +960,95 @@ struct TransferEngineTests {
         #expect(fm.fileExists(atPath: restored))
     }
 
-    @Test("Deleting an Ollama archive fails if the share is not mounted, and works once it is back")
-    func deletingOllamaArchiveNeedsMountedShare() async throws {
+    private enum MissingShare: CaseIterable {
+        case folderIsGone, emptyFolderIsLeft, vaultIsBrokenLink
+
+        /// Makes `vault` look as if its share was disconnected, runs `action`, and connects it again.
+        func whileDisconnected(_ vault: VaultStore, in sandbox: SyntheticSandbox, _ action: () async throws -> Void) async throws {
+            let fm = FileManager.default
+            let share = sandbox.baseURL.appendingPathComponent("share"), unmounted = sandbox.baseURL.appendingPathComponent("unmounted")
+            try fm.moveItem(at: vault.rootURL, to: unmounted)
+            switch self {
+            case .folderIsGone: break
+            case .emptyFolderIsLeft: try fm.createDirectory(at: vault.rootURL, withIntermediateDirectories: false)
+            case .vaultIsBrokenLink: try fm.createSymbolicLink(at: vault.rootURL, withDestinationURL: share)
+            }
+            try await action()
+            switch self {
+            case .folderIsGone: break
+            case .emptyFolderIsLeft:
+                #expect(try fm.contentsOfDirectory(atPath: vault.rootURL.path).isEmpty)
+                try fm.removeItem(at: vault.rootURL)
+            case .vaultIsBrokenLink: return try fm.moveItem(at: unmounted, to: share)
+            }
+            try fm.moveItem(at: unmounted, to: vault.rootURL)
+        }
+    }
+
+    @Test("Deleting an Ollama archive fails if the share is not mounted, and works once it is back", arguments: MissingShare.allCases)
+    private func deletingOllamaArchiveNeedsMountedShare(missing: MissingShare) async throws {
         let archives = try await OllamaArchives(options: testOptions)
         defer { archives.sandbox.cleanup() }
-        let fm = FileManager.default
-        let unmounted = archives.sandbox.baseURL.appendingPathComponent("unmounted")
-        try fm.moveItem(at: archives.vault.rootURL, to: unmounted)
 
-        await #expect(throws: VaultStoreError.self) { try await archives.engine.deleteArchive(manifest: archives.deleted) }
-        #expect(try await archives.database.fetchManifests(of: archives.vault).count == 2)
+        try await missing.whileDisconnected(archives.vault, in: archives.sandbox) { () async throws in
+            await #expect(throws: VaultStoreError.self) { try await archives.engine.deleteArchive(manifest: archives.deleted) }
+            #expect(try await archives.database.fetchManifests(of: archives.vault).count == 2)
+        }
 
-        try fm.moveItem(at: unmounted, to: archives.vault.rootURL)
         try await archives.engine.deleteArchive(manifest: archives.deleted)
         #expect(!archives.exists(archives.unsharedBlob))
         #expect(archives.exists(archives.sharedBlob))
         try await archives.engine.deleteArchive(manifest: archives.kept)
         #expect(!archives.exists(archives.sharedBlob))
+    }
+
+    /// Archives a ComfyUI model, which keeps no files outside its archive's folder.
+    private func archiveComfyUIModel(in sandbox: SyntheticSandbox, with engine: TransferEngine) async throws -> ArchiveManifest {
+        try sandbox.createComfyUIFixtures()
+        let model = try #require(await ProviderRegistry().scanAll(env: sandbox.environment()).models.first { $0.providerId == .comfyUI })
+        return try await engine.archive(model: model, options: testOptions(home: sandbox.homeURL))
+    }
+
+    @Test("Deleting an archive that isn't from Ollama fails too if the share is not mounted, and works once it is back", arguments: MissingShare.allCases)
+    private func deletingArchiveNeedsMountedShare(missing: MissingShare) async throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        let vault = VaultStore(rootURL: sandbox.vaultURL)
+        let database = try CatalogDatabase(path: sandbox.dbURL.path)
+        let engine = TransferEngine(vault: vault, database: database)
+        let manifest = try await archiveComfyUIModel(in: sandbox, with: engine)
+
+        try await missing.whileDisconnected(vault, in: sandbox) { () async throws in
+            let error = await #expect(throws: VaultStoreError.self) { try await engine.deleteArchive(manifest: manifest) }
+            guard case .vaultNotMounted(vault.rootURL.path)? = error else {
+                Issue.record("Expected vaultNotMounted, got \(String(describing: error))")
+                return
+            }
+            #expect(try await database.fetchManifests(of: vault).map(\.archiveId) == [manifest.archiveId])
+            #expect(try await !database.fetchAuditLog().contains { $0.action == "delete_archive" })
+        }
+        #expect(try vault.loadAllManifests().map(\.archiveId) == [manifest.archiveId])
+
+        try await engine.deleteArchive(manifest: manifest)
+        #expect(!FileManager.default.fileExists(atPath: vault.archiveDirectoryURL(for: manifest).path))
+        #expect(try vault.loadAllManifests().isEmpty)
+        #expect(try await database.fetchManifests(of: vault).isEmpty)
+        #expect(try await database.fetchAuditLog().first { $0.action == "delete_archive" }?.status == "completed")
+    }
+
+    @Test("Deleting an archive that another computer already deleted takes it off this Mac's list")
+    func deletingArchiveThatIsAlreadyGone() async throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        let vault = VaultStore(rootURL: sandbox.vaultURL)
+        let database = try CatalogDatabase(path: sandbox.dbURL.path)
+        let engine = TransferEngine(vault: vault, database: database)
+        let manifest = try await archiveComfyUIModel(in: sandbox, with: engine)
+        try FileManager.default.removeItem(at: vault.archiveDirectoryURL(for: manifest))
+        try FileManager.default.removeItem(at: vault.indexFileURL(for: manifest.archiveId))
+
+        try await engine.deleteArchive(manifest: manifest)
+        #expect(try await database.fetchManifests(of: vault).isEmpty)
     }
 
     @Test("Deleting an Ollama archive finishes if the share disconnects once its folder is gone")

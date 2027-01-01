@@ -194,8 +194,9 @@ public actor TransferEngine {
             return map
         }()
 
-        // Compute transfer bytes (accounting for Ollama blobs already in NAS pool and resumed checkpoints)
-        var totalTransferBytes: Int64 = 0
+        // Compute transfer bytes (accounting for Ollama blobs already in NAS pool and resumed checkpoints), for each folder in
+        // the vault that gets new files, because they can be on different disks.
+        var transferBytes: [URL: Int64] = [:]
         var seenUploadOllamaBlobs = Set<String>()
         var plans: [[DryRunOperation]] = [] // Of each model.
 
@@ -220,11 +221,13 @@ public actor TransferEngine {
 
             let jobId = Self.resumeJobId(for: model)
             let checkpoints = (try? await database.fetchCheckpoints(jobId: jobId)) ?? [:]
-            let stagingDir = vault.stagingDirectoryURL(for: jobId)
-            let stagingPayloadDir = stagingDir.appendingPathComponent("payload", isDirectory: true)
-            let stagingOllamaDir = stagingDir.appendingPathComponent("ollama-blobs", isDirectory: true)
+            let archivesFolder = vault.archivesURL(for: model.providerId)
+            let stagingPayloadDir = vault.stagingDirectoryURL(for: jobId, into: archivesFolder)
+                .appendingPathComponent("payload", isDirectory: true)
 
             if model.providerId == .ollama {
+                let stagingOllamaDir = vault.stagingDirectoryURL(for: jobId, into: vault.ollamaBlobsRootURL)
+                    .appendingPathComponent("ollama-blobs", isDirectory: true)
                 for file in model.files {
                     if file.relativePath.hasPrefix("blobs/") {
                         let blobName = String(file.relativePath.dropFirst("blobs/".count))
@@ -250,7 +253,7 @@ public actor TransferEngine {
                                 note: "Already staged & verified from interrupted transfer"
                             ))
                         } else if seenUploadOllamaBlobs.insert(blobName).inserted {
-                            totalTransferBytes += file.sizeBytes
+                            transferBytes[vault.ollamaBlobsRootURL, default: 0] += file.sizeBytes
                             dryRun.append(DryRunOperation(
                                 verb: "COPY+VERIFY",
                                 source: file.absolutePath,
@@ -259,7 +262,7 @@ public actor TransferEngine {
                             ))
                         }
                     } else {
-                        totalTransferBytes += file.sizeBytes
+                        transferBytes[archivesFolder, default: 0] += file.sizeBytes
                         dryRun.append(DryRunOperation(
                             verb: "COPY+VERIFY",
                             source: file.absolutePath,
@@ -281,7 +284,7 @@ public actor TransferEngine {
                     }
                     modelRemainingBytes += file.sizeBytes
                 }
-                totalTransferBytes += modelRemainingBytes
+                transferBytes[archivesFolder, default: 0] += modelRemainingBytes
                 let resumedBytes = max(0, model.totalBytes - modelRemainingBytes)
                 let resumeNote = resumedBytes > 0 ? " (resuming: \(ByteFormatting.format(resumedBytes)) already staged)" : ""
                 dryRun.append(DryRunOperation(
@@ -336,21 +339,12 @@ public actor TransferEngine {
             ))
         }
 
-        let probePath = FileManager.default.fileExists(atPath: vault.rootURL.path)
-            ? vault.rootURL.path
-            : vault.rootURL.deletingLastPathComponent().path
-        let available = PathHelpers.availableCapacityBytes(at: probePath)
-        let buffer = max(options.nasSafetyBufferBytes, totalTransferBytes / 20)
-        var freeAfter: Int64?
-        if let avail = available {
-            freeAfter = avail - totalTransferBytes
-            if avail < totalTransferBytes + buffer {
-                warnings.append(SafetyWarning(
-                    severity: .blocking,
-                    title: "Insufficient space on network share",
-                    detail: "Need \(ByteFormatting.format(totalTransferBytes)) plus \(ByteFormatting.format(buffer)) safety buffer, but only \(ByteFormatting.format(avail)) is available."
-                ))
-            }
+        let (disks, diskWarnings) = disksForArchiving(transferBytes, options: options)
+        warnings += diskWarnings
+        // The one that will be closest to full is shown, of those that get files.
+        let receivingDisks = disks.filter { !$0.folders.isEmpty }
+        let tightestDisk = (receivingDisks.isEmpty ? disks : receivingDisks).min {
+            ($0.freeAfter ?? .max) - $0.buffer < ($1.freeAfter ?? .max) - $1.buffer
         }
 
         return PreFlightReport(
@@ -358,15 +352,87 @@ public actor TransferEngine {
             modelNames: selection.map(\.displayName),
             archiveOrder: archiveOrder.map { positions[$0] },
             leavesOutOverlappingModels: leavesOutOverlappingModels,
-            totalTransferBytes: totalTransferBytes,
+            totalTransferBytes: transferBytes.values.reduce(0, +),
             reclaimableLocalBytes: options.keepLocalCopyOnArchive ? 0 : batch.reclaimableBytes,
             sharedLocalBytesRetained: batch.remainingSharedBytes,
-            targetAvailableBytes: available,
-            targetFreeAfterBytes: freeAfter,
-            requiredSafetyBufferBytes: buffer,
+            targetAvailableBytes: tightestDisk?.available,
+            targetFreeAfterBytes: tightestDisk?.freeAfter,
+            requiredSafetyBufferBytes: tightestDisk?.buffer ?? 0,
+            targetFoldersOnOtherDisk: tightestDisk.map { $0.isVaultDisk ? [] : $0.folders } ?? [],
             warnings: warnings,
             dryRunOperations: dryRun
         )
+    }
+
+    /// A disk that archiving writes to.
+    private struct TargetDisk {
+        let isVaultDisk: Bool
+        /// The folders in the vault, as paths relative to it, that are on this disk and get files. Empty if the disk is only the
+        /// vault's own, which always gets the new entry in `index/`.
+        var folders: [String] = []
+        var transferBytes: Int64 = 0
+        let available: Int64?
+        var buffer: Int64 = 0
+
+        var freeAfter: Int64? { available.map { $0 - transferBytes } }
+    }
+
+    /// Enough for the new entries in `index/`.
+    private static let indexReserveBytes: Int64 = 10 * 1024 * 1024
+
+    /// The disks that `transferBytes`, the size of the new files in each folder of the vault, go to, with the vault's own disk
+    /// first, and what keeps the files from going there. A folder can be on another disk than the rest of the vault if it's a
+    /// link. Files are staged on the disk that they stay on, so nothing needs space on two disks.
+    private func disksForArchiving(
+        _ transferBytes: [URL: Int64], options: TransferOptions
+    ) -> (disks: [TargetDisk], warnings: [SafetyWarning]) {
+        var warnings: [SafetyWarning] = []
+        let vaultFolder = FileManager.default.fileExists(atPath: vault.rootURL.path)
+            ? vault.rootURL
+            : vault.rootURL.deletingLastPathComponent()
+        let vaultDisk = vault.disk(of: vault.rootURL)?.id
+        var ids = [vaultDisk]
+        var disks = [TargetDisk(isVaultDisk: true, available: PathHelpers.availableCapacityBytes(at: vaultFolder.path))]
+        for (folder, bytes) in transferBytes.sorted(by: { $0.key.path < $1.key.path }) {
+            if let broken = try? vault.brokenLink(onWayTo: folder) {
+                let link = MessageText.singleLine(broken.folder)
+                warnings.append(SafetyWarning(
+                    severity: .blocking,
+                    title: "\(link) is a broken link",
+                    detail: "New archives go to \(MessageText.singleLine(vault.pathInVault(folder))) in the vault, but \(link) is a link to \(MessageText.singleLine(broken.target)), which can't be found, such as because its disk isn't connected. Try again once the link works."
+                ))
+                continue
+            }
+            let disk = vault.disk(of: folder)
+            let index: Int
+            if let known = ids.firstIndex(of: disk?.id) {
+                index = known
+            } else {
+                index = disks.count
+                ids.append(disk?.id)
+                // The path of a link itself would give the space on the link's own disk.
+                let path = disk.map { PathHelpers.canonicalFolder($0.folder).path }
+                disks.append(TargetDisk(isVaultDisk: false, available: path.flatMap(PathHelpers.availableCapacityBytes)))
+            }
+            disks[index].folders.append(vault.pathInVault(folder))
+            disks[index].transferBytes += bytes
+        }
+
+        for index in disks.indices {
+            let disk = disks[index]
+            let buffer = disk.folders.isEmpty
+                ? min(options.nasSafetyBufferBytes, Self.indexReserveBytes)
+                : max(options.nasSafetyBufferBytes, disk.transferBytes / 20)
+            disks[index].buffer = buffer
+            guard let available = disk.available, available < disk.transferBytes + buffer else { continue }
+            let name = disk.folders.map(MessageText.singleLine).joined(separator: " and ")
+            warnings.append(SafetyWarning(
+                severity: .blocking,
+                title: "Insufficient space on \(disk.isVaultDisk ? "network share" : "the disk with \(name)")",
+                detail: "\(disk.isVaultDisk ? "" : "Some files go to another disk than the rest of the vault. ")Need \(ByteFormatting.format(disk.transferBytes)) plus \(ByteFormatting.format(buffer)) safety buffer\(disk.isVaultDisk ? "" : " there"), but only \(ByteFormatting.format(available)) is available."
+            ))
+        }
+        return (disks, warnings)
     }
 
     private static func incompleteFilesWarning(about model: LocalModel) -> SafetyWarning {
@@ -1076,10 +1142,19 @@ public actor TransferEngine {
                     underlying: "A transfer can't use this name, because it is for archives that are being deleted."
                 )
             }
-            // Prepare staging directory and prune any obsolete files left over from a prior interrupted attempt (F6, F15)
-            let stagingDir = vault.stagingDirectoryURL(for: jobId)
+            // Prepare staging directory and prune any obsolete files left over from a prior interrupted attempt (F6, F15).
+            // It's on the disk where the files will stay, so the commit only renames the copies that were checked.
+            func createStagingDirectory(into folder: URL) throws -> URL {
+                do {
+                    return try vault.createStagingDirectory(for: jobId, into: folder)
+                } catch {
+                    throw TransferError.ioFailure(path: folder.path, underlying: MessageText.message(of: error))
+                }
+            }
+            let stagingDir = try createStagingDirectory(into: vault.archivesURL(for: model.providerId))
             let stagingPayloadDir = stagingDir.appendingPathComponent("payload", isDirectory: true)
-            let stagingOllamaDir = stagingDir.appendingPathComponent("ollama-blobs", isDirectory: true)
+            let stagingOllamaDir = try (model.providerId == .ollama ? createStagingDirectory(into: vault.ollamaBlobsRootURL) : stagingDir)
+                .appendingPathComponent("ollama-blobs", isDirectory: true)
             try FileManager.default.createDirectory(at: stagingPayloadDir, withIntermediateDirectories: true)
             let expectedPayloadRelPaths = Set(model.files.filter { !(model.providerId == .ollama && $0.relativePath.hasPrefix("blobs/")) }.map(\.relativePath))
             Self.pruneStaleStagedFiles(in: stagingPayloadDir, keepingRelativePaths: expectedPayloadRelPaths)
@@ -1433,6 +1508,20 @@ public actor TransferEngine {
 
             try fm.createDirectory(at: finalArchiveDir, withIntermediateDirectories: true)
 
+            // Not `moveItem`: if a folder in the vault leads to another disk by now, that copies the files, and nothing would
+            // check those copies.
+            func moveVerified(_ staged: URL, to destination: URL) throws {
+                do {
+                    try vault.rename(staged, to: destination)
+                } catch {
+                    rmdir(finalArchiveDir.path) // Without a manifest, it would keep the app from reading every archive.
+                    throw TransferError.ioFailure(
+                        path: destination.path,
+                        underlying: "The verified files couldn't be moved there. Local copy was NOT touched. (\(MessageText.message(of: error)))"
+                    )
+                }
+            }
+
             // Move verified Ollama blobs into shared pool
             if model.providerId == .ollama {
                 for item in stagedFiles where item.isPooledOllamaBlob && !item.alreadyInPool {
@@ -1440,14 +1529,12 @@ public actor TransferEngine {
                     let poolDest = vault.ollamaBlobURL(for: blobName)
                     // What is there already is damaged or a link, or another computer just saved it. The copy was checked, and
                     // the name is the SHA-256 of the contents, so the copy is right for every archive that uses the file.
-                    try Self.place(item.stagedURL, at: poolDest)
+                    try moveVerified(item.stagedURL, to: poolDest)
                 }
             }
 
             // Move staged payload folder into final archive directory
-            if fm.fileExists(atPath: stagingPayloadDir.path) {
-                try fm.moveItem(at: stagingPayloadDir, to: finalPayloadDir)
-            }
+            try moveVerified(stagingPayloadDir, to: finalPayloadDir)
 
             let isSingleFile = !PathHelpers.isDirectory(at: URL(fileURLWithPath: model.fullPath))
             let manifest = ArchiveManifest(
@@ -2157,6 +2244,8 @@ public actor TransferEngine {
     /// If its folder is a link, only the link is deleted. The files in the folder that it leads to stay, or may still be there
     /// once a disk is connected again, so `onWarning` then gets a message for the user that says where, even if this throws
     /// later.
+    /// Throws `vaultNotMounted` if the vault isn't there, such as because its share was disconnected. The archive then stays in
+    /// the catalog.
     /// Throws `archivePartlyDeleted` if the archive is gone but some files of its folder couldn't be deleted. The next
     /// deletion, or the next time a model is archived, tries to delete those again.
     public func deleteArchive(
@@ -2194,6 +2283,11 @@ public actor TransferEngine {
 
         // Remove index entry first so refcount calculations reflect remaining archives
         let hasIndexEntry = fm.fileExists(atPath: indexFile.path)
+        // Without the share, nothing is found either. This is checked last, so that it also notices a share that was
+        // disconnected while looking.
+        guard moved != nil || hasIndexEntry || vault.isPresent else {
+            throw VaultStoreError.vaultNotMounted(vault.rootURL.path)
+        }
         if hasIndexEntry {
             do {
                 try fm.removeItem(at: indexFile)
@@ -2227,10 +2321,6 @@ public actor TransferEngine {
                     // Not `removeItem`: if this is a folder, that deletes everything in it.
                     unlink(blob.path)
                 }
-            } catch VaultStoreError.vaultNotMounted(let path)
-                where !hasIndexEntry && moved == nil && !fm.fileExists(atPath: vault.archivesRootURL.path) {
-                // The share wasn't there from the start, so nothing was deleted. Keep the archive in the catalog.
-                throw VaultStoreError.vaultNotMounted(path)
             } catch {
                 // The archive itself is already gone, so finish deleting it.
                 let note = "Its files in ollama-blobs/ were kept, because not every archive on the share can be read and one of them might need them. (\(MessageText.message(of: error)))"
@@ -2247,7 +2337,7 @@ public actor TransferEngine {
         if let leftover {
             throw TransferError.archivePartlyDeleted(
                 model: manifest.displayName,
-                stagingFolder: pathInVault(leftover.folder),
+                stagingFolder: vault.pathInVault(leftover.folder),
                 reason: leftover.reason
             )
         }
@@ -2418,14 +2508,9 @@ public actor TransferEngine {
             try await faultHook.beforeDeleteLink(at: hidden)
             guard unlink(hidden.path) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
         } catch {
-            return "\(intro). The link couldn't be deleted. (\(MessageText.message(of: error))) If it's still on the share, it is hidden as \(MessageText.singleLine(pathInVault(hidden))), and the app ignores it. \(whereFilesAre.ifLinkStays)"
+            return "\(intro). The link couldn't be deleted. (\(MessageText.message(of: error))) If it's still on the share, it is hidden as \(MessageText.singleLine(vault.pathInVault(hidden))), and the app ignores it. \(whereFilesAre.ifLinkStays)"
         }
         return "\(intro). Only the link was deleted, so \(whereFilesAre.ifLinkIsGone)"
-    }
-
-    /// The path of `url` in the vault, for messages.
-    private func pathInVault(_ url: URL) -> String {
-        PathHelpers.components(url.path).dropFirst(PathHelpers.components(vault.rootURL.path).count).joined(separator: "/")
     }
 
     /// Moves something that must not be deleted back to where `moveFolderAway` took it from.
@@ -2437,7 +2522,7 @@ public actor TransferEngine {
         } catch {
             throw TransferError.archiveNotMovedBack(
                 folder: manifest.archiveFolderRelativePath,
-                stagingFolder: pathInVault(staged),
+                stagingFolder: vault.pathInVault(staged),
                 detail: error.localizedDescription
             )
         }
