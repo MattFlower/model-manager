@@ -98,7 +98,7 @@ struct TransferQueueView: View {
                                 }
                                 Spacer()
                                 Button("Discard Temp Files", role: .destructive) {
-                                    state.cleanStaleStaging(jobId: entry.jobId)
+                                    state.cleanStaleStaging(entry)
                                 }
                                 .controlSize(.small)
                             }

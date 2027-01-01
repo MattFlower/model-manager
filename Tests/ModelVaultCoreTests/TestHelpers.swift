@@ -222,16 +222,24 @@ struct CaseSensitiveVolume {
     let url: URL
     private let folder: URL
 
+    /// An image of an empty volume. Creating one takes longer than everything else here, so this is done only once.
+    private static let emptyImage = Result {
+        let image = FileManager.default.temporaryDirectory.appendingPathComponent("ModelVaultTests-\(UUID().uuidString).dmg")
+        defer { try? FileManager.default.removeItem(at: image) }
+        try hdiutil(["create", "-size", "20m", "-fs", "Case-sensitive HFS+", "-layout", "NONE", "-volname", "ModelVaultTests", image.path])
+        return try Data(contentsOf: image)
+    }
+
     /// `mountPoint` is an empty folder, or nil to create one.
     init(at mountPoint: URL? = nil) throws {
         folder = FileManager.default.temporaryDirectory.appendingPathComponent("ModelVaultTests-\(UUID().uuidString)")
         url = mountPoint ?? folder.appendingPathComponent("volume")
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
-        let image = folder.appendingPathComponent("volume.dmg").path
+        let image = folder.appendingPathComponent("volume.dmg")
         do {
-            try Self.hdiutil(["create", "-size", "20m", "-fs", "Case-sensitive HFS+", "-layout", "NONE", "-volname", "ModelVaultTests", image])
-            try Self.hdiutil(["attach", image, "-nobrowse", "-noautoopen", "-mountpoint", url.path])
+            try Self.emptyImage.get().write(to: image)
+            try Self.hdiutil(["attach", image.path, "-nobrowse", "-noautoopen", "-mountpoint", url.path])
         } catch {
             try? FileManager.default.removeItem(at: folder)
             throw error
