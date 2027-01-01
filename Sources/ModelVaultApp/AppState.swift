@@ -402,6 +402,21 @@ public final class AppState {
         staleStagingEntries = []
     }
 
+    /// The folders and files in `scannedStrayFolders` that exist now.
+    private func existingStrayFolders() async -> Set<String> {
+        let folders = scannedStrayFolders
+        return await Task.detached(priority: .userInitiated) {
+            Set(folders.filter { FileManager.default.fileExists(atPath: $0) })
+        }.value
+    }
+
+    /// Stops scanning those of `folders` that are gone, for after the app removed local copies. A stray folder or restored file
+    /// can be a model itself, and scans would warn that it can't be found.
+    private func forgetRemovedStrayFolders(of folders: Set<String>) async {
+        let removed = folders.subtracting(await existingStrayFolders())
+        scannedStrayFolders.removeAll { removed.contains($0) }
+    }
+
     public func refreshAll(includeStrayScanIn: [String] = []) async {
         isScanning = true
         defer { isScanning = false }
@@ -631,6 +646,7 @@ public final class AppState {
 
         activeTransferTask?.cancel()
         activeTransferTask = Task {
+            let strayFolders = await existingStrayFolders()
             var succeeded = 0
             var failedMessages: [String] = []
             var warnings: [String] = []
@@ -680,6 +696,7 @@ public final class AppState {
             activeProgress = nil
             queuedModelNames = []
             transferringEntryIDs.removeAll()
+            await forgetRemovedStrayFolders(of: strayFolders)
             await refreshAll()
 
             let alertMessages = failedMessages + warnings
@@ -736,7 +753,9 @@ public final class AppState {
 
         Task {
             do {
+                let strayFolders = await existingStrayFolders()
                 let reclaimed = try await engine.freeLocalSpaceIfArchived(model: local, manifest: manifest, cleanupMode: mode)
+                await forgetRemovedStrayFolders(of: strayFolders)
                 await refreshAll()
                 bannerMessage = "Verified archive and freed \(ByteFormatting.format(reclaimed)) on Mac."
             } catch {

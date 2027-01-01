@@ -52,6 +52,7 @@ public struct OMLXProvider: ModelProvider {
 
 /// Shared scanner for directory-organized model stores (oMLX, MTPLX, LM Studio, custom folders).
 /// Supports both flat `<root>/<model>/` and `<root>/<org>/<model>/` layouts.
+/// Throws if the root can't be opened. Folders in it that can't be are added to `env.unopenedFolders`.
 func scanDirectoryPerModel(
     root: DiscoveredRoot,
     providerId: ProviderID,
@@ -64,13 +65,11 @@ func scanDirectoryPerModel(
     let rootURL = PathHelpers.listableFolder(URL(fileURLWithPath: root.path))
     var models: [LocalModel] = []
 
-    guard let topLevel = try? fm.contentsOfDirectory(
+    let topLevel = try fm.contentsOfDirectory(
         at: rootURL,
         includingPropertiesForKeys: [.isDirectoryKey, .isRegularFileKey],
         options: [.skipsHiddenFiles]
-    ) else {
-        return []
-    }
+    )
 
     let rootIdentity = (try? fileStatus(rootURL.path, followLinks: true)).map(FileIdentity.init)
     let initialAncestors: Set<FileIdentity> = rootIdentity.map { [$0] } ?? []
@@ -114,11 +113,17 @@ func scanDirectoryPerModel(
         let nextAncestors = folderIdentity.map { ancestors.union([$0]) } ?? ancestors
 
         // Check if this directory directly contains model files (config.json, *.safetensors, *.gguf, etc.)
-        let children = (try? fm.contentsOfDirectory(
-            at: listedURL,
-            includingPropertiesForKeys: [.isDirectoryKey, .isRegularFileKey],
-            options: [.skipsHiddenFiles]
-        )) ?? []
+        let children: [URL]
+        do {
+            children = try fm.contentsOfDirectory(
+                at: listedURL,
+                includingPropertiesForKeys: [.isDirectoryKey, .isRegularFileKey],
+                options: [.skipsHiddenFiles]
+            )
+        } catch {
+            env.unopenedFolders?.add(listedURL, error)
+            return
+        }
 
         let hasDirectModelFiles = children.contains { child in
             PathHelpers.regularFile(child) != nil && (
@@ -136,7 +141,7 @@ func scanDirectoryPerModel(
         }
 
         // Treat this directory as a single logical model ONLY if it actually contains weight or incomplete weight files
-        let walk = try PathHelpers.walkModelFolder(rootURL: listedURL)
+        let walk = try PathHelpers.walkModelFolder(rootURL: listedURL, onUnopened: env.unopenedFolders?.add)
         let containsModelWeights = walk.files.contains { file in
             let fileName = URL(fileURLWithPath: file.relativePath).lastPathComponent
             return isModelWeightOrIncompleteWeightFile(fileName)
