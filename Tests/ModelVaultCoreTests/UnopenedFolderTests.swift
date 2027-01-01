@@ -49,8 +49,7 @@ struct UnopenedFolderTests {
     func missingLocation(location: Location) async throws {
         let sandbox = try SyntheticSandbox()
         defer { sandbox.cleanup() }
-        let folders = location == .custom ? ["~/models", "~/models"] : ["~/models"]
-        let result = await scan(location, sandbox, folders: folders)
+        let result = await scan(location, sandbox, folders: ["~/models", "~/models"])
         #expect(result.warnings.map(\.title) == [location.title])
         #expect(result.warnings.first?.detail.contains("Nothing was found there.") == true)
     }
@@ -109,6 +108,60 @@ struct UnopenedFolderTests {
         let detail = try #require(result.warnings.first?.detail)
         #expect(detail.contains("locked5: ") && !detail.contains("locked6: "))
         #expect(detail.contains("There are 2 more."))
+    }
+
+    @Test("A link into a folder that can't be opened is named, but not a broken link", arguments: ["models", "models/org"])
+    func linkIntoLockedFolder(parent: String) async throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        try writeWeights("closed/linked/a.gguf", in: sandbox)
+        try writeWeights("models/good/a.gguf", in: sandbox)
+        let folder = sandbox.homeURL.appendingPathComponent(parent)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        for (name, target) in [("link", "closed/linked"), ("broken", "nowhere")] {
+            try FileManager.default.createSymbolicLink(
+                at: folder.appendingPathComponent(name), withDestinationURL: sandbox.homeURL.appendingPathComponent(target)
+            )
+        }
+        let result = try await withLocked(sandbox.homeURL.appendingPathComponent("closed")) { await scan(.custom, sandbox) }
+        #expect(result.models.map(\.displayName) == ["good"])
+        #expect(result.warnings.map(\.title) == ["Could not open a folder"])
+        #expect(result.warnings.first?.detail.contains("\(parent)/link: ") == true)
+    }
+
+    @Test("A folder that is gone gives no warning, whichever kind of error says so")
+    func goneFolder() {
+        let folders = UnopenedFolders()
+        let url = URL(fileURLWithPath: "/nowhere/download")
+        for error: any Error in [POSIXError(.ENOENT), CocoaError(.fileReadNoSuchFile), CocoaError(.fileNoSuchFile)] {
+            folders.add(url, error)
+        }
+        #expect(folders.takeWarning() == nil)
+        folders.add(url, POSIXError(.EACCES))
+        #expect(folders.takeWarning() != nil)
+    }
+
+    @Test("A folder that appears after it wasn't found isn't said to be something else")
+    func appearedFolder() throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        guard case .notFound = ScanLocationError(at: sandbox.homeURL.path) else {
+            Issue.record("Should be .notFound")
+            return
+        }
+    }
+
+    @Test("Only stray locations that are the removed model, or inside it, go with it")
+    func locationsRemovedWithModel() async throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        try writeWeights("a.gguf", in: sandbox)
+        try writeWeights("b.gguf", in: sandbox)
+        let link = sandbox.homeURL.appendingPathComponent("link.gguf")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: sandbox.homeURL.appendingPathComponent("a.gguf"))
+        let model = try #require(await scan(.stray, sandbox, folders: ["~/a.gguf"]).models.first)
+        let locations = ["~/a.gguf", sandbox.homeURL.path + "/a.gguf", link.path, "~/b.gguf", "~", "/Volumes/gone/models"]
+        #expect(StrayModelScanner.locations(locations, removedWith: model, env: sandbox.environment()) == Array(locations.prefix(3)))
     }
 
     @Test("A location that can be read gives no warning", arguments: Location.allCases)

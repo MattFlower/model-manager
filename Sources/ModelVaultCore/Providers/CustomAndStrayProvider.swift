@@ -106,6 +106,13 @@ public struct StrayModelScanner: Sendable {
         self.networkMounts = networkMounts
     }
 
+    /// Those of `locations` that go when the local copy of `model` is removed, because they are that copy or are inside it. Call
+    /// this before it is removed, because links can't be followed afterwards.
+    public static func locations(_ locations: [String], removedWith model: LocalModel, env: ProviderEnvironment) -> [String] {
+        let removed = canonicalComponents(model.fullPath)
+        return locations.filter { isFolder(removed, onTheWayTo: canonicalComponents(env.expand($0))) }
+    }
+
     /// Throws if there is nothing at `directory`, or if it can't be opened. Folders in it that can't be are added to
     /// `env.unopenedFolders`.
     public func scan(directory: String, env: ProviderEnvironment) async throws -> [LocalModel] {

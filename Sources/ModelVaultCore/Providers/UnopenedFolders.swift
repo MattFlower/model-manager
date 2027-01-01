@@ -15,13 +15,23 @@ final class UnopenedFolders: Sendable {
     /// Ignores a folder that is gone, because files and folders can come and go during a scan, such as in a download.
     func add(_ url: URL, _ error: any Error) {
         let code = (error as? CocoaError)?.code
-        guard code != .fileReadNoSuchFile, code != .fileNoSuchFile else { return }
+        guard code != .fileReadNoSuchFile, code != .fileNoSuchFile, (error as? POSIXError)?.code != .ENOENT else { return }
         // Locations can overlap, and can lead to one folder through different links.
         let key = Data(PathHelpers.canonicalFolder(url).path.utf8)
         state.withLock {
             guard $0.seen.insert(key).inserted else { return }
             $0.new.append((url.path, MessageText.message(of: error)))
         }
+    }
+
+    /// Adds `url` if it is a link that leads into a folder that can't be opened. It then looks like neither a file nor a
+    /// folder. Links that lead nowhere don't count.
+    func addIfUnreachable(_ url: URL) {
+        do {
+            _ = try fileStatus(url.path, followLinks: true)
+        } catch let error as POSIXError where [.EACCES, .EPERM].contains(error.code) {
+            add(url, error)
+        } catch {}
     }
 
     /// A warning about the folders added since the last call, or nil if there are none.
@@ -51,8 +61,9 @@ enum ScanLocationError: LocalizedError {
     /// For a location that `FileManager` doesn't find, or not as a folder.
     init(at path: String) {
         do {
-            _ = try fileStatus(path, followLinks: true)
-            self = .notAFolder
+            let info = try fileStatus(path, followLinks: true)
+            // A folder can have appeared since, such as on a disk that was just connected.
+            self = info.st_mode & S_IFMT == S_IFDIR ? .notFound : .notAFolder
         } catch let error as POSIXError where error.code != .ENOENT && error.code != .ENOTDIR {
             self = .notReachable(error)
         } catch {

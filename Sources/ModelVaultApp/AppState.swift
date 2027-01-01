@@ -402,19 +402,13 @@ public final class AppState {
         staleStagingEntries = []
     }
 
-    /// The folders and files in `scannedStrayFolders` that exist now.
-    private func existingStrayFolders() async -> Set<String> {
+    /// Those of `scannedStrayFolders` that go when the app removes the local copy of `model`. A stray folder or restored file
+    /// can be a model itself, and scans would warn that it can't be found if it stayed in the list.
+    private func strayFolders(removedWith model: LocalModel) async -> [String] {
         let folders = scannedStrayFolders
         return await Task.detached(priority: .userInitiated) {
-            Set(folders.filter { FileManager.default.fileExists(atPath: $0) })
+            StrayModelScanner.locations(folders, removedWith: model, env: ProviderEnvironment())
         }.value
-    }
-
-    /// Stops scanning those of `folders` that are gone, for after the app removed local copies. A stray folder or restored file
-    /// can be a model itself, and scans would warn that it can't be found.
-    private func forgetRemovedStrayFolders(of folders: Set<String>) async {
-        let removed = folders.subtracting(await existingStrayFolders())
-        scannedStrayFolders.removeAll { removed.contains($0) }
     }
 
     public func refreshAll(includeStrayScanIn: [String] = []) async {
@@ -646,7 +640,6 @@ public final class AppState {
 
         activeTransferTask?.cancel()
         activeTransferTask = Task {
-            let strayFolders = await existingStrayFolders()
             var succeeded = 0
             var failedMessages: [String] = []
             var warnings: [String] = []
@@ -659,6 +652,7 @@ public final class AppState {
                     switch request.direction {
                     case .archive:
                         guard let local = entry.local else { continue }
+                        let removedFolders = options.keepLocalCopyOnArchive ? [] : await strayFolders(removedWith: local)
                         let resumeId = TransferEngine.resumeJobId(for: local)
                         _ = try await engine.archive(model: local, options: options, jobId: resumeId, onProgress: { progress in
                             Task { @MainActor in
@@ -667,6 +661,7 @@ public final class AppState {
                         }, onWarning: { @MainActor warning in
                             warnings.append(warning)
                         })
+                        scannedStrayFolders.removeAll { removedFolders.contains($0) }
                         succeeded += 1
                     case .restore:
                         guard let manifest = entry.archive else { continue }
@@ -696,7 +691,6 @@ public final class AppState {
             activeProgress = nil
             queuedModelNames = []
             transferringEntryIDs.removeAll()
-            await forgetRemovedStrayFolders(of: strayFolders)
             await refreshAll()
 
             let alertMessages = failedMessages + warnings
@@ -753,9 +747,9 @@ public final class AppState {
 
         Task {
             do {
-                let strayFolders = await existingStrayFolders()
+                let removedFolders = await strayFolders(removedWith: local)
                 let reclaimed = try await engine.freeLocalSpaceIfArchived(model: local, manifest: manifest, cleanupMode: mode)
-                await forgetRemovedStrayFolders(of: strayFolders)
+                scannedStrayFolders.removeAll { removedFolders.contains($0) }
                 await refreshAll()
                 bannerMessage = "Verified archive and freed \(ByteFormatting.format(reclaimed)) on Mac."
             } catch {

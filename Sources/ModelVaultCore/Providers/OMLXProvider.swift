@@ -125,6 +125,7 @@ func scanDirectoryPerModel(
             return
         }
 
+        for child in children { env.unopenedFolders?.addIfUnreachable(child) }
         let hasDirectModelFiles = children.contains { child in
             PathHelpers.regularFile(child) != nil && (
                 isModelWeightFile(child.lastPathComponent) || child.lastPathComponent == "config.json"
@@ -186,6 +187,7 @@ func scanDirectoryPerModel(
     }
 
     for item in topLevel {
+        env.unopenedFolders?.addIfUnreachable(item)
         try collectFolder(item, relativePath: item.lastPathComponent, depth: 1, ancestors: initialAncestors)
     }
 
