@@ -21,6 +21,16 @@ public struct VaultMetadata: Codable, Sendable, Equatable {
 }
 
 public struct StaleStagingEntry: Sendable, Identifiable, Hashable {
+    public enum Kind: Sendable, Hashable {
+        case unfinishedTransfer
+        /// What a deletion left of an archive that isn't needed any more.
+        case restOfDeletedArchive
+        /// What an interrupted deletion moved, if it may hold an archive that is still needed. `removeStagingEntry` refuses to
+        /// delete it. `archiveFolder` is where the archive belongs, relative to the vault, or nil if its manifest doesn't tell.
+        /// `problem` is the message about why the app can't tell whether an archive that is needed is there, or nil if it can.
+        case archiveToKeep(archiveFolder: String?, problem: String?)
+    }
+
     public var id: String { folder }
     /// For a folder that a deletion moved, the name it was given.
     public let jobId: String
@@ -33,8 +43,31 @@ public struct StaleStagingEntry: Sendable, Identifiable, Hashable {
     public let url: URL
     public let sizeBytes: Int64
     public let modifiedAt: Date?
-    /// Whether this is what a deletion left of an archive that isn't needed any more, rather than an unfinished transfer.
-    public let isDeletedArchive: Bool
+    public let kind: Kind
+
+    public var canBeDiscarded: Bool {
+        if case .archiveToKeep = kind { false } else { true }
+    }
+
+    /// What Transfers shows above `note`.
+    public var heading: String {
+        switch kind {
+        case .unfinishedTransfer: "Job \(shortId)"
+        case .restOfDeletedArchive: "Rest of deleted archive \(shortId)"
+        case .archiveToKeep(_, problem: nil): "Archive to move back"
+        case .archiveToKeep: "Archive that may still be needed"
+        }
+    }
+
+    /// Why this can't be discarded and what to do instead, or nil if it can. Names and paths in it are escaped.
+    public var note: String? {
+        guard case .archiveToKeep(let archiveFolder, let problem) = kind else { return nil }
+        let note = "\(MessageText.singleLine(folder)) may hold an archive that is still needed. "
+            + VaultStoreError.howToMoveBack(to: archiveFolder)
+        return problem.map { "\(note) The app can't tell whether it's needed: \($0)" } ?? note
+    }
+
+    private var shortId: String { "\(MessageText.singleLine(jobId, maxScalars: 8))…" }
 }
 
 public struct CorruptManifestEntry: Sendable, Equatable {
@@ -96,11 +129,16 @@ public enum VaultStoreError: Error, LocalizedError {
         case .vaultReplaced(let path): return "Another network share was mounted at \(MessageText.singleLine(path)) while it was being read. Scan again to list its archives."
         case .invalidManifest(let msg): return "Invalid archive manifest: \(MessageText.singleLine(msg))"
         case .stagingFolderHoldsArchive(let folder, let archiveFolder):
-            let destination = archiveFolder.map(MessageText.singleLine) ?? "its folder in archives"
-            return "\(MessageText.singleLine(folder)) was NOT deleted, because it may hold an archive that is still needed. It was moved there while an archive was being deleted. To use it again, move it to \(destination) on the share."
+            return "\(MessageText.singleLine(folder)) was NOT deleted, because it may hold an archive that is still needed. \(Self.howToMoveBack(to: archiveFolder))"
         case .stagingFolderNotFound(let folder):
             return "\(MessageText.singleLine(folder)) was NOT deleted, because it can't be found. The disk that it's on may be disconnected. Try again once it's connected."
         }
+    }
+
+    /// What to do with an archive that an interrupted deletion moved. `archiveFolder` is where it belongs, if that is known.
+    fileprivate static func howToMoveBack(to archiveFolder: String?) -> String {
+        let destination = archiveFolder.map(MessageText.singleLine) ?? "its folder in archives"
+        return "It was moved there while an archive was being deleted. To use it again, move it to \(destination) on the share."
     }
 }
 
@@ -493,15 +531,31 @@ public struct VaultStore: Sendable {
     /// Reads the manifest in `folder` to tell whether it holds the archive with the ID `archiveId`. Throws if the manifest
     /// can't be opened, such as because of its permissions, because it may be intact and belong to a different archive.
     func contents(of folder: URL, expecting archiveId: String) throws -> ArchiveFolderContents {
-        // Only the ID, because a newer version of the app may have written other fields in a way this one can't read.
-        struct Identity: Decodable { let archiveId: String }
-        let url = folder.appendingPathComponent(Self.archiveManifestFileName)
         do {
-            let found = try JSONDecoder().decode(Identity.self, from: Data(contentsOf: url)).archiveId
-            return found == archiveId ? .expectedArchive : .anotherArchive
+            let manifest = try Data(contentsOf: folder.appendingPathComponent(Self.archiveManifestFileName))
+            return try Self.archiveId(inManifest: manifest) == archiveId ? .expectedArchive : .anotherArchive
         } catch CocoaError.fileReadNoSuchFile, is DecodingError {
             return .unknown
         }
+    }
+
+    private static func archiveId(inManifest manifest: Data) throws -> String {
+        // Only the ID, because a newer version of the app may have written other fields in a way this one can't read.
+        struct Identity: Decodable { let archiveId: String }
+        return try JSONDecoder().decode(Identity.self, from: manifest).archiveId
+    }
+
+    /// Where the archive with this manifest belongs, relative to the vault. Nil if the manifest doesn't tell, or names a place
+    /// that isn't in `archives/`, because the app wouldn't find the archive there. A path with `..` may not be, because of links,
+    /// and the app never writes one.
+    private func archiveFolder(inManifest manifest: Data) -> String? {
+        // Only this field, for the same reason as in `archiveId(inManifest:)`.
+        struct Location: Decodable { let archiveFolderRelativePath: String }
+        guard let folder = (try? JSONDecoder().decode(Location.self, from: manifest))?.archiveFolderRelativePath else { return nil }
+        let parts = PathHelpers.components(folder).filter { $0 != "." }, archives = archivesRootURL.lastPathComponent
+        guard parts.count > 1, !parts.contains("..") else { return nil }
+        let isInArchives = parts[0] == archives || ignoresCase && Self.ignoringCase(String(parts[0])) == archives
+        return isInArchives ? folder : nil
     }
 
     /// Moves the folder of an archive that is being deleted to a unique name in `.staging/`, where no other computer
@@ -622,17 +676,33 @@ public struct VaultStore: Sendable {
 
     private func url(of folder: StagingFolder) -> URL { rootURL.appendingPathComponent(folder.path, isDirectory: true) }
 
-    /// Whether a folder is what a deletion left of an archive that isn't needed any more.
-    private func isRestOfDeletedArchive(_ folder: StagingFolder) -> Bool {
-        Self.isMarkedAsDeleted(folder.name)
-            || (Self.deletedArchiveId(inStagingFolderName: folder.name) != nil && (try? mustKeep(folder)) == false)
+    /// Keeps the same folders as `mustKeep`, and those for which that throws.
+    private func kind(of folder: StagingFolder) -> StaleStagingEntry.Kind {
+        if Self.isMarkedAsDeleted(folder.name) { return .restOfDeletedArchive }
+        guard let deletedId = Self.deletedArchiveId(inStagingFolderName: folder.name) else { return .unfinishedTransfer }
+        let url = manifestURL(in: folder)
+        var manifest: Data?, problem: (any Error)?
+        do {
+            let data = try Data(contentsOf: url) // Only once, so that everything here is about the same archive.
+            manifest = data
+            guard try Self.archiveId(inManifest: data) != deletedId || isListed(deletedId) else { return .restOfDeletedArchive }
+        } catch let error as DecodingError { // Doesn't say which file it's about.
+            problem = VaultStoreError.invalidManifest("\(pathInVault(url)): \(error.localizedDescription)")
+        } catch {
+            problem = error
+        }
+        return .archiveToKeep(
+            archiveFolder: manifest.flatMap(archiveFolder(inManifest:)), problem: problem.map(MessageText.message(of:))
+        )
     }
+
+    private func manifestURL(in folder: StagingFolder) -> URL { url(of: folder).appendingPathComponent(Self.archiveManifestFileName) }
 
     /// Tries again to delete what deletions left before, on this or another computer. What still can't be deleted stays where
     /// it is, and `listStaleStagingEntries` lists it.
     func retryUnfinishedDeletions() {
         let names = (try? FileManager.default.contentsOfDirectory(atPath: stagingRootURL.path)) ?? []
-        for staged in names.map(stagingFolder) + reachableHiddenStagingFolders() where isRestOfDeletedArchive(staged) {
+        for staged in names.map(stagingFolder) + reachableHiddenStagingFolders() where kind(of: staged) == .restOfDeletedArchive {
             var folder = url(of: staged)
             if !Self.isMarkedAsDeleted(staged.name) {
                 guard let marked = try? markAsDeleted(folder) else { continue }
@@ -926,7 +996,7 @@ public struct VaultStore: Sendable {
                 modifiedAt: urls.compactMap {
                     (try? $0.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
                 }.max(),
-                isDeletedArchive: isRestOfDeletedArchive(folders[0])
+                kind: kind(of: folders[0])
             )
         }
     }
@@ -973,10 +1043,8 @@ public struct VaultStore: Sendable {
     private func remove(_ folder: StagingFolder) throws {
         var url = url(of: folder)
         if try mustKeep(folder) {
-            let manifest = try? readManifest(at: url.appendingPathComponent(Self.archiveManifestFileName))
-            throw VaultStoreError.stagingFolderHoldsArchive(
-                folder: folder.path, archiveFolder: manifest?.archiveFolderRelativePath
-            )
+            let place = (try? Data(contentsOf: manifestURL(in: folder))).flatMap(archiveFolder(inManifest:))
+            throw VaultStoreError.stagingFolderHoldsArchive(folder: folder.path, archiveFolder: place)
         }
         if Self.deletedArchiveId(inStagingFolderName: folder.name) != nil {
             // Rename before removing so that if removal stops after deleting the manifest, the rest can still be deleted.
