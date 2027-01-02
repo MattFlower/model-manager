@@ -679,18 +679,23 @@ public actor TransferEngine {
                     detail: "It holds only links to \(unarchived.count) file(s). Those are still on this Mac, so the restored model will work.\(advice)"
                 ))
             }
-            let unarchivedLocalPaths = (try? Self.localPathsLost(byReplacing: resolvedDestURL, with: manifest)) ?? []
+            let (unarchivedLocalPaths, secondNames) = (try? Self.localPathsLost(byReplacing: resolvedDestURL, with: manifest)) ?? ([], [])
             if !unarchivedLocalPaths.isEmpty {
                 let item = Self.unarchivableItem(
                     at: resolvedDestURL.path, providerId: manifest.providerId, displayName: manifest.displayName
                 )
-                let advice = item.map { "The model can't be archived again as it is. \($0.problem)" }
-                    ?? "Archiving the model again would save them on the share, but replaces this archive, along with any files that only it has."
                 let examples = unarchivedLocalPaths.prefix(3).map(MessageText.singleLine).joined(separator: ", ")
+                var problem = "aren't in the archive, such as \(examples)"
+                var advice = item.map { "The model can't be archived again as it is. \($0.problem)" }
+                    ?? "Archiving the model again would save them on the share, but replaces this archive, along with any files that only it has."
+                if let name = secondNames.first.map(MessageText.singleLine) {
+                    problem = "restoring wouldn't bring back, such as one of the two named \(name)"
+                    advice = "Those two names differ only in how an accent is encoded. An archive can have only one of them, so the model can't be archived again with both."
+                }
                 warnings.append(SafetyWarning(
                     severity: .blocking,
                     title: "Restoring \(name) would delete local files that its archive lacks",
-                    detail: "The local copy has \(unarchivedLocalPaths.count) file(s) or link(s) that aren't in the archive, such as \(examples). To restore this archive and keep them, first move the local copy somewhere else. \(advice)"
+                    detail: "The local copy has \(unarchivedLocalPaths.count) file(s) or link(s) that \(problem). To restore this archive and keep them, first move the local copy somewhere else. \(advice)"
                 ))
             }
             let isFileInPlaceOfFolder = Self.isFileInPlaceOfFolder(at: resolvedDestURL, for: manifest)
@@ -1005,8 +1010,13 @@ public actor TransferEngine {
     /// it, because the archive has nothing at their paths. Older versions left out files in packages such as `.mlpackage`.
     /// Leaves out empty files and unfinished downloads, so that a damaged copy can be replaced. An Ollama model isn't a folder,
     /// and restoring one keeps files that the archive lacks.
-    private static func localPathsLost(byReplacing url: URL, with archive: ArchiveManifest) throws -> [String] {
-        guard archive.providerId != .ollama, PathHelpers.isDirectory(at: url) else { return [] }
+    ///
+    /// Two hard links whose names differ only in how an accent is encoded have the same path here. Restoring brings back only one
+    /// of them, whatever the archive has, so the other is in `secondNames` too.
+    private static func localPathsLost(
+        byReplacing url: URL, with archive: ArchiveManifest
+    ) throws -> (all: [String], secondNames: [String]) {
+        guard archive.providerId != .ollama, PathHelpers.isDirectory(at: url) else { return ([], []) }
         var unrecordedLinks: [String] = []
         let walk = try PathHelpers.walkDirectory(rootURL: url, onUnrecordedLink: { unrecordedLinks.append($0) })
         let linkPaths = walk.symlinks.map(\.linkPath) + unrecordedLinks
@@ -1021,23 +1031,26 @@ public actor TransferEngine {
             .map { PathHelpers.components($0).filter { $0 != "." }.joined(separator: "/") }
         // Compared by their bytes, because some file systems, unlike a Mac's own, tell two encodings of an accent apart.
         let archivedBytes = Set(archivedPaths.map { Array($0.utf8) })
-        let unarchived = (files + links).filter { !archivedBytes.contains(Array($0.utf8)) }
-            .filter { path in
-                // Safari's unfinished downloads are folders. A folder such as `experiments.tmp` can hold finished files.
-                let names = PathHelpers.components(path).map { $0.lowercased() }
-                return !PathHelpers.isIncompleteFile(name: names.last ?? "") && !names.dropLast().contains { $0.hasSuffix(".download") }
-            }
-        guard !unarchived.isEmpty else { return [] }
+        let localPaths = (files + links).filter { path in
+            // Safari's unfinished downloads are folders. A folder such as `experiments.tmp` can hold finished files.
+            let names = PathHelpers.components(path).map { $0.lowercased() }
+            return !PathHelpers.isIncompleteFile(name: names.last ?? "") && !names.dropLast().contains { $0.hasSuffix(".download") }
+        }
+        var firstNames: Set<[UInt8]> = []
+        let secondNames = localPaths.filter { !firstNames.insert(Array($0.utf8)).inserted }.sorted()
+        let unarchived = firstNames.subtracting(archivedBytes).map { String(decoding: $0, as: UTF8.self) }
+        guard !unarchived.isEmpty else { return (secondNames, secondNames) }
         // An archived path that differs only in case or in how it encodes an accent is the same file if the volume ignores that.
         // If the folder lists both paths, they are two names, even if those are hard links to one file.
         let listedBytes = Set((walk.files.map(\.relativePath) + linkPaths).map { Array($0.utf8) })
         let volume = try? url.resourceValues(forKeys: [.volumeSupportsCaseSensitiveNamesKey])
         let comparable = volume?.volumeSupportsCaseSensitiveNames == true ? { $0 } : VaultStore.ignoringCase
         let spellings = Dictionary(grouping: archivedPaths.filter { !listedBytes.contains(Array($0.utf8)) }, by: comparable)
-        return unarchived.filter { path in
+        let lost = unarchived.filter { path in
             itemIdentities(of: spellings[comparable(path)] ?? [], in: url)
                 .isDisjoint(with: itemIdentities(of: [path], in: url))
-        }.sorted()
+        }
+        return ((lost + secondNames).sorted(), secondNames)
     }
 
     /// Whether there is a file at `url`, where the folder of the model in `archive` goes. It isn't the model's, so restoring
@@ -2057,7 +2070,7 @@ public actor TransferEngine {
                         ).first {
                             throw TransferError.linkedFileMissing(model: manifest.displayName, path: missing)
                         }
-                        let added = try Self.localPathsLost(byReplacing: resolvedDestURL, with: manifest)
+                        let added = try Self.localPathsLost(byReplacing: resolvedDestURL, with: manifest).all
                         guard added.isEmpty else {
                             throw TransferError.localContentChanged(
                                 model: manifest.displayName, detail: "new local file(s): \(added.prefix(3).joined(separator: ", "))"
@@ -2979,17 +2992,19 @@ public actor TransferEngine {
             }
         }
 
-        let expectedByPath = Dictionary(uniqueKeysWithValues: expectedFiles.map { ($0.relativePath, $0) })
+        // Older versions listed two hard links whose names differ only in how an accent is encoded as one path, twice.
+        let expectedByPath = Dictionary(grouping: expectedFiles, by: \.relativePath)
         for liveFile in liveWalk.files {
             guard let expected = expectedByPath[liveFile.relativePath] else {
                 throw TransferError.localContentChanged(model: model.displayName, detail: "unexpected local file \(liveFile.relativePath)")
             }
-            if liveFile.sizeBytes != expected.sizeBytes {
+            if expected.contains(where: { $0.sizeBytes != liveFile.sizeBytes }) {
                 throw TransferError.localContentChanged(model: model.displayName, detail: "\(liveFile.relativePath) size changed on disk")
             }
-            if let expectedSHA = expected.sha256, let abs = liveFile.absolutePath {
+            let expectedHashes = Set(expected.compactMap(\.sha256))
+            if !expectedHashes.isEmpty, let abs = liveFile.absolutePath {
                 let liveHash = try await FileHasher.hashFile(at: URL(fileURLWithPath: abs), bypassCache: false)
-                if liveHash.sha256 != expectedSHA {
+                if expectedHashes != [liveHash.sha256] {
                     throw TransferError.localContentChanged(model: model.displayName, detail: "\(liveFile.relativePath) contents changed on disk")
                 }
             }

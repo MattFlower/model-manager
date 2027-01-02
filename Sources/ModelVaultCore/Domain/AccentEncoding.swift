@@ -2,7 +2,8 @@ import Foundation
 
 /// A path can have an accent as part of its letter (`é` as one character) or after it (`e` and an accent). `==` on strings
 /// ignores the difference, and so do a Mac's own disks, but some network shares can hold two items whose paths differ only in
-/// that. These functions ask the disk. `place` is there for tests, because no volume that macOS can create holds both.
+/// that. These functions ask the disk. `place` is there for tests, because no volume that macOS can create holds both, except
+/// for letters that are newer than its file system.
 extension PathHelpers {
     static func place(ofItemAt path: String) -> PlaceIdentity? { try? PlaceIdentity(path) }
 

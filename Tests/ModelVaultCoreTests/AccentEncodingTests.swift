@@ -2,8 +2,9 @@ import Foundation
 import Testing
 @testable import ModelVaultCore
 
-/// No volume that macOS can create holds two items whose names differ only in how an accent is encoded, but a network share can.
-/// These tests stand in for one with `place`, or with models that are marked as being on one.
+/// A network share can hold two items whose names differ only in how an accent is encoded, but no volume that macOS can create
+/// holds both for a letter like `é`. Most of these tests stand in for a share with `place`, or with models that are marked as
+/// being on one. The others use a letter that is newer than HFS+, which takes its two encodings for two names.
 @Suite("Models whose paths differ only in how an accent is encoded")
 struct AccentEncodingTests {
     private static let composed = "caf\u{e9}"
@@ -687,5 +688,143 @@ struct AccentEncodingTests {
         #expect(preflight.warnings.map(\.title) == ["Archive already exists for \(restored[0].displayName)"])
         let newArchive = try await engine.archive(model: restored[0], options: options)
         #expect(try vault.loadAllManifests().map(\.archiveId) == [newArchive.archiveId])
+    }
+
+    /// A folder with one model, `models/M`, and a vault for it.
+    private struct Setup {
+        static let newerComposed = "\u{11938}"
+        static let newerDecomposed = "\u{11935}\u{11930}"
+
+        let sandbox: SyntheticSandbox
+        let volume: CaseSensitiveVolume?
+        let folder: String
+        let engine: TransferEngine
+        let options: TransferOptions
+        var model: String { folder + "/models/M" }
+
+        init(onOwnDisk: Bool = false) throws {
+            sandbox = try SyntheticSandbox()
+            volume = onOwnDisk ? nil : try CaseSensitiveVolume()
+            folder = volume?.url.path ?? sandbox.homeURL.path
+            engine = TransferEngine(vault: VaultStore(rootURL: sandbox.vaultURL), database: try CatalogDatabase(path: sandbox.dbURL.path))
+            options = TransferOptions(
+                nasSafetyBufferBytes: 1024, localRestoreSafetyBufferBytes: 1024, restoreHomeDirectory: sandbox.homeURL.path,
+                keepLocalCopyOnArchive: true
+            )
+            try FileManager.default.createDirectory(atPath: model, withIntermediateDirectories: true)
+            try write(1, to: "models/M/weights.gguf")
+        }
+
+        func cleanup() {
+            volume?.cleanup()
+            sandbox.cleanup()
+        }
+
+        /// Not with `FileManager`, which would put the accent after the letter. The same goes for the links.
+        func write(_ byte: UInt8, to path: String) throws {
+            let file = open("\(folder)/\(path)", O_CREAT | O_TRUNC | O_WRONLY, 0o644)
+            try #require(file >= 0)
+            defer { close(file) }
+            try #require(Darwin.write(file, [UInt8](repeating: byte, count: 4096), 4096) == 4096)
+        }
+
+        func setLink(to target: String) throws {
+            unlink(model + "/current")
+            try #require(symlink(target, model + "/current") == 0)
+        }
+
+        func scan() async throws -> LocalModel {
+            let models = await ProviderRegistry(providers: []).scanAll(customFolders: [folder + "/models"]).models
+            try #require(models.count == 1)
+            return models[0]
+        }
+
+        func exists(_ path: String) -> Bool { (try? fileStatus(path, followLinks: false)) != nil }
+    }
+
+    @Test("Restoring is blocked if the local copy has a second hard link whose name differs only in how an accent is encoded")
+    func secondHardLink() async throws {
+        let setup = try Setup()
+        defer { setup.cleanup() }
+        let (first, second) = ("\(setup.model)/\(Setup.newerDecomposed).gguf", "\(setup.model)/\(Setup.newerComposed).gguf")
+        try setup.write(2, to: "models/M/\(Setup.newerDecomposed).gguf")
+        let archive = try await setup.engine.archive(model: try await setup.scan(), options: setup.options)
+        try #require(link(first, second) == 0)
+
+        let blocking = await setup.engine.preflightRestore(manifests: [archive], options: setup.options).blockingWarnings
+        #expect(blocking.map(\.title) == ["Restoring M would delete local files that its archive lacks"])
+        #expect(blocking.first?.detail.hasPrefix(
+            "The local copy has 1 file(s) or link(s) that restoring wouldn't bring back, such as one of the two named \(Setup.newerDecomposed).gguf. "
+        ) == true)
+        #expect(blocking.first?.detail.contains("can't be archived again with both") == true)
+        await #expect(throws: TransferError.self) { try await setup.engine.restore(manifest: archive, options: setup.options) }
+        #expect(setup.exists(first) && setup.exists(second))
+
+        // Neither name is in the archive.
+        let other = archive.replacingFiles(archive.files.filter { $0.relativePath == "weights.gguf" })
+        let both = await setup.engine.preflightRestore(manifests: [other], options: setup.options).blockingWarnings
+        #expect(both.first?.detail.hasPrefix("The local copy has 2 file(s) or link(s) that restoring wouldn't bring back, ") == true)
+
+        unlink(second)
+        #expect(await setup.engine.preflightRestore(manifests: [archive], options: setup.options).blockingWarnings.isEmpty)
+        _ = try await setup.engine.restore(manifest: archive, options: setup.options)
+        #expect(setup.exists(first))
+    }
+
+    @Test("A model isn't freed if one of its links now leads to a name that differs only in how an accent is encoded")
+    func changedLinkTarget() async throws {
+        let setup = try Setup()
+        defer { setup.cleanup() }
+        let (target, other) = ("../../\(Setup.newerComposed)", "../../\(Setup.newerDecomposed)")
+        try setup.write(3, to: Setup.newerComposed)
+        try setup.write(4, to: Setup.newerDecomposed)
+        try setup.setLink(to: target)
+        let archive = try await setup.engine.archive(model: try await setup.scan(), options: setup.options)
+        func free() async throws { _ = try await setup.engine.freeLocalSpaceIfArchived(model: try await setup.scan(), manifest: archive) }
+
+        try setup.setLink(to: other)
+        await #expect(throws: TransferError.self) { try await free() }
+        #expect(setup.exists(setup.model))
+
+        try setup.setLink(to: target)
+        try await free()
+        #expect(!setup.exists(setup.model))
+    }
+
+    @Test("A model can be freed with an archive that lists a file twice, as older versions saved two such hard links")
+    func fileListedTwice() async throws {
+        let setup = try Setup(onOwnDisk: true)
+        defer { setup.cleanup() }
+        let archive = try await setup.engine.archive(model: try await setup.scan(), options: setup.options)
+        let file = try #require(archive.files.first)
+        func free(_ files: [ModelFileRecord]) async throws {
+            _ = try await setup.engine.freeLocalSpaceIfArchived(model: try await setup.scan(), manifest: archive.replacingFiles(files))
+        }
+
+        // Each of the two counts, even if only one has a checksum.
+        try setup.write(2, to: "models/M/weights.gguf")
+        let withoutChecksum = ModelFileRecord(relativePath: file.relativePath, sizeBytes: file.sizeBytes)
+        for files in [[file, file], [withoutChecksum, file], [file, withoutChecksum]] {
+            await #expect(throws: TransferError.self) { try await free(files) }
+        }
+        try setup.write(1, to: "models/M/weights.gguf")
+        try await free([file, file])
+        #expect(!setup.exists(setup.model))
+    }
+
+    @Test("On a Mac's own disk, a model can be freed if restoring it changed how an accent in a link's target is encoded", arguments: [false, true], [false, true])
+    func restoredLinkTarget(isAbsolute: Bool, leadsToNothing: Bool) async throws {
+        let setup = try Setup(onOwnDisk: true)
+        defer { setup.cleanup() }
+        func target(_ name: String) -> String { (isAbsolute ? setup.folder : "../..") + "/" + name }
+        if !leadsToNothing { try setup.write(3, to: Self.composed) }
+        try setup.setLink(to: target(Self.composed))
+        let archive = try await setup.engine.archive(model: try await setup.scan(), options: setup.options)
+        _ = try await setup.engine.restore(manifest: archive, options: setup.options)
+        let model = try await setup.scan()
+        try #require(model.symlinks.first?.target.utf8.elementsEqual(archive.symlinks[0].target.utf8) == false)
+
+        _ = try await setup.engine.freeLocalSpaceIfArchived(model: model, manifest: archive)
+        #expect(!setup.exists(setup.model))
     }
 }
