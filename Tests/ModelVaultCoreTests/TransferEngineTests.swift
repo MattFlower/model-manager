@@ -1167,7 +1167,12 @@ struct TransferEngineTests {
         #expect(error?.localizedDescription.contains(left.folder) == true)
         #expect(try vault.loadAllManifests().map(\.archiveId) == [archives.deleted.archiveId])
 
-        // The app's cleanup of staging folders keeps it, and says where it belongs.
+        // Transfers says where it belongs instead of offering to discard it, and the cleanup of staging folders keeps it.
+        #expect(left.kind == .archiveToKeep(archiveFolder: archives.kept.archiveFolderRelativePath, problem: nil))
+        #expect(!left.canBeDiscarded)
+        #expect(left.heading == "Archive to move back")
+        #expect(left.note == "\(left.folder) may hold an archive that is still needed. It was moved there while an archive was being "
+            + "deleted. To use it again, move it to \(archives.kept.archiveFolderRelativePath) on the share.")
         let refusal = #expect(throws: VaultStoreError.self) { try vault.removeStagingEntry(left) }
         #expect(refusal?.localizedDescription.contains(left.folder) == true)
         #expect(refusal?.localizedDescription.contains(archives.kept.archiveFolderRelativePath) == true)
@@ -1300,7 +1305,11 @@ struct TransferEngineTests {
     }
 
     enum StagedFolder: CaseIterable {
-        case holdsAnotherArchive, hasNoManifest, isStillListed
+        case holdsAnotherArchive, hasNoManifest, hasDamagedManifest, hasNoArchiveId, isFromNewerVersion, isStillListed, isListedWithoutPlace
+
+        var isListed: Bool { self == .isStillListed || self == .isListedWithoutPlace }
+        var tellsItsArchive: Bool { ![.hasNoManifest, .hasDamagedManifest, .hasNoArchiveId].contains(self) }
+        var tellsItsPlace: Bool { ![.hasNoManifest, .hasDamagedManifest, .isListedWithoutPlace].contains(self) }
     }
 
     @Test("Cleaning up .staging keeps a folder that may hold an archive that is still needed", arguments: StagedFolder.allCases, [false, true])
@@ -1308,10 +1317,18 @@ struct TransferEngineTests {
         let archives = try await OllamaArchives(options: testOptions)
         defer { archives.sandbox.cleanup() }
         let vault = archives.vault
-        let archive = state == .isStillListed ? archives.deleted : archives.kept
+        let archive = state.isListed ? archives.deleted : archives.kept
         let staged = try vault.moveToStaging(vault.archiveDirectoryURL(for: archive), deleting: archives.deleted.archiveId)
-        if state == .hasNoManifest { try FileManager.default.removeItem(at: staged.appendingPathComponent("archive-manifest.json")) }
-        if state != .isStillListed { try FileManager.default.removeItem(at: vault.indexFileURL(for: archives.deleted.archiveId)) }
+        let manifest = staged.appendingPathComponent("archive-manifest.json")
+        switch state {
+        case .hasNoManifest: try FileManager.default.removeItem(at: manifest)
+        case .hasDamagedManifest: try Data("{".utf8).write(to: manifest)
+        case .hasNoArchiveId: try setJSONField("archiveId", to: NSNull(), in: manifest)
+        case .isFromNewerVersion: try setJSONField("providerId", to: "a-new-provider", in: manifest)
+        case .isListedWithoutPlace: try setJSONField("archiveFolderRelativePath", to: NSNull(), in: manifest)
+        case .holdsAnotherArchive, .isStillListed: break
+        }
+        if !state.isListed { try FileManager.default.removeItem(at: vault.indexFileURL(for: archives.deleted.archiveId)) }
 
         // On a volume where case matters, a name in another case leads nowhere, and there is no error.
         let name = staged.lastPathComponent
@@ -1320,9 +1337,59 @@ struct TransferEngineTests {
             #expect(throws: VaultStoreError.self) { try vault.removeStagingEntry(jobId: jobId) }
         }
         #expect(archives.exists(staged))
+        let left = try #require(vault.listStaleStagingEntries().first)
+        #expect(!left.canBeDiscarded)
+        let place = state.tellsItsPlace ? archive.archiveFolderRelativePath : "its folder in archives"
+        if state.tellsItsArchive {
+            #expect(left.heading == "Archive to move back")
+            #expect(left.note?.hasSuffix(" move it to \(place) on the share.") == true)
+        } else {
+            #expect(left.heading == "Archive that may still be needed")
+            let parts = left.note?.components(separatedBy: " move it to \(place) on the share. The app can't tell whether it's needed: ")
+            #expect(parts?.count == 2)
+            #expect(parts?.last?.contains("archive-manifest.json") == true)
+        }
     }
 
-    @Test("The error about an archive in .staging escapes the folder name from its manifest")
+    @Test("An archive in .staging isn't to be moved to a place outside archives/, whatever its manifest says")
+    func stagedArchiveIsNotSentOutsideArchives() async throws {
+        let archives = try await OllamaArchives(options: testOptions)
+        defer { archives.sandbox.cleanup() }
+        let vault = archives.vault
+        let staged = try vault.moveToStaging(vault.archiveDirectoryURL(for: archives.kept), deleting: archives.deleted.archiveId)
+        let ignoresCase = archives.exists(vault.rootURL.appendingPathComponent("ARCHIVES"))
+        for (place, shown) in [
+            ("Archives/ollama/a", ignoresCase ? "Archives/ollama/a" : nil),
+            ("index", nil), ("archives", nil), ("../other-share/a", nil), ("archives/ollama/../../index/a", nil),
+            ("archives/ollama/../ollama/a", nil), ("./archives//ollama/a", "./archives//ollama/a"),
+        ] as [(String, String?)] {
+            try setJSONField("archiveFolderRelativePath", to: place, in: staged.appendingPathComponent("archive-manifest.json"))
+            let left = try #require(vault.listStaleStagingEntries().first)
+            #expect(left.kind == .archiveToKeep(archiveFolder: shown, problem: nil))
+            let error = #expect(throws: VaultStoreError.self) { try vault.removeStagingEntry(left) }
+            for message in [left.note, error?.localizedDescription] {
+                #expect(message?.hasSuffix(" move it to \(shown ?? "its folder in archives") on the share.") == true)
+            }
+        }
+    }
+
+    @Test("Transfers says why it can't tell whether an archive in .staging is needed if its manifest can't be opened")
+    func stagedArchiveWithClosedManifestIsShown() async throws {
+        let archives = try await OllamaArchives(options: testOptions)
+        defer { archives.sandbox.cleanup() }
+        let vault = archives.vault
+        let staged = try vault.moveToStaging(vault.archiveDirectoryURL(for: archives.kept), deleting: archives.deleted.archiveId)
+        try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: staged.appendingPathComponent("archive-manifest.json").path)
+
+        let left = try #require(vault.listStaleStagingEntries().first)
+        let refusal = try #require(#expect(throws: (any Error).self) { try vault.removeStagingEntry(left) })
+        #expect(left.kind == .archiveToKeep(archiveFolder: nil, problem: MessageText.message(of: refusal)))
+        #expect(!left.canBeDiscarded)
+        #expect(left.heading == "Archive that may still be needed")
+        #expect(left.note?.hasSuffix(" The app can't tell whether it's needed: \(MessageText.message(of: refusal))") == true)
+    }
+
+    @Test("What the app says about an archive in .staging escapes the folder name from its manifest")
     func stagedArchiveErrorEscapesFolderName() async throws {
         let archives = try await OllamaArchives(options: testOptions)
         defer { archives.sandbox.cleanup() }
@@ -1332,8 +1399,11 @@ struct TransferEngineTests {
             "archiveFolderRelativePath", to: "archives/ollama/a\nb\u{202E}", in: staged.appendingPathComponent("archive-manifest.json")
         )
 
+        let note = try #require(vault.listStaleStagingEntries().first?.note)
         let error = #expect(throws: VaultStoreError.self) { try vault.removeStagingEntry(jobId: staged.lastPathComponent) }
-        #expect(error?.localizedDescription.contains(#"archives/ollama/a\nb\u{202E} on"#) == true)
+        for message in [note, error?.localizedDescription] {
+            #expect(message?.contains(#"archives/ollama/a\nb\u{202E} on"#) == true)
+        }
     }
 
     @Test("A transfer whose job ID looks like a deletion's can be cleaned up, and doesn't stop archives from being read")
@@ -1366,7 +1436,10 @@ struct TransferEngineTests {
         #expect(try vault.ollamaArchiveBlobRefCounts()[archives.sharedBlob.lastPathComponent] == 1)
         let left = vault.listStaleStagingEntries()
         #expect(left.map(\.folder) == ["\(isOnOtherDisk ? "archives/ollama" : ".staging")/\(staged.lastPathComponent)"])
-        #expect(left.map(\.isDeletedArchive) == [true])
+        #expect(left.map(\.kind) == [.restOfDeletedArchive])
+        #expect(left.map(\.canBeDiscarded) == [true])
+        #expect(left.map(\.note) == [nil])
+        #expect(left.first?.heading == left.first.map { "Rest of deleted archive \($0.jobId.prefix(8))…" })
         try vault.removeStagingEntry(#require(left.first))
         #expect(!archives.exists(staged))
         #expect(try archives.hiddenNames().isEmpty)
@@ -1387,10 +1460,10 @@ struct TransferEngineTests {
         let left = try #require(vault.listStaleStagingEntries().first)
         defer { try? setPayloadLocked(false, in: left.url) }
         #expect(left.jobId != staged.lastPathComponent)
-        #expect(left.isDeletedArchive)
+        #expect(left.kind == .restOfDeletedArchive)
         // Ensure the manifest is absent regardless of directory removal order.
         try? FileManager.default.removeItem(at: left.url.appendingPathComponent("archive-manifest.json"))
-        #expect(vault.listStaleStagingEntries().map(\.isDeletedArchive) == [true])
+        #expect(vault.listStaleStagingEntries().map(\.kind) == [.restOfDeletedArchive])
         #expect(try vault.everyArchive(index: vault.loadManifestIndex()).map(\.manifest.archiveId) == [archives.kept.archiveId])
         #expect(try vault.ollamaArchiveBlobRefCounts()[archives.sharedBlob.lastPathComponent] == 1)
 
@@ -1484,7 +1557,15 @@ struct TransferEngineTests {
         let keptFolder = vault.archiveDirectoryURL(for: archives.kept)
         let staged = try vault.moveToStaging(keptFolder, deleting: archives.deleted.archiveId)
         let leftover = try vault.markAsDeleted(vault.moveToStaging(vault.archiveDirectoryURL(for: archives.deleted), deleting: archives.deleted.archiveId))
-        #expect(vault.listStaleStagingEntries().filter(\.isDeletedArchive).map(\.jobId) == [leftover.lastPathComponent])
+        let shown = Dictionary(uniqueKeysWithValues: vault.listStaleStagingEntries().map { ($0.jobId, $0) })
+        #expect(shown.mapValues(\.kind) == [
+            transfer.lastPathComponent: .unfinishedTransfer,
+            staged.lastPathComponent: .archiveToKeep(archiveFolder: archives.kept.archiveFolderRelativePath, problem: nil),
+            leftover.lastPathComponent: .restOfDeletedArchive,
+        ])
+        #expect(shown[transfer.lastPathComponent]?.canBeDiscarded == true)
+        #expect(shown[transfer.lastPathComponent]?.heading == "Job my-model…")
+        #expect(shown[transfer.lastPathComponent]?.note == nil)
 
         try await archives.engine.deleteArchive(manifest: archives.deleted)
         #expect(!archives.exists(leftover))
@@ -1501,15 +1582,15 @@ struct TransferEngineTests {
         let vault = archives.vault
         let folder = vault.archiveDirectoryURL(for: archives.deleted)
         let staged = try vault.moveToStaging(folder, deleting: archives.deleted.archiveId)
-        func isShownAsDeleted() -> [Bool] { vault.listStaleStagingEntries().map(\.isDeletedArchive) }
+        func shownKinds() -> [StaleStagingEntry.Kind] { vault.listStaleStagingEntries().map(\.kind) }
 
         // While the index lists the archive, it may still be needed.
         vault.retryUnfinishedDeletions()
         #expect(archives.exists(staged))
-        #expect(isShownAsDeleted() == [false])
+        #expect(shownKinds() == [.archiveToKeep(archiveFolder: archives.deleted.archiveFolderRelativePath, problem: nil)])
 
         try FileManager.default.removeItem(at: vault.indexFileURL(for: archives.deleted.archiveId))
-        #expect(isShownAsDeleted() == [true])
+        #expect(shownKinds() == [.restOfDeletedArchive])
         try await archives.engine.deleteArchive(manifest: archives.kept)
         #expect(vault.listStaleStagingEntries().isEmpty)
     }
@@ -1526,17 +1607,21 @@ struct TransferEngineTests {
         try fm.moveItem(at: vault.indexFileURL(for: archiveId), to: renamed)
         #expect(try vault.loadAllManifests().contains { $0.archiveId == archiveId })
 
-        func expectKept() {
+        func expectKept(canTell: Bool) throws {
             vault.retryUnfinishedDeletions()
-            #expect(vault.listStaleStagingEntries().map(\.isDeletedArchive) == [false])
-            #expect(throws: VaultStoreError.self) { try vault.removeStagingEntry(jobId: staged.lastPathComponent) }
+            let refusal = try #require(#expect(throws: VaultStoreError.self) {
+                try vault.removeStagingEntry(jobId: staged.lastPathComponent)
+            })
+            #expect(vault.listStaleStagingEntries().map(\.kind) == [.archiveToKeep(
+                archiveFolder: archives.deleted.archiveFolderRelativePath, problem: canTell ? nil : refusal.localizedDescription
+            )])
             #expect(archives.exists(staged.appendingPathComponent("payload")))
         }
-        expectKept()
+        try expectKept(canTell: true)
 
         // A file that can't be read might list it.
         try Data("{".utf8).write(to: renamed)
-        expectKept()
+        try expectKept(canTell: false)
 
         try fm.removeItem(at: renamed)
         vault.retryUnfinishedDeletions()
@@ -2311,7 +2396,9 @@ struct TransferEngineTests {
         #expect(throws: (any Error).self) { try vault.ollamaArchiveBlobRefCounts() }
 
         try fm.moveItem(at: disconnected, to: target)
-        #expect(vault.listStaleStagingEntries().map(\.isDeletedArchive) == [false])
+        #expect(vault.listStaleStagingEntries().map(\.kind) == [
+            .archiveToKeep(archiveFolder: archives.kept.archiveFolderRelativePath, problem: nil),
+        ])
         #expect(try vault.ollamaArchiveBlobRefCounts()[archives.sharedBlob.lastPathComponent] == 2)
         try fm.removeItem(at: staged)
         #expect(vault.wasDeletedElsewhere(staged, from: parent))

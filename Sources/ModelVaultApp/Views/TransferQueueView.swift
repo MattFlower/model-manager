@@ -90,17 +90,25 @@ struct TransferQueueView: View {
                         ForEach(state.staleStagingEntries) { entry in
                             HStack {
                                 VStack(alignment: .leading, spacing: 2) {
-                                    Text("\(entry.isDeletedArchive ? "Rest of deleted archive" : "Job") \(MessageText.singleLine(entry.jobId, maxScalars: 8))…")
+                                    Text(entry.heading)
                                         .font(.caption.monospaced())
+                                    if let note = entry.note {
+                                        Text(note)
+                                            .font(.caption)
+                                            .textSelection(.enabled)
+                                            .fixedSize(horizontal: false, vertical: true)
+                                    }
                                     Text(ByteFormatting.format(entry.sizeBytes))
                                         .font(.caption2)
                                         .foregroundStyle(.secondary)
                                 }
                                 Spacer()
-                                Button("Discard Temp Files", role: .destructive) {
-                                    state.cleanStaleStaging(entry)
+                                if entry.canBeDiscarded {
+                                    Button("Discard Temp Files", role: .destructive) {
+                                        state.cleanStaleStaging(entry)
+                                    }
+                                    .controlSize(.small)
                                 }
-                                .controlSize(.small)
                             }
                         }
                     }
