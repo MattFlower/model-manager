@@ -236,7 +236,7 @@ struct ProviderTests {
             MetadataSniffer.fileCount(ofNames: names, in: sandbox.homeURL.path, place: place)
         }
         #expect(count(["a", "./a", "b/../a", ".//a"]) == 1)
-        #expect(count(["a", "", "."]) == 1)
+        #expect(count(["a", "", ".", "..", "b/.."]) == 1)
         #expect(count(["a", "../a"]) == 2)
         #expect(count(["a", "b", "c/a"]) == 3)
 

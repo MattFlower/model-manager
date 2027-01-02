@@ -223,11 +223,12 @@ public enum MetadataSniffer {
     static func fileCount(
         ofNames names: some Sequence<String>, in folder: String, place: (String) -> PlaceIdentity? = PathHelpers.place(ofItemAt:)
     ) -> Int {
-        // With the folder, because a name can start with `..`.
-        func path(_ name: String) -> Data {
-            Data(("/" + PathHelpers.componentsResolvedByName("\(folder)/\(name)").joined(separator: "/")).utf8)
-        }
-        let paths = Set(names.map(path)).subtracting([path("")]).map { String(decoding: $0, as: UTF8.self) }
+        let paths = Set(names.compactMap { name -> Data? in
+            // Otherwise it is a folder.
+            guard let last = PathHelpers.components(name).last, last != ".", last != ".." else { return nil }
+            // With the folder, because a name can start with `..`.
+            return Data(("/" + PathHelpers.componentsResolvedByName("\(folder)/\(name)").joined(separator: "/")).utf8)
+        }).map { String(decoding: $0, as: UTF8.self) }
         // Paths that are equal as strings differ only in how an accent is encoded. Most volumes have one file for all of those.
         return Dictionary(grouping: paths, by: { $0 }).values.reduce(0) { count, encodings in
             count + (encodings.count == 1 ? 1 : Set(encodings.map(place)).count)
