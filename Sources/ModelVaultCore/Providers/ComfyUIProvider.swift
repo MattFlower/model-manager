@@ -62,7 +62,11 @@ public struct ComfyUIProvider: ModelProvider {
                 options: [.skipsHiddenFiles]
             )
             let isLinked = PathHelpers.isSymlink(at: installsDir)
-            for install in installs where PathHelpers.isDirectory(at: install) {
+            for install in installs {
+                guard PathHelpers.isDirectory(at: install) else {
+                    env.unopenedFolders?.addIfUnreachable(install)
+                    continue
+                }
                 // Named by the link, so that moving the folder elsewhere and linking to it doesn't change the models' IDs.
                 let installDir = isLinked ? installsDir.appendingPathComponent(install.lastPathComponent) : install
                 let modelsDir = installDir.appendingPathComponent("models")
@@ -79,6 +83,10 @@ public struct ComfyUIProvider: ModelProvider {
         // 4. Legacy / default Desktop location: ~/Documents/ComfyUI/models
         candidates.append((env.expand("~/Documents/ComfyUI/models"), "ComfyUI Desktop Models", "default:documents"))
 
+        for path in ["~/ComfyUI-Shared/models", "~/Documents/ComfyUI/models"] {
+            // Not if macOS keeps the app out of Documents (`EPERM`), because most people have nothing of ComfyUI there.
+            env.unopenedFolders?.addIfUnreachable(URL(fileURLWithPath: env.expand(path)), codes: [.EACCES])
+        }
         return dedupeExistingDirectories(candidates, providerId: id, usesFileManagerPath: true)
     }
 

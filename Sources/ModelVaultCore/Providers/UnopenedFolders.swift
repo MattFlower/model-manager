@@ -53,12 +53,22 @@ final class UnopenedFolders: Sendable {
 
     /// Adds `url` if it is a link that leads into a folder that can't be opened. It then looks like neither a file nor a
     /// folder. Links that lead nowhere don't count.
-    func addIfUnreachable(_ url: URL) {
+    func addIfUnreachable(_ url: URL, codes: Set<POSIXErrorCode> = [.EACCES, .EPERM]) {
         do {
             _ = try fileStatus(url.path, followLinks: true)
-        } catch let error as POSIXError where [.EACCES, .EPERM].contains(error.code) {
+        } catch let error as POSIXError where codes.contains(error.code) {
             add(url, error)
         } catch {}
+    }
+
+    /// Adds the folder at `url` if it can't be opened. Doesn't read what is in it, which can be a lot.
+    func addIfClosed(_ url: URL) {
+        let folder = open(url.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        // A folder can also allow reading the names in it, but nothing else.
+        let isClosed = folder < 0 || access(url.path, X_OK) != 0
+        let code = errno
+        if folder >= 0 { close(folder) }
+        if isClosed { add(url, POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO)) }
     }
 
     /// A warning about the folders added since the last call, or nil if there are none.

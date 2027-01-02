@@ -275,7 +275,6 @@ public final class ProviderRegistry: Sendable {
             warnings.append(Self.couldNotScan(CustomFolderProvider.label(of: path), at: path, error))
             unopenedFolders.markReported(URL(fileURLWithPath: path))
         }
-        if let warning = unopenedFolders.takeWarning() { warnings.append(warning) }
 
         // Deduplicate roots pointing to the same canonical path; keep highest-specificity provider as owner
         // and track secondary providers that also reference the same directory.
@@ -352,7 +351,6 @@ public final class ProviderRegistry: Sendable {
                 warnings.append(Self.couldNotScan(root.label, at: root.path, error))
                 unopenedFolders.markReported(URL(fileURLWithPath: root.path))
             }
-            if let warning = unopenedFolders.takeWarning() { warnings.append(warning) }
         }
 
         // Optional stray model scan in requested directories, skipping already-claimed roots
@@ -368,10 +366,13 @@ public final class ProviderRegistry: Sendable {
                 } catch {
                     let name = URL(fileURLWithPath: location).lastPathComponent
                     warnings.append(Self.couldNotScan("\(ProviderID.stray.displayName) (\(name))", at: location, error))
+                    unopenedFolders.markReported(PathHelpers.url(ofItemAt: location))
                 }
-                if let warning = unopenedFolders.takeWarning() { warnings.append(warning) }
             }
         }
+
+        // Only now, because a folder in one location can be another location, which has a warning of its own.
+        if let warning = unopenedFolders.takeWarning() { warnings.append(warning) }
 
         for idx in allModels.indices {
             let path = "\(allModels[idx].rootPath)/\(allModels[idx].relativePath)"

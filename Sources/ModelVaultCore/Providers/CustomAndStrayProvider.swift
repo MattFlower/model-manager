@@ -142,13 +142,7 @@ public struct StrayModelScanner: Sendable {
         let claimedOnNetwork = claimedNetworkFolders()
         if isInsideClaimedRoot(rootURL, claimedOnNetwork) {
             // The location's provider may ignore this folder, and then wouldn't say that it can't be opened.
-            if rootInfo.st_mode & S_IFMT == S_IFDIR {
-                do {
-                    _ = try fm.contentsOfDirectory(at: PathHelpers.scannableFolder(rootURL), includingPropertiesForKeys: [.isDirectoryKey])
-                } catch {
-                    env.unopenedFolders?.add(rootURL, error)
-                }
-            }
+            if rootInfo.st_mode & S_IFMT == S_IFDIR { env.unopenedFolders?.addIfClosed(rootURL) }
             return []
         }
 
