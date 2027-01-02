@@ -146,44 +146,7 @@ public enum MetadataSniffer {
             }
         }
 
-        // Shard count: read exact referenced shards from *.index.json weight_map if present,
-        // or group split-named files (<prefix>-00001-of-0000N.<ext>) by base prefix so unrelated weights are never summed (F7).
-        // A repo can have several indexes, such as one per component or revision. As with the names, the largest count is used.
-        // Revisions can link to the same file, which is read only once.
-        var readIndexes: Set<FileIdentity> = []
-        meta.shardCount = files.compactMap { file -> Int? in
-            let lower = file.relativePath.lowercased()
-            guard lower.hasSuffix(".safetensors.index.json") || lower.hasSuffix(".bin.index.json"),
-                  let indexURL = file.absolutePath.map({ PathHelpers.url(ofItemAt: $0) })
-                    ?? (filesURL ?? directoryURL).map({ PathHelpers.openableURL($0.appendingPathComponent(file.relativePath)) }),
-                  let status = try? fileStatus(indexURL.path, followLinks: true),
-                  !readIndexes.contains(FileIdentity(status)),
-                  let data = try? Data(contentsOf: indexURL),
-                  // Only now, because another link may still work if this one is removed meanwhile.
-                  readIndexes.insert(FileIdentity(status)).inserted,
-                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let weightMap = json["weight_map"] as? [String: String] else { return nil }
-            let shards = Set(weightMap.values).count
-            return shards > 1 ? shards : nil
-        }.max()
-
-        if meta.shardCount == nil,
-           let splitRegex = try? NSRegularExpression(pattern: #"^(.+)-\d{5}-of-\d{5}\.(safetensors|gguf|bin)$"#, options: .caseInsensitive) {
-            var groups: [String: Int] = [:]
-            for file in files {
-                let baseName = URL(fileURLWithPath: file.relativePath).lastPathComponent
-                let ns = baseName as NSString
-                if let match = splitRegex.firstMatch(in: baseName, range: NSRange(location: 0, length: ns.length)),
-                   match.numberOfRanges >= 3 {
-                    let prefix = ns.substring(with: match.range(at: 1)).lowercased()
-                    let ext = ns.substring(with: match.range(at: 2)).lowercased()
-                    groups["\(prefix).\(ext)", default: 0] += 1
-                }
-            }
-            if let maxGroup = groups.values.max(), maxGroup > 1 {
-                meta.shardCount = maxGroup
-            }
-        }
+        meta.shardCount = shardCount(of: files, in: filesURL ?? directoryURL)
 
         // Read config.json if available and tiny (< 1 MB)
         if let dir = directoryURL {
@@ -209,6 +172,64 @@ public enum MetadataSniffer {
         }
 
         return meta
+    }
+
+    /// The largest number of files that the weights of one component are split into, or nil if none are split. A repo can have
+    /// several components and revisions, each with an index, with numbered names (`<prefix>-00001-of-0000N.<ext>`), or with both.
+    /// Files with different prefixes or in different folders are never added up. `folderURL` is where relative paths start.
+    private static func shardCount(of files: [ModelFileRecord], in folderURL: URL?) -> Int? {
+        var counts: [Int] = []
+
+        // Revisions can link to the same index, which is read only once.
+        var readIndexes: Set<FileIdentity> = []
+        for file in files {
+            // Also with a variant, such as `model.safetensors.index.fp16.json`.
+            guard file.relativePath.range(
+                    of: #"\.(safetensors|bin)\.index(\.[^./]+)?\.json$"#, options: [.regularExpression, .caseInsensitive]
+                  ) != nil,
+                  let indexURL = file.absolutePath.map({ PathHelpers.url(ofItemAt: $0) })
+                    ?? folderURL.map({ PathHelpers.openableURL($0.appendingPathComponent(file.relativePath)) }),
+                  let status = try? fileStatus(indexURL.path, followLinks: true),
+                  !readIndexes.contains(FileIdentity(status)),
+                  let data = try? Data(contentsOf: indexURL) else { continue }
+            // Only now, because another link may still work if this one is removed meanwhile.
+            readIndexes.insert(FileIdentity(status))
+            guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let weightMap = json["weight_map"] as? [String: String] else { continue }
+            counts.append(fileCount(ofNames: weightMap.values, in: (indexURL.path as NSString).deletingLastPathComponent))
+        }
+
+        if let splitRegex = try? NSRegularExpression(pattern: #"^(.+)-\d{5}-of-\d{5}\.(safetensors|gguf|bin)$"#, options: .caseInsensitive) {
+            var groups: [Data: Int] = [:] // By folder, prefix and extension, in UTF-8.
+            for file in files {
+                let baseName = URL(fileURLWithPath: file.relativePath).lastPathComponent
+                let ns = baseName as NSString
+                if let match = splitRegex.firstMatch(in: baseName, range: NSRange(location: 0, length: ns.length)),
+                   match.numberOfRanges >= 3 {
+                    let folder = (file.relativePath as NSString).deletingLastPathComponent
+                    let prefix = ns.substring(with: match.range(at: 1)).lowercased()
+                    let ext = ns.substring(with: match.range(at: 2)).lowercased()
+                    groups[Data("\(folder)/\(prefix).\(ext)".utf8), default: 0] += 1
+                }
+            }
+            counts += groups.values
+        }
+
+        return counts.max().flatMap { $0 > 1 ? $0 : nil }
+    }
+
+    /// How many files in `folder` an index means by `names`, which can have one file in several ways, such as `a` and `./a`.
+    /// `place` is a parameter so that tests don't need a network share.
+    static func fileCount(
+        ofNames names: some Sequence<String>, in folder: String, place: (String) -> PlaceIdentity? = PathHelpers.place(ofItemAt:)
+    ) -> Int {
+        let paths = Set(names.map { Data(PathHelpers.componentsResolvedByName($0).joined(separator: "/").utf8) })
+            .filter { !$0.isEmpty }
+            .map { String(decoding: $0, as: UTF8.self) }
+        // Paths that are equal as strings differ only in how an accent is encoded. Most volumes have one file for all of those.
+        return Dictionary(grouping: paths, by: { $0 }).values.reduce(0) { count, encodings in
+            count + (encodings.count == 1 ? 1 : Set(encodings.map { place("\(folder)/\($0)") }).count)
+        }
     }
 
     private static func findConfigJSON(in directory: URL, files: [ModelFileRecord]) -> URL? {
