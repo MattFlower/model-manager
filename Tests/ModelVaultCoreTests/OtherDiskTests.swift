@@ -149,6 +149,49 @@ struct OtherDiskTests {
         #expect(setup.vault.listStaleStagingEntries().isEmpty)
     }
 
+    @Test("Discarding a transfer deletes nothing while one of its disks is disconnected, so that it can still go on later")
+    func discardingTransferNeedsAllItsDisks() async throws {
+        let setup = try await Setup(linking: "ollama-blobs")
+        defer { setup.cleanup() }
+        let vault = setup.vault, fm = FileManager.default
+        let folders = [".staging/job", "ollama-blobs/.staging/job"]
+        for folder in folders {
+            try fm.createDirectory(at: vault.rootURL.appendingPathComponent(folder), withIntermediateDirectories: true)
+        }
+        let entry = try #require(vault.listStaleStagingEntries().first)
+        #expect(entry.folders == folders)
+
+        let target = setup.volume.url.appendingPathComponent("linked"), disconnected = setup.volume.url.appendingPathComponent("disconnected")
+        try fm.moveItem(at: target, to: disconnected)
+        let error = #expect(throws: VaultStoreError.self) { try vault.removeStagingEntry(entry) }
+        guard case .stagingFolderNotFound("ollama-blobs/.staging/job")? = error else {
+            Issue.record("Expected stagingFolderNotFound, got \(String(describing: error))")
+            return
+        }
+        #expect(fm.fileExists(atPath: vault.stagingDirectoryURL(for: "job").path))
+
+        try fm.moveItem(at: disconnected, to: target)
+        #expect(vault.listStaleStagingEntries() == [entry])
+        // Another computer may have deleted some of it.
+        try fm.removeItem(at: vault.stagingDirectoryURL(for: "job"))
+        try vault.removeStagingEntry(entry)
+        #expect(vault.listStaleStagingEntries().isEmpty)
+    }
+
+    @Test("A folder in .staging that is a link to a disconnected disk isn't reported as discarded")
+    func discardingLinkNeedsItsDisk() async throws {
+        let setup = try await Setup(linking: nil)
+        defer { setup.cleanup() }
+        let vault = setup.vault, target = setup.volume.url.appendingPathComponent("job")
+        try FileManager.default.createDirectory(at: target, withIntermediateDirectories: false)
+        try setup.link(".staging/job", to: target)
+        let entry = try #require(vault.listStaleStagingEntries().first)
+
+        try FileManager.default.removeItem(at: target)
+        #expect(throws: VaultStoreError.self) { try vault.removeStagingEntry(entry) }
+        #expect(vault.linkTarget(entry.url) != nil)
+    }
+
     @Test("Pre-flight checks the free space of the disk that the files go to", arguments: [false, true])
     func preflightChecksSpaceOfOtherDisk(isOtherDiskFull: Bool) async throws {
         let setup = try await Setup(linking: "archives/omlx", isVaultOnVolume: !isOtherDiskFull)

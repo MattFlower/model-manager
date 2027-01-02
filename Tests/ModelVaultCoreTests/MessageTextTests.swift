@@ -293,6 +293,7 @@ struct MessageTextTests {
         .invalidManifest("\(path): The data isn’t in the correct format."),
         .stagingFolderHoldsArchive(folder: path, archiveFolder: nil),
         .stagingFolderHoldsArchive(folder: ".staging/a", archiveFolder: path),
+        .stagingFolderNotFound(path),
     ])
     func vaultErrorIsOneLine(error: VaultStoreError) {
         let message = error.localizedDescription
