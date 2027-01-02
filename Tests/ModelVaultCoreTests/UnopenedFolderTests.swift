@@ -173,4 +173,97 @@ struct UnopenedFolderTests {
         #expect(result.models.count == 1)
         #expect(result.warnings.isEmpty)
     }
+
+    // MARK: - Hugging Face and ComfyUI
+
+    private static let hub = ".cache/huggingface/hub"
+    private static let comfy = "ComfyUI-Shared/models"
+    private static let xetHash = String(repeating: "c3", count: 32)
+
+    /// A good model for each provider, and a repo whose only blob is in the shared store.
+    private func addProviderModels(to sandbox: SyntheticSandbox) throws {
+        try sandbox.writeFile("\(Self.hub)/models--org--good/blobs/a.safetensors", data: Data(count: 4096))
+        try sandbox.writeFile("\(Self.hub)/blobs/c3/\(Self.xetHash)", data: Data(count: 4096))
+        let blobs = sandbox.homeURL.appendingPathComponent("\(Self.hub)/models--org--stored/blobs")
+        try FileManager.default.createDirectory(at: blobs, withIntermediateDirectories: true)
+        for name in ["one", "two"] {
+            try FileManager.default.createSymbolicLink(
+                atPath: blobs.appendingPathComponent(name).path, withDestinationPath: "../../blobs/c3/\(Self.xetHash)"
+            )
+        }
+        try sandbox.writeFile("\(Self.comfy)/loras/good.safetensors", data: Data(count: 4096))
+    }
+
+    private func scanProviders(_ sandbox: SyntheticSandbox, custom: [String] = [], stray: [String] = []) async -> ScanResult {
+        await ProviderRegistry(providers: [HuggingFaceProvider(), ComfyUIProvider()]).scanAll(
+            env: sandbox.environment(), customFolders: custom, includeStrayScanIn: stray
+        )
+    }
+
+    @Test("Hugging Face and ComfyUI name a location that can't be opened once, also if it is a custom folder and a stray location", arguments: [
+        (hub, "Could not scan Hugging Face Hub"), (comfy, "Could not scan ComfyUI Shared Models"),
+    ], [false, true])
+    func lockedProviderLocation(location: (path: String, title: String), isAlsoGiven: Bool) async throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        try addProviderModels(to: sandbox)
+        let given = isAlsoGiven ? ["~/" + location.path] : []
+        let result = try await withLocked(sandbox.homeURL.appendingPathComponent(location.path)) {
+            await scanProviders(sandbox, custom: given, stray: given)
+        }
+        #expect(result.warnings.map(\.title) == [location.title])
+        #expect(result.roots.count == 1) // The other provider's.
+    }
+
+    @Test("Hugging Face and ComfyUI name a folder that can't be opened", arguments: [
+        "\(hub)/models--org--locked", "\(hub)/models--org--good/locked", "\(hub)/blobs", "\(hub)/blobs/c3",
+        "\(comfy)/vae", "\(comfy)/loras/locked", "\(comfy)/loras/pack/locked", "ComfyUI-Installs",
+    ])
+    func lockedFolderOfProvider(path: String) async throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        try addProviderModels(to: sandbox)
+        let result = try await withLocked(sandbox.homeURL.appendingPathComponent(path)) { await scanProviders(sandbox) }
+        #expect(result.warnings.map(\.title) == ["Could not open a folder"])
+        #expect(result.warnings.first?.detail.contains("/\(path): ") == true)
+        #expect(Set(result.models.map(\.displayName)).isSuperset(of: ["org/good", "good.safetensors"]))
+    }
+
+    @Test("Hugging Face and ComfyUI name a link into a folder that can't be opened", arguments: [
+        "\(hub)/models--org--link", "\(comfy)/vae", "\(comfy)/loras/link",
+    ])
+    func linkOfProviderIntoLockedFolder(path: String) async throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        try addProviderModels(to: sandbox)
+        try sandbox.writeFile("closed/linked/a.safetensors", data: Data(count: 4096))
+        try FileManager.default.createSymbolicLink(
+            at: sandbox.homeURL.appendingPathComponent(path), withDestinationURL: sandbox.homeURL.appendingPathComponent("closed/linked")
+        )
+        let result = try await withLocked(sandbox.homeURL.appendingPathComponent("closed")) { await scanProviders(sandbox) }
+        #expect(result.warnings.map(\.title) == ["Could not open a folder"])
+        #expect(result.warnings.first?.detail.contains("/\(path): ") == true)
+    }
+
+    @Test("A location in a folder that can't be opened is named once", arguments: [false, true])
+    func hubInLockedFolder(isCustomToo: Bool) async throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        try addProviderModels(to: sandbox)
+        let result = try await withLocked(sandbox.homeURL.appendingPathComponent(".cache/huggingface")) {
+            await scanProviders(sandbox, custom: isCustomToo ? ["~/" + Self.hub] : [])
+        }
+        #expect(result.warnings.map(\.title) == [isCustomToo ? "Could not scan Custom (hub)" : "Could not open a folder"])
+    }
+
+    @Test("A stray location in the hub that Hugging Face ignores is named if it can't be opened", arguments: [0o000, 0o755])
+    func strayLocationInHub(permissions: Int) async throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        try addProviderModels(to: sandbox)
+        let result = try await withLocked(sandbox.homeURL.appendingPathComponent("\(Self.hub)/other"), permissions) {
+            await scanProviders(sandbox, stray: ["~/\(Self.hub)/other"])
+        }
+        #expect(result.warnings.map(\.title) == (permissions == 0 ? ["Could not open a folder"] : []))
+    }
 }

@@ -6,7 +6,7 @@ final class UnopenedFolders: Sendable {
     private struct State {
         /// By path in UTF-8, because some volumes can hold two folders whose names are equal as strings but not as bytes.
         var seen: Set<Data> = []
-        var new: [(path: String, message: String)] = []
+        var new: [(key: Data, path: String, message: String)] = []
     }
 
     private static let maxListed = 5
@@ -16,12 +16,39 @@ final class UnopenedFolders: Sendable {
     func add(_ url: URL, _ error: any Error) {
         let code = (error as? CocoaError)?.code
         guard code != .fileReadNoSuchFile, code != .fileNoSuchFile, (error as? POSIXError)?.code != .ENOENT else { return }
-        // Locations can overlap, and can lead to one folder through different links.
-        let key = Data((PathHelpers.followingLinks(url) ?? url).path.utf8)
+        let key = Self.key(url)
         state.withLock {
             guard $0.seen.insert(key).inserted else { return }
-            $0.new.append((url.path, MessageText.message(of: error)))
+            $0.new.append((key, url.path, MessageText.message(of: error)))
         }
+    }
+
+    /// For a folder that has a warning of its own, so that there isn't a second one about it.
+    func markReported(_ url: URL) {
+        let key = Self.key(url)
+        state.withLock { state in
+            state.seen.insert(key)
+            state.new.removeAll { $0.key == key }
+        }
+    }
+
+    /// Locations can overlap, and can lead to one folder through different links.
+    private static func key(_ url: URL) -> Data {
+        Data((PathHelpers.followingLinks(url) ?? url).path.utf8)
+    }
+
+    /// Adds the folder that can't be opened on the way to what the link at `url` leads to, if there is one. Many links can lead
+    /// through one folder.
+    func addFolderClosed(onTheWayTo url: URL) {
+        do {
+            _ = try fileStatus(url.path, followLinks: true)
+        } catch let error as POSIXError where [.EACCES, .EPERM].contains(error.code) {
+            // On failure, `realpath` leaves the path that it got to, which is the closed folder.
+            var failed = [CChar](repeating: 0, count: Int(PATH_MAX))
+            guard realpath(url.path, &failed) == nil else { return }
+            let path = failed.withUnsafeBufferPointer { String(cString: $0.baseAddress!) }
+            add(path.isEmpty ? url : URL(fileURLWithPath: path), error)
+        } catch {}
     }
 
     /// Adds `url` if it is a link that leads into a folder that can't be opened. It then looks like neither a file nor a

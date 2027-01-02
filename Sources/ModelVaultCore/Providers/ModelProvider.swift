@@ -273,7 +273,9 @@ public final class ProviderRegistry: Sendable {
         rawRoots.append(contentsOf: customRoots)
         for (path, error) in customProvider.missingFolders(env: env) {
             warnings.append(Self.couldNotScan(CustomFolderProvider.label(of: path), at: path, error))
+            unopenedFolders.markReported(URL(fileURLWithPath: path))
         }
+        if let warning = unopenedFolders.takeWarning() { warnings.append(warning) }
 
         // Deduplicate roots pointing to the same canonical path; keep highest-specificity provider as owner
         // and track secondary providers that also reference the same directory.
@@ -348,6 +350,7 @@ public final class ProviderRegistry: Sendable {
                 scannedRoots.append(root)
             } catch {
                 warnings.append(Self.couldNotScan(root.label, at: root.path, error))
+                unopenedFolders.markReported(URL(fileURLWithPath: root.path))
             }
             if let warning = unopenedFolders.takeWarning() { warnings.append(warning) }
         }
