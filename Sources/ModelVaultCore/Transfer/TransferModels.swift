@@ -248,6 +248,8 @@ public enum TransferError: Error, LocalizedError {
     case destinationConflict(String)
     case verificationFailed(file: String, expected: String, actual: String)
     case sizeMismatch(file: String, expected: Int64, actual: Int64)
+    /// A restored file was read from the share correctly, but the copy on the Mac is different.
+    case restoredCopyDamaged(file: String)
     case uncachedVerificationUnavailable(file: String)
     case localContentChanged(model: String, detail: String)
     /// `path` is where the model or one of its files is, but `FileManager` opens something else there, or nothing.
@@ -288,6 +290,8 @@ public enum TransferError: Error, LocalizedError {
             return "SHA-256 verification FAILED for \(MessageText.singleLine(file)) (expected \(shown[0])…, got \(shown[1])…). Local copy was NOT touched."
         case .sizeMismatch(let file, let expected, let actual):
             return "File size mismatch for \(MessageText.singleLine(file)) (expected \(expected) bytes, got \(actual) bytes). Local copy was NOT touched."
+        case .restoredCopyDamaged(let file):
+            return "\(MessageText.singleLine(file)) was damaged while it was written to this Mac: what was read back from the disk differs from the archive. The damaged copy is NOT used, and the archive is still on the share. If this happens again, check the disk."
         case .uncachedVerificationUnavailable(let file):
             return "Could not enable F_NOCACHE uncached verification for \(MessageText.singleLine(file)). Local copy was NOT touched."
         case .localContentChanged(let model, let detail):

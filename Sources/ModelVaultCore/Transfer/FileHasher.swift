@@ -4,7 +4,9 @@ import Darwin
 
 /// Injectable fault hook used exclusively by fault-injection tests to simulate SMB errors or silent corruption.
 public protocol TransferFaultHook: Sendable {
+    /// Called when archiving and when restoring, before a file is copied to `destinationURL`.
     func beforeCopyFile(relativePath: String, destinationURL: URL) async throws
+    /// Called when archiving and when restoring, before the copy at `destinationURL` is read back.
     func afterCopyBeforeVerify(relativePath: String, destinationURL: URL) async throws
     /// Called when deleting an archive, before its folder is moved into `.staging/`, or the link in its place is hidden, and
     /// before either is moved back. If the folder is on another disk, it's hidden where it is, but `destination` is still

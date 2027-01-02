@@ -1129,6 +1129,26 @@ struct OllamaManifestsV2Tests {
             == fixture.pulledManifest.dropFirst("sha256-".count))
     }
 
+    @Test("An Ollama model with a file in manifests and a link in manifests-v2 is restored if one of them is on another disk (MM-85)",
+          arguments: ["manifests", "manifests-v2/ollama.com/library/all-minilm"])
+    func restoreManifestToOtherDisk(linkedFolder: String) async throws {
+        let fixture = try Fixture()
+        defer { fixture.sandbox.cleanup() }
+        let volume = try CaseSensitiveVolume()
+        defer { volume.cleanup() }
+        let archive = try await fixture.engine.archive(
+            model: fixture.model("all-minilm:latest"), options: fixture.options(keepLocalCopy: true)
+        )
+        let (folder, target) = (fixture.store.root.appendingPathComponent(linkedFolder), volume.url.appendingPathComponent("linked"))
+        try FileManager.default.removeItem(at: folder)
+        try FileManager.default.createDirectory(at: target, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: folder, withDestinationURL: target)
+
+        _ = try await fixture.engine.restore(manifest: archive, options: fixture.options())
+        #expect(fixture.hasEntry(Fixture.pulled, in: .legacy) && fixture.hasEntry(Fixture.pulled, in: .v2))
+        #expect(fixture.works(Fixture.pulled, in: .legacy))
+    }
+
     @Test("An Ollama model isn't archived or removed if its manifest in manifests-v2 changed after the scan")
     func changedAfterScan() async throws {
         let fixture = try Fixture()
