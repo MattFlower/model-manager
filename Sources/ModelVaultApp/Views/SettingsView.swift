@@ -69,10 +69,12 @@ struct SettingsView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 } else {
+                    let folders = state.config.customFolders
                     // Not by path, because two folders can have paths that are equal as strings but not as bytes.
-                    ForEach(Array(state.config.customFolders.enumerated()), id: \.offset) { _, folder in
+                    ForEach(Array(zip(folders, MessageText.distinctLines(folders)).enumerated()), id: \.offset) { _, row in
+                        let (folder, shownPath) = row
                         HStack {
-                            Text(MessageText.singleLine(folder))
+                            Text(shownPath)
                                 .font(.caption.monospaced())
                             Spacer()
                             Button("Remove", role: .destructive) {

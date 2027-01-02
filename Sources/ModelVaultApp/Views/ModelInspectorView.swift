@@ -207,7 +207,7 @@ struct ModelInspectorView: View {
                     Text("Local Path")
                         .font(.caption.weight(.medium))
                         .foregroundStyle(.secondary)
-                    Text(PathHelpers.abbreviateHome(local.fullPath))
+                    Text(MessageText.singleLine(PathHelpers.abbreviateHome(local.fullPath)))
                         .font(.caption.monospaced())
                         .textSelection(.enabled)
                     Button("Reveal in Finder") {

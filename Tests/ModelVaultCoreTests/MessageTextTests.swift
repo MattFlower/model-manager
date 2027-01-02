@@ -187,6 +187,21 @@ struct MessageTextTests {
         #expect(Array(MessageText.singleLine(name).unicodeScalars) == Array(name.unicodeScalars))
     }
 
+    @Test("In a list of paths, only the letters that tell two of them apart are escaped", arguments: [
+        (paths: ["/é/caf\u{e9}", "/é/cafe\u{301}"], shown: [#"/é/caf\u{00E9}"#, #"/é/cafe\u{0301}"#]),
+        (["/caf\u{e9}", "/other/cafe\u{301}", "/モデル"], ["/caf\u{e9}", "/other/cafe\u{301}", "/モデル"]),
+        (["/e\u{301}/e\u{301}", "/\u{e9}/e\u{301}", "/e\u{301}/\u{e9}"],
+         [#"/e\u{0301}/e\u{0301}"#, #"/\u{00E9}/e\u{0301}"#, #"/e\u{0301}/\u{00E9}"#]),
+        (["/K", "/\u{212A}"], ["/K", #"/\u{212A}"#]), // The sign for kelvin
+        (["/caf\u{e9}", "/caf\u{e9}"], ["/caf\u{e9}", "/caf\u{e9}"]), // The same folder
+        (["/a\nb", #"/a\nb"#, "/a\r\nb"], [#"/a\nb"#, #"/a\\nb"#, #"/a\r\nb"#]),
+        ([], []),
+    ])
+    func pathsInListAreDistinct(paths: [String], shown: [String]) {
+        // Compares scalars, because Swift treats both ways to write "é" as equal.
+        #expect(MessageText.distinctLines(paths).map { Array($0.unicodeScalars) } == shown.map { Array($0.unicodeScalars) })
+    }
+
     @Test("A shortened name stays on one line, with direction controls and backslashes escaped", arguments: [
         (name: "a1b2c3d4-e5f6", maxScalars: 8, shown: "a1b2c3d4"),
         ("ab\nDONE", 8, #"ab\nDONE"#),
