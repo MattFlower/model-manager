@@ -195,6 +195,22 @@ public struct VaultStore: Sendable {
         FileManager.default.fileExists(atPath: metadataURL.path)
     }
 
+    /// Whether this folder was set up as a vault before. Unlike `isInitialized`, false if its `vault.json` belongs to something
+    /// else, because setting up a vault here would replace that file. If the metadata is damaged or can't be read, the folders
+    /// that every vault has tell.
+    public var isExistingVault: Bool {
+        guard isInitialized else { return false }
+        if (try? readMetadata()) != nil { return true }
+        return [indexRootURL, archivesRootURL].allSatisfy { FileManager.default.fileExists(atPath: $0.path) }
+    }
+
+    /// Where the volume is mounted that the vault is on, or will be on once its folder is created. Nil if that isn't there.
+    public var mountPoint: String? {
+        var volume = statfs()
+        guard statfs(rootURL.path, &volume) == 0 || statfs(rootURL.deletingLastPathComponent().path, &volume) == 0 else { return nil }
+        return withUnsafeBytes(of: volume.f_mntonname) { String(decoding: $0.prefix { $0 != 0 }, as: UTF8.self) }
+    }
+
     /// Whether the vault is here, judging by its metadata, index and archives. Its folder alone doesn't count, because an empty
     /// one can stay behind where a share was mounted.
     var isPresent: Bool {

@@ -306,8 +306,160 @@ struct VaultSetupTests {
         let vaultPath = VolumeQueries.live.vaultPath
         #expect(vaultPath(share) == share.path + "/ModelVault")
         #expect(vaultPath(share.appendingPathComponent("ModelVault")) == share.path + "/ModelVault")
+        let unrelated = share.appendingPathComponent("vault.json"), content = Data(#"{"team": "design"}"#.utf8)
+        try content.write(to: unrelated)
+        #expect(vaultPath(share) == share.path + "/ModelVault") // Otherwise, the setup would replace that file.
+        try VolumeQueries.live.setUpVault(VaultStore(rootPath: vaultPath(share)))
+        #expect(try Data(contentsOf: unrelated) == content)
+
+        try FileManager.default.removeItem(at: unrelated)
         try VolumeQueries.live.setUpVault(VaultStore(rootURL: share))
         #expect(vaultPath(share) == share.path)
+    }
+
+    @Test("A setup that quitting the app interrupted goes on at the next start, before the vault is used")
+    func resumesAfterQuitting() async {
+        let configURL = FileManager.default.temporaryDirectory.appendingPathComponent("VaultSetupTests-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: configURL) }
+        let interrupted = HeldAnswers<Result<Void, TestError>>(), resumed = HeldAnswers<Result<Void, TestError>>()
+        let connection = HeldAnswers<Bool>()
+        var volumes = VolumeQueries.nothing
+        volumes.mountPoint = { _ in "/share" }
+        volumes.setUpVault = { _ in try interrupted.ask().get() }
+        let first = await idleState(volumes, configURL: configURL)
+        first.setVaultFolder(url: folder("/share/ModelVault"))
+        await interrupted.waitUntilAsked(1)
+        let saved = AppConfig.load(from: configURL)
+        #expect(saved.unfinishedVaultSetup == "/share")
+
+        volumes.setUpVault = { _ in try resumed.ask().get() }
+        volumes.isAccessible = { _ in connection.ask() }
+        let state = AppState(config: saved, configURL: configURL, database: nil, volumes: volumes, watchesVolumes: false) { _, _ in
+            ScanResult(models: [], roots: [], installStatuses: [:], sharedBlobRefCounts: [:])
+        }
+        await resumed.waitUntilAsked(1)
+        await settle()
+        #expect(connection.askedCount == 0)
+        #expect(!state.isVaultConnected)
+        #expect(AppConfig.load(from: configURL).unfinishedVaultSetup == "/share")
+        resumed.answer(0, .success(()))
+        connection.answerRest(true)
+        await wait { state.isVaultConnected && !state.isSettingUpVault && !state.isScanning }
+        #expect(AppConfig.load(from: configURL).unfinishedVaultSetup == nil)
+        #expect(AppConfig.load(from: configURL).vaultPath == "/share/ModelVault")
+
+        state.resumeVaultSetup()
+        #expect(!state.isSettingUpVault) // There is nothing left to do.
+        interrupted.answer(0, .failure(TestError()))
+    }
+
+    @Test("An interrupted setup waits without a message until the vault's volume is mounted again")
+    func resumesOnceMounted() async {
+        let mountPoint = HeldAnswers<String?>(), setup = HeldAnswers<Result<Void, TestError>>()
+        var volumes = VolumeQueries.nothing
+        volumes.mountPoint = { _ in mountPoint.ask() }
+        volumes.setUpVault = { _ in try setup.ask().get() }
+        volumes.isAccessible = { _ in true } // An empty folder stayed behind where the share was mounted.
+        mountPoint.answer(0, "/")
+        let state = await idleState(volumes, config: AppConfig(vaultPath: "/share/ModelVault", unfinishedVaultSetup: "/share"))
+        await wait { !state.isSettingUpVault }
+        #expect(setup.askedCount == 0)
+        #expect(state.errorAlertMessage == nil)
+        #expect(state.bannerMessage == nil)
+        #expect(state.config.unfinishedVaultSetup == "/share")
+
+        mountPoint.answer(1, "/share")
+        setup.answer(0, .success(()))
+        state.resumeVaultSetup() // As when a volume is mounted.
+        await wait { !state.isSettingUpVault }
+        #expect(state.bannerMessage == "Connected to vault at /share/ModelVault")
+        #expect(state.config.unfinishedVaultSetup == nil)
+    }
+
+    @Test("A volume that is mounted while the app finds it offline isn't missed")
+    func mountedDuringOfflineCheck() async {
+        let mountPoint = HeldAnswers<String?>()
+        var volumes = VolumeQueries.nothing
+        volumes.mountPoint = { _ in mountPoint.ask() }
+        let config = AppConfig(vaultPath: "/share/ModelVault", unfinishedVaultSetup: "/share")
+        let state = AppState(config: config, configURL: nil, database: nil, volumes: volumes, watchesVolumes: false) { _, _ in
+            ScanResult(models: [], roots: [], installStatuses: [:], sharedBlobRefCounts: [:])
+        }
+        await mountPoint.waitUntilAsked(1)
+        state.resumeVaultSetup() // As when a volume is mounted.
+        mountPoint.answer(0, "/")
+        await mountPoint.waitUntilAsked(2)
+        mountPoint.answer(1, "/share")
+        await wait { !state.isSettingUpVault }
+        #expect(state.config.unfinishedVaultSetup == nil)
+        #expect(state.bannerMessage == "Connected to vault at /share/ModelVault")
+        await settle()
+        #expect(mountPoint.askedCount == 2)
+    }
+
+    @Test("A setup goes on later too if the share was disconnected before it was known where it's mounted")
+    func disconnectedBeforeMountPointIsKnown() async {
+        let setup = HeldAnswers<Result<Void, VaultStoreError>>()
+        var volumes = VolumeQueries.nothing
+        volumes.mountPoint = { _ in nil }
+        volumes.setUpVault = { _ in try setup.ask().get() }
+        let state = await idleState(volumes)
+        state.setVaultFolder(url: folder("/share/ModelVault"))
+        setup.answer(0, .failure(.vaultNotMounted("/share/ModelVault")))
+        await wait { !state.isSettingUpVault }
+        #expect(state.errorAlertMessage != nil)
+        #expect(state.config.unfinishedVaultSetup == "")
+
+        setup.answer(1, .success(()))
+        state.resumeVaultSetup() // As when a volume is mounted.
+        await wait { !state.isSettingUpVault }
+        #expect(state.config.unfinishedVaultSetup == nil)
+        #expect(state.bannerMessage == "Connected to vault at /share/ModelVault")
+    }
+
+    @Test("A setup that failed isn't tried again at each start, unless the share was disconnected")
+    func failedSetupIsFinished() async {
+        var volumes = VolumeQueries.nothing
+        volumes.mountPoint = { _ in "/share" }
+        volumes.setUpVault = {
+            if $0.rootURL.path == "/share/gone" { throw VaultStoreError.vaultNotMounted("/share/gone") }
+            throw TestError()
+        }
+        let state = await idleState(volumes)
+        state.setVaultFolder(url: folder("/share/read-only"))
+        await wait { !state.isSettingUpVault }
+        #expect(state.errorAlertMessage == "It can't be written to.")
+        #expect(state.config.unfinishedVaultSetup == nil)
+
+        state.setVaultFolder(url: folder("/share/gone"))
+        await wait { !state.isSettingUpVault }
+        #expect(state.errorAlertMessage == VaultStoreError.vaultNotMounted("/share/gone").errorDescription)
+        #expect(state.config.unfinishedVaultSetup == "/share")
+    }
+
+    @Test("What was shown about a vault goes away once another is set up, but other messages stay")
+    func messageAboutVaultBefore() async {
+        let setup = HeldAnswers<Result<Void, TestError>>()
+        var volumes = VolumeQueries.nothing
+        volumes.setUpVault = { if $0.rootURL.path == "/second" { try setup.ask().get() } }
+        let state = await idleState(volumes)
+        state.setVaultFolder(url: folder("/first"))
+        await wait { !state.isSettingUpVault }
+        #expect(state.bannerMessage == "Connected to vault at /first")
+
+        state.setVaultFolder(url: folder("/second"))
+        await setup.waitUntilAsked(1)
+        #expect(state.bannerMessage == nil)
+        setup.answer(0, .failure(TestError()))
+        await wait { !state.isSettingUpVault }
+        #expect(state.bannerMessage == nil)
+
+        state.bannerMessage = "Archived 1 model(s) safely."
+        state.setVaultFolder(url: folder("/second"))
+        await setup.waitUntilAsked(2)
+        #expect(state.bannerMessage == "Archived 1 model(s) safely.")
+        setup.answer(1, .success(()))
+        await wait { !state.isSettingUpVault }
     }
 
     private func folder(_ path: String) -> URL { URL(fileURLWithPath: path, isDirectory: true) }

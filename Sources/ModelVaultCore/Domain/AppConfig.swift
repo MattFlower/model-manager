@@ -59,6 +59,10 @@ public struct AppConfig: Codable, Sendable, Equatable {
     /// Minimum free space buffer on local APFS disk during restore (default 10 GB).
     public var localRestoreSafetyBufferBytes: Int64
     public var hasCompletedOnboarding: Bool
+    /// Where the vault's volume is mounted, while the vault is being set up. So the app can go on with that if it quits before
+    /// it's done. Empty if that isn't known, because the volume was just disconnected. Optional, because settings that were saved
+    /// before this existed lack it and have to stay readable.
+    public var unfinishedVaultSetup: String?
 
     public init(
         vaultPath: String? = nil,
@@ -69,7 +73,8 @@ public struct AppConfig: Codable, Sendable, Equatable {
         bandwidthLimitMBps: Int? = nil,
         nasSafetyBufferBytes: Int64 = 5 * 1024 * 1024 * 1024,
         localRestoreSafetyBufferBytes: Int64 = 10 * 1024 * 1024 * 1024,
-        hasCompletedOnboarding: Bool = false
+        hasCompletedOnboarding: Bool = false,
+        unfinishedVaultSetup: String? = nil
     ) {
         self.vaultPath = vaultPath
         self.verificationMode = verificationMode
@@ -80,6 +85,7 @@ public struct AppConfig: Codable, Sendable, Equatable {
         self.nasSafetyBufferBytes = nasSafetyBufferBytes
         self.localRestoreSafetyBufferBytes = localRestoreSafetyBufferBytes
         self.hasCompletedOnboarding = hasCompletedOnboarding
+        self.unfinishedVaultSetup = unfinishedVaultSetup
     }
 
     public static var defaultSupportDirectory: URL {

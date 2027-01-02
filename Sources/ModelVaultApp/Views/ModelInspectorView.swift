@@ -218,7 +218,6 @@ struct ModelInspectorView: View {
             }
 
             if let archive = entry.archive, let vaultPath = state.config.vaultPath {
-                let archiveFull = URL(fileURLWithPath: vaultPath).appendingPathComponent(archive.archiveFolderRelativePath).path
                 VStack(alignment: .leading, spacing: 4) {
                     Text("Share Archive Path")
                         .font(.caption.weight(.medium))
@@ -228,7 +227,7 @@ struct ModelInspectorView: View {
                         .textSelection(.enabled)
                     if state.isVaultConnected {
                         Button("Reveal Archive in Finder") {
-                            state.revealInFinder(path: archiveFull)
+                            state.revealInFinder(path: VaultStore(rootPath: vaultPath).archiveDirectoryURL(for: archive).path)
                         }
                         .controlSize(.small)
                     }

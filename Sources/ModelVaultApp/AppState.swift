@@ -56,6 +56,8 @@ public struct PendingTransferRequest: Identifiable {
 
     public let id = UUID()
     public let direction: TransferDirection
+    /// What the check was for.
+    public let vault: VaultStore
     public let plan: Plan
     /// For archiving without removing the local copies, if that can include more models.
     public var copyOnlyPlan: Plan?
@@ -103,6 +105,8 @@ public final class AppState {
     @ObservationIgnored private var listedVaultId: String?
     public var auditRecords: [AuditRecord] = []
     public var staleStagingEntries: [StaleStagingEntry] = []
+    /// The entries that are being discarded, by their folder.
+    private var stagingRemovals: [URL: (vault: VaultStore, task: Task<Void, Never>)] = [:]
     public var scannedStrayFolders: [String] = []
 
     // Volume Status
@@ -115,6 +119,8 @@ public final class AppState {
     public private(set) var isFindingVault = false
     /// True from when the user chooses a vault until it's set up, or that has failed.
     public private(set) var isSettingUpVault = false
+    /// Whether a volume was mounted while `isSettingUpVault`. The setup may have found before that that it's offline.
+    @ObservationIgnored private var resumesVaultSetupAgain = false
     /// True while the folder that the user chose hasn't answered yet, so that the vault's path isn't known.
     @ObservationIgnored private var isFindingVaultPath = false
     /// Whether the user has completed onboarding while `isFindingVaultPath`.
@@ -151,6 +157,8 @@ public final class AppState {
     public var pendingRequest: PendingTransferRequest?
     public var isPreparingPreFlight: Bool = false
     public var bannerMessage: String?
+    /// The last message in `bannerMessage` about the configured vault, which is out of date once a vault is chosen.
+    @ObservationIgnored private var vaultBanner: String?
     /// What the last scan couldn't read. Nil if there is nothing, or if the user closed the message.
     public var scanWarningMessage: String?
     public var errorAlertMessage: String?
@@ -189,6 +197,7 @@ public final class AppState {
         self.showOnboarding = !config.hasCompletedOnboarding
         self.isFindingVault = configuredVault != nil
 
+        resumeVaultSetup()
         refreshVolumes()
         if watchesVolumes { installVolumeObservers() }
 
@@ -344,6 +353,7 @@ public final class AppState {
         let nc = NSWorkspace.shared.notificationCenter
         let mountToken = nc.addObserver(forName: NSWorkspace.didMountNotification, object: nil, queue: .main) { [weak self] _ in
             Task { @MainActor in
+                self?.resumeVaultSetup()
                 self?.refreshVolumes()
                 await self?.syncVaultIndex()
             }
@@ -544,7 +554,7 @@ public final class AppState {
             archivedManifests = index.manifests
             listedVaultId = vaultId
             if !index.corruptFiles.isEmpty {
-                bannerMessage = "Warning: \(index.corruptFiles.count) unreadable archive index file(s) on share."
+                showVaultBanner("Warning: \(index.corruptFiles.count) unreadable archive index file(s) in the vault at \(MessageText.singleLine(store.rootURL.path)).")
             }
             if let db = database {
                 try? await db.replaceManifests(index.manifests, of: store, vaultId: vaultId)
@@ -553,7 +563,7 @@ public final class AppState {
             listedSync = thisSync
             archivedManifests = []
         } catch {
-            bannerMessage = "Could not read share index: \(MessageText.message(of: error))"
+            showVaultBanner("Could not read the index of the vault at \(MessageText.singleLine(store.rootURL.path)): \(MessageText.message(of: error))")
         }
 
         // Reading every archive's own manifest takes longer, so do that only if it can matter.
@@ -586,11 +596,17 @@ public final class AppState {
     // MARK: - Config Mutations
 
     public func saveConfig() {
+        if writeConfig() { refreshVolumes() }
+    }
+
+    /// Returns whether that worked. If not, the error is shown.
+    private func writeConfig() -> Bool {
         do {
             if let configURL { try config.save(to: configURL) }
-            refreshVolumes()
+            return true
         } catch {
             errorAlertMessage = "Failed to save settings: \(MessageText.message(of: error))"
+            return false
         }
     }
 
@@ -608,40 +624,91 @@ public final class AppState {
         let choice = vaultChoiceCount
         isSettingUpVault = true
         isFindingVaultPath = true
-        let vaultPath = volumes.vaultPath
+        let vaultPath = volumes.vaultPath, findMountPoint = volumes.mountPoint
         Task {
-            let path = await offMainThread { vaultPath(url) }
+            let (path, mountPoint) = await offMainThread {
+                let path = vaultPath(url)
+                return (path, findMountPoint(VaultStore(rootPath: path)))
+            }
             guard choice == vaultChoiceCount else { return }
             isFindingVaultPath = false
             if completesOnboardingWithVaultPath { config.hasCompletedOnboarding = true }
+            if bannerMessage == vaultBanner { bannerMessage = nil }
             let vault = VaultStore(rootPath: path)
             let isOtherVault = useVault(at: path)
-            let change = vaultChangeCount
+            config.unfinishedVaultSetup = mountPoint ?? ""
             let setup = setUp(vault) // Before `saveConfig`, whose check of the vault then waits for it.
             saveConfig()
-
-            let result = await setup.value
-            if choice == vaultChoiceCount {
-                isSettingUpVault = false
-                switch result {
-                case .success: bannerMessage = "Connected to vault at \(path)"
-                case .failure(let error): errorAlertMessage = MessageText.message(of: error)
-                }
-            }
-            guard change == vaultChangeCount else { return }
-            if case .success = result { showVault(isConnected: true, asOfCheck: vaultCheckCount) }
-            if isOtherVault { await loadSavedArchives() }
-            await syncVaultIndex()
+            await finish(setup, of: vault, choice: choice, isOtherVault: isOtherVault)
         }
     }
 
-    /// Joins a setup of the same vault that is still running, because two at once could each give it an ID.
-    private func setUp(_ vault: VaultStore) -> Task<Result<Void, any Error>, Never> {
+    /// Goes on with the setup of the configured vault if the app quit before it was done. If its volume isn't mounted, that waits
+    /// until this is called again. Otherwise, the vault could be created on the Mac itself, in an empty folder that stayed behind
+    /// where the volume was mounted.
+    func resumeVaultSetup() {
+        guard !isSettingUpVault else {
+            resumesVaultSetupAgain = true
+            return
+        }
+        guard let mountPoint = config.unfinishedVaultSetup, let vault = configuredVault else { return }
+        vaultChoiceCount += 1
+        let choice = vaultChoiceCount
+        isSettingUpVault = true
+        let setup = setUp(vault, ifMountedAt: mountPoint)
+        Task { await finish(setup, of: vault, choice: choice, isOtherVault: false, isResumed: true) }
+    }
+
+    /// Shows the result of `setup`, and then reads the vault.
+    private func finish(
+        _ setup: Task<Result<Void, any Error>, Never>, of vault: VaultStore, choice: Int, isOtherVault: Bool, isResumed: Bool = false
+    ) async {
+        let change = vaultChangeCount
+        let result = await setup.value
+        let isOffline = if case .failure(VaultStoreError.vaultNotMounted) = result { true } else { false }
+        if choice == vaultChoiceCount {
+            isSettingUpVault = false
+            defer {
+                if isOffline, resumesVaultSetupAgain { resumeVaultSetup() }
+                resumesVaultSetupAgain = false
+            }
+            switch result {
+            case .success: showVaultBanner("Connected to vault at \(vault.rootURL.path)")
+            case .failure where isResumed && isOffline: break // The app shows that the vault is offline, as it does without a setup.
+            case .failure(let error): errorAlertMessage = MessageText.message(of: error)
+            }
+        }
+        guard change == vaultChangeCount else { return }
+        if !isOffline {
+            config.unfinishedVaultSetup = nil
+            _ = writeConfig()
+        }
+        if case .success = result { showVault(isConnected: true, asOfCheck: vaultCheckCount) }
+        if isOtherVault { await loadSavedArchives() }
+        await syncVaultIndex()
+    }
+
+    private func showVaultBanner(_ text: String) {
+        vaultBanner = text
+        bannerMessage = text
+    }
+
+    /// Joins a setup of the same vault that is still running, because two at once could each give it an ID. With `mountPoint`,
+    /// throws `vaultNotMounted` if the vault's volume isn't mounted there.
+    private func setUp(_ vault: VaultStore, ifMountedAt mountPoint: String? = nil) -> Task<Result<Void, any Error>, Never> {
         let key = setupKey(of: vault)
         if let running = vaultSetups[key] { return running }
-        let setUpVault = volumes.setUpVault
+        let setUpVault = volumes.setUpVault, findMountPoint = volumes.mountPoint
         let setup = Task {
-            let result = await offMainThread { Result { try setUpVault(vault) } }
+            let result = await offMainThread {
+                Result {
+                    // If it's empty, the folder went away with the volume. So if it's there now, the volume is too.
+                    if let mountPoint, !mountPoint.isEmpty, findMountPoint(vault) != mountPoint {
+                        throw VaultStoreError.vaultNotMounted(vault.rootURL.path)
+                    }
+                    try setUpVault(vault)
+                }
+            }
             vaultSetups[key] = nil
             return result
         }
@@ -705,7 +772,7 @@ public final class AppState {
                 let report = await engine.preflightArchive(models: locals, options: options, checkProcesses: true)
                 return .init(entries: report.archiveOrder.map { localEntries[$0] }, report: report)
             }
-            var request = PendingTransferRequest(direction: .archive, plan: await plan(options))
+            var request = PendingTransferRequest(direction: .archive, vault: store, plan: await plan(options))
             if request.plan.report.leavesOutOverlappingModels {
                 // They can all be archived if none is removed, and the user can still choose that.
                 var copyOnly = options
@@ -735,14 +802,19 @@ public final class AppState {
         Task {
             let report = await engine.preflightRestore(manifests: manifests, options: options)
             self.isPreparingPreFlight = false
-            self.pendingRequest = PendingTransferRequest(direction: .restore, plan: .init(entries: archivedEntries, report: report))
+            self.pendingRequest = PendingTransferRequest(
+                direction: .restore, vault: store, plan: .init(entries: archivedEntries, report: report)
+            )
         }
     }
 
     public func executePendingTransfer(_ request: PendingTransferRequest, optionsOverride: TransferOptions? = nil) {
         pendingRequest = nil
-        guard let vaultPath = config.vaultPath, let db = database else { return }
-        let store = VaultStore(rootPath: vaultPath)
+        guard let store = configuredVault, let db = database else { return }
+        guard store.hasSamePath(as: request.vault) else {
+            errorAlertMessage = "Nothing was transferred, because another vault was chosen after this was checked. Try again to check it for the vault at \(MessageText.singleLine(store.rootURL.path))."
+            return
+        }
         let engine = TransferEngine(vault: store, database: db)
         let options = optionsOverride ?? TransferOptions(from: config)
 
@@ -753,6 +825,8 @@ public final class AppState {
 
         activeTransferTask?.cancel()
         activeTransferTask = Task {
+            // One may be deleting the temporary files that this would go on with.
+            for removal in stagingRemovals.values where removal.vault.hasSamePath(as: store) { await removal.task.value }
             var succeeded = 0
             var failedMessages: [String] = []
             var warnings: [String] = []
@@ -896,20 +970,28 @@ public final class AppState {
     }
 
     public func cleanStaleStaging(_ entry: StaleStagingEntry) {
-        guard let vaultPath = config.vaultPath else { return }
-        let store = VaultStore(rootPath: vaultPath)
-        do {
-            try store.removeStagingEntry(entry)
-            if let db = database {
-                Task { try? await db.clearCheckpoints(jobId: entry.jobId) }
+        guard let store = configuredVault, stagingRemovals[entry.url] == nil else { return }
+        let removeStagingEntry = volumes.removeStagingEntry
+        stagingRemovals[entry.url] = (store, Task {
+            defer {
+                stagingRemovals[entry.url] = nil
+                // Even on failure, the folder may have been marked as deleted or partly removed. Not part of this task, because a
+                // transfer that waits for it doesn't need that.
+                Task { await syncVaultIndex() }
             }
-            bannerMessage = "Cleaned temporary staging folder \(MessageText.singleLine(entry.jobId, maxScalars: 8))."
-        } catch {
-            errorAlertMessage = MessageText.message(of: error)
-        }
-        // Even on failure, the folder may have been marked as deleted or partly removed.
-        Task { await syncVaultIndex() }
+            do {
+                // First, because a transfer of the same model to another vault has the same job ID, and may save its own until the
+                // files are gone. If they can't be deleted, they are just copied again when they are needed.
+                try await database?.clearCheckpoints(jobId: entry.jobId)
+                try await offMainThread { Result { try removeStagingEntry(store, entry) } }.get()
+                bannerMessage = "Cleaned temporary staging folder \(MessageText.singleLine(entry.jobId, maxScalars: 8))."
+            } catch {
+                errorAlertMessage = MessageText.message(of: error)
+            }
+        })
     }
+
+    public func isDiscarding(_ entry: StaleStagingEntry) -> Bool { stagingRemovals[entry.url] != nil }
 
     /// Moves local metadata-only Hugging Face cache stubs (zero model weights) to macOS Trash.
     public func trashMetadataStubs(_ entries: [CatalogEntry]) {
@@ -955,12 +1037,16 @@ public final class AppState {
     }
 
     public func revealInFinder(path: String) {
-        if let problem = PathHelpers.problemRevealingInFinder(path) {
-            errorAlertMessage = problem
-            return
+        let problemRevealingInFinder = volumes.problemRevealingInFinder
+        Task {
+            // The URL too, because making it asks the volume whether this is a folder.
+            let (problem, url) = await offMainThread { (problemRevealingInFinder(path), URL(fileURLWithPath: path)) }
+            if let problem {
+                errorAlertMessage = problem
+            } else {
+                NSWorkspace.shared.activateFileViewerSelecting([url])
+            }
         }
-        let url = URL(fileURLWithPath: path)
-        NSWorkspace.shared.activateFileViewerSelecting([url])
     }
 
     public func pickFolder(title: String, startingAt: URL? = nil) -> URL? {

@@ -163,14 +163,17 @@ extension VolumeQueries {
     /// Finds no volumes, without asking macOS, which can take seconds to answer while other tests mount disks.
     static let nothing = VolumeQueries(
         localDisk: { nil }, externalVolumes: { [] }, isAccessible: { _ in false }, vaultVolume: { _ in nil },
-        vaultPath: { $0.path }, setUpVault: { _ in }
+        vaultPath: { $0.path }, mountPoint: { _ in "/" }, setUpVault: { _ in }, removeStagingEntry: { _, _ in },
+        problemRevealingInFinder: { _ in nil }
     )
 }
 
-/// After the refresh that `AppState` starts by itself, without a vault.
+/// After the refresh that `AppState` starts by itself. Without a vault, unless `config` has one.
 @MainActor
-func idleState(_ volumes: VolumeQueries, configURL: URL? = nil, database: CatalogDatabase? = nil) async -> AppState {
-    let state = AppState(config: AppConfig(), configURL: configURL, database: database, volumes: volumes, watchesVolumes: false) { _, _ in
+func idleState(
+    _ volumes: VolumeQueries, config: AppConfig = AppConfig(), configURL: URL? = nil, database: CatalogDatabase? = nil
+) async -> AppState {
+    let state = AppState(config: config, configURL: configURL, database: database, volumes: volumes, watchesVolumes: false) { _, _ in
         ScanResult(models: [], roots: [], installStatuses: [:], sharedBlobRefCounts: [:])
     }
     await wait { state.scanResult != nil && !state.isScanning }
