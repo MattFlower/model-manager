@@ -69,8 +69,7 @@ public final class AppState {
     // Configuration & Infrastructure
     public var config: AppConfig
     private let scan: Scan
-    /// False in tests, because macOS can take seconds to answer while other tests mount disks.
-    private let watchesVolumes: Bool
+    private let volumes: VolumeQueries
     private var database: CatalogDatabase?
     private var activeTransferTask: Task<Void, Never>?
     @ObservationIgnored private nonisolated(unsafe) var mountObservers: [NSObjectProtocol] = []
@@ -91,7 +90,10 @@ public final class AppState {
     private var neededByArchives = SharedFilesNeededByArchives.none
     /// True while the vault, or what was saved of it, is being read. Its archives may have changed, so until then no shared
     /// Hugging Face file counts as reclaimable.
-    public private(set) var isCheckingArchives = false
+    public var isCheckingArchives: Bool { isReadingArchives || syncsWaitingForVault > 0 }
+    private var isReadingArchives = false
+    /// How many syncs of the configured vault don't know yet if it can be reached.
+    private var syncsWaitingForVault = 0
     /// The number of the last sync that started. Reading what was saved of the vault counts as one too.
     @ObservationIgnored private var vaultSyncCount = 0
     /// The sync that found `archivedManifests`. What an earlier one finds after that is out of date, or from another vault.
@@ -103,10 +105,24 @@ public final class AppState {
     public var scannedStrayFolders: [String] = []
 
     // Volume Status
-    public var localDisk: MountedVolumeInfo?
-    public var vaultVolume: MountedVolumeInfo?
-    public var mountedExternalVolumes: [MountedVolumeInfo] = []
-    public var isVaultConnected: Bool = false
+    public private(set) var localDisk: MountedVolumeInfo?
+    /// Can be nil although the vault is connected, until macOS has answered.
+    public private(set) var vaultVolume: MountedVolumeInfo?
+    public private(set) var mountedExternalVolumes: [MountedVolumeInfo] = []
+    public private(set) var isVaultConnected: Bool = false
+    /// True until it's known for the first time if the configured vault can be reached.
+    public private(set) var isFindingVault = false
+    /// How often another vault was chosen. What is found out about one that was configured before that doesn't matter any more.
+    @ObservationIgnored private var vaultChangeCount = 0
+    /// The number of the last check that started of whether the vault can be reached.
+    @ObservationIgnored private var vaultCheckCount = 0
+    /// The check that found `isVaultConnected`. What an earlier one finds after that is out of date.
+    @ObservationIgnored private var shownVaultCheck = 0
+    @ObservationIgnored private let localDiskRead = RepeatedRead<MountedVolumeInfo?>()
+    @ObservationIgnored private let externalVolumesRead = RepeatedRead<[MountedVolumeInfo]>()
+    /// Replaced when the vault is disconnected, because another share may be mounted there next, or another vault chosen. That
+    /// one then doesn't wait for the old one's answer, and isn't shown with it.
+    @ObservationIgnored private var vaultVolumeRead = RepeatedRead<MountedVolumeInfo?>()
 
     // UI Navigation & Filters
     public var selectedSection: SidebarSection = .allModels
@@ -139,17 +155,19 @@ public final class AppState {
 
     public convenience init() {
         let registry = ProviderRegistry()
-        self.init(config: .load(), database: try? CatalogDatabase(), watchesVolumes: true) {
+        self.init(config: .load(), database: try? CatalogDatabase(), volumes: .live, watchesVolumes: true) {
             await registry.scanAll(customFolders: $0, includeStrayScanIn: $1)
         }
     }
 
-    init(config: AppConfig, database: CatalogDatabase?, watchesVolumes: Bool, scan: @escaping Scan) {
+    /// `watchesVolumes` is whether to refresh when a disk is mounted or unmounted.
+    init(config: AppConfig, database: CatalogDatabase?, volumes: VolumeQueries, watchesVolumes: Bool, scan: @escaping Scan) {
         self.config = config
         self.database = database
-        self.watchesVolumes = watchesVolumes
+        self.volumes = volumes
         self.scan = scan
         self.showOnboarding = !config.hasCompletedOnboarding
+        self.isFindingVault = configuredVault != nil
 
         refreshVolumes()
         if watchesVolumes { installVolumeObservers() }
@@ -318,25 +336,43 @@ public final class AppState {
         mountObservers = [mountToken, unmountToken]
     }
 
+    /// Returns at once. What macOS answers is shown when it comes, each part by itself.
     public func refreshVolumes() {
-        guard watchesVolumes else { return }
-        localDisk = VolumeInspector.inspect(path: PathHelpers.homeDirectory)
-        mountedExternalVolumes = VolumeInspector.listNetworkAndExternalVolumes()
+        localDiskRead.refresh(volumes.localDisk) { [weak self] in self?.localDisk = $0 }
+        externalVolumesRead.refresh(volumes.externalVolumes) { [weak self] in self?.mountedExternalVolumes = $0 }
 
-        if let vaultPath = config.vaultPath, !vaultPath.isEmpty {
-            let store = VaultStore(rootPath: vaultPath)
-            isVaultConnected = store.isAccessible
-            if isVaultConnected {
-                let probe = FileManager.default.fileExists(atPath: vaultPath)
-                    ? vaultPath
-                    : URL(fileURLWithPath: vaultPath).deletingLastPathComponent().path
-                vaultVolume = VolumeInspector.inspect(path: probe)
-            } else {
-                vaultVolume = nil
-                staleStagingEntries = []
-            }
-        } else {
-            isVaultConnected = false
+        guard let vault = configuredVault else {
+            showVault(isConnected: false, asOfCheck: vaultCheckCount)
+            return
+        }
+        Task {
+            guard await checkConnection(to: vault) else { return }
+            let query = volumes.vaultVolume
+            vaultVolumeRead.refresh({ query(vault) }) { self.vaultVolume = $0 }
+        }
+    }
+
+    /// Finds out, and shows, if `vault` can be reached. False if another one was chosen in the meantime.
+    private func checkConnection(to vault: VaultStore) async -> Bool {
+        let change = vaultChangeCount
+        vaultCheckCount += 1
+        let thisCheck = vaultCheckCount
+        let isAccessible = volumes.isAccessible
+        let isConnected = await offMainThread { isAccessible(vault) }
+        // Compares the paths too, because another vault may have been chosen before this check started.
+        guard change == vaultChangeCount, configuredVault?.hasSamePath(as: vault) == true else { return false }
+        if thisCheck > shownVaultCheck { showVault(isConnected: isConnected, asOfCheck: thisCheck) }
+        return isVaultConnected
+    }
+
+    /// Checks up to `check` are ignored from now on.
+    private func showVault(isConnected: Bool, asOfCheck check: Int) {
+        shownVaultCheck = check
+        isFindingVault = false
+        isVaultConnected = isConnected
+        if !isConnected {
+            vaultVolumeRead.stop()
+            vaultVolumeRead = RepeatedRead()
             vaultVolume = nil
             staleStagingEntries = []
         }
@@ -364,8 +400,8 @@ public final class AppState {
         // Until it's known what these archives need, as in a sync.
         vaultSyncCount += 1
         let thisSync = vaultSyncCount
-        isCheckingArchives = true
-        defer { if thisSync == vaultSyncCount { isCheckingArchives = false } }
+        isReadingArchives = true
+        defer { if thisSync == vaultSyncCount { isReadingArchives = false } }
 
         guard let db = database, let vault = configuredVault, let (manifests, vaultId) = try? await db.fetchList(of: vault),
               await !isAnotherVault(vault, than: vaultId), thisSync > listedSync else { return }
@@ -448,18 +484,17 @@ public final class AppState {
     }
 
     public func syncVaultIndex() async {
-        guard let vaultPath = config.vaultPath, !vaultPath.isEmpty else { return }
-        let store = VaultStore(rootPath: vaultPath)
-        guard store.isAccessible else {
-            isVaultConnected = false
-            staleStagingEntries = []
-            return
-        }
-        isVaultConnected = true
+        guard let store = configuredVault else { return }
+        let change = vaultChangeCount
+        syncsWaitingForVault += 1
+        let isConnected = await checkConnection(to: store)
+        guard change == vaultChangeCount else { return } // `useVault` has stopped counting this sync.
+        syncsWaitingForVault -= 1
+        guard isConnected else { return }
         vaultSyncCount += 1
         let thisSync = vaultSyncCount
-        isCheckingArchives = true
-        defer { if thisSync == vaultSyncCount { isCheckingArchives = false } }
+        isReadingArchives = true
+        defer { if thisSync == vaultSyncCount { isReadingArchives = false } }
 
         // Another share may have been mounted at the same path.
         if await isAnotherVault(store, than: listedVaultId), thisSync == vaultSyncCount {
@@ -541,17 +576,12 @@ public final class AppState {
             targetPath = url.appendingPathComponent("ModelVault").path
         }
         let store = VaultStore(rootPath: targetPath)
-        let isOtherVault = configuredVault?.hasSamePath(as: store) != true
-        if isOtherVault {
-            vaultSyncCount += 1 // So that no sync of the old vault is the last one.
-            forgetVault(readBySyncsUpTo: vaultSyncCount)
-            isCheckingArchives = true // Until `loadSavedArchives` below is done.
-        }
-        config.vaultPath = targetPath
+        let isOtherVault = useVault(at: targetPath)
         saveConfig()
 
         do {
             try store.ensureInitialized()
+            showVault(isConnected: true, asOfCheck: vaultCheckCount)
             bannerMessage = "Connected to vault at \(targetPath)"
         } catch {
             errorAlertMessage = MessageText.message(of: error)
@@ -560,6 +590,24 @@ public final class AppState {
             if isOtherVault { await loadSavedArchives() }
             await syncVaultIndex()
         }
+    }
+
+    /// Forgets what was known of the vault that was configured before, if it's another one. Returns whether it is, and then
+    /// `loadSavedArchives` has to follow.
+    func useVault(at path: String) -> Bool {
+        let isOtherVault = configuredVault?.hasSamePath(as: VaultStore(rootPath: path)) != true
+        if isOtherVault {
+            vaultSyncCount += 1 // So that no sync of the old vault is the last one.
+            forgetVault(readBySyncsUpTo: vaultSyncCount)
+            isReadingArchives = true // Until `loadSavedArchives` is done.
+
+            vaultChangeCount += 1
+            syncsWaitingForVault = 0
+            showVault(isConnected: false, asOfCheck: vaultCheckCount)
+            isFindingVault = true
+        }
+        config.vaultPath = path
+        return isOtherVault
     }
 
     public func addCustomFolder(_ path: String) {

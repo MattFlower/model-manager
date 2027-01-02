@@ -256,6 +256,10 @@ struct ContentView: View {
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .monospacedDigit()
+                    } else if state.isVaultConnected || state.isFindingVault {
+                        Text(state.isVaultConnected ? "Connected" : "Checking…")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     } else {
                         Text(state.config.vaultPath == nil ? "Not Set" : "Offline")
                             .font(.caption)
@@ -266,7 +270,7 @@ struct ContentView: View {
                 if let nas = state.vaultVolume, state.isVaultConnected {
                     ProgressView(value: nas.usedFraction)
                         .tint(.green)
-                } else {
+                } else if !state.isVaultConnected {
                     Button(state.config.vaultPath == nil ? "Choose Network Share…" : "Configure Share…") {
                         if let url = state.pickFolder(title: "Choose Mounted Network Share", startingAt: URL(fileURLWithPath: "/Volumes")) {
                             state.setVaultFolder(url: url)

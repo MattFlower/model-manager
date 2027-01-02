@@ -103,6 +103,9 @@ struct ModelListView: View {
         if !state.searchText.isEmpty {
             return "No models match \"\(state.searchText)\"."
         }
+        if state.selectedSection == .archivedOnly && state.isFindingVault {
+            return "Checking your network share…"
+        }
         if state.selectedSection == .archivedOnly && !state.isVaultConnected {
             return "Connect your mounted network share to browse or sync archived models."
         }

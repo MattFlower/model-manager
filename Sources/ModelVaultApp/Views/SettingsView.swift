@@ -25,7 +25,7 @@ struct SettingsView: View {
                     Circle()
                         .fill(state.isVaultConnected ? Color.green : Color.orange)
                         .frame(width: 8, height: 8)
-                    Text(state.isVaultConnected ? "Mounted & Accessible" : "Not Currently Mounted")
+                    Text(state.isVaultConnected ? "Mounted & Accessible" : state.isFindingVault ? "Checking…" : "Not Currently Mounted")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
