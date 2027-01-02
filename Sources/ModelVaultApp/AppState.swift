@@ -863,6 +863,7 @@ public final class AppState {
                 guard let local = entry.local else { continue }
                 let url = URL(fileURLWithPath: local.fullPath)
                 do {
+                    try TransferEngine.checkCanBeTrashed(local)
                     if FileManager.default.fileExists(atPath: url.path) {
                         try FileManager.default.trashItem(at: url, resultingItemURL: nil)
                         trashedCount += 1

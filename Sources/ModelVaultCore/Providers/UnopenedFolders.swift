@@ -71,7 +71,7 @@ final class UnopenedFolders: Sendable {
             var failed = [CChar](repeating: 0, count: Int(PATH_MAX))
             guard realpath(url.path, &failed) == nil else { return }
             let path = failed.withUnsafeBufferPointer { String(cString: $0.baseAddress!) }
-            add(path.isEmpty ? url : URL(fileURLWithPath: path), error)
+            add(path.isEmpty ? url : PathHelpers.url(ofItemAt: path), error)
         } catch {}
     }
 

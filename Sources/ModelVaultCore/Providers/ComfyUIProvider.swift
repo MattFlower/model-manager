@@ -28,39 +28,49 @@ public struct ComfyUIProvider: ModelProvider {
         "llm": "LLM"
     ]
 
-    public init() {}
+    private let place: @Sendable (String) -> PlaceIdentity?
+
+    public init() {
+        self.init(place: { PathHelpers.place(ofItemAt: $0) })
+    }
+
+    /// `place` is a parameter so that tests don't need a network share.
+    init(place: @escaping @Sendable (String) -> PlaceIdentity?) {
+        self.place = place
+    }
 
     public func discoverRoots(env: ProviderEnvironment) async -> [DiscoveredRoot] {
         var candidates: [(path: String, label: String, source: String)] = []
         let fm = FileManager.default
+        func url(_ path: String) -> URL { PathHelpers.url(ofItemAt: path, place: place) }
 
         // 1. Parse ~/Library/Application Support/ComfyUI/extra_models_config.yaml for base_path entries
         let extraConfig = env.expand("~/Library/Application Support/ComfyUI/extra_models_config.yaml")
         do {
-            let yamlText = try String(contentsOfFile: extraConfig, encoding: .utf8)
+            let yamlText = try String(contentsOf: url(extraConfig), encoding: .utf8)
             for basePath in Self.parseBasePathsFromYAML(yamlText) {
                 let expanded = env.expand(basePath)
-                let modelsSub = URL(fileURLWithPath: expanded).appendingPathComponent("models").path
-                if PathHelpers.isDirectory(at: URL(fileURLWithPath: modelsSub)) {
+                let modelsSub = url(expanded).appendingPathComponent("models").path
+                if PathHelpers.isDirectory(at: url(modelsSub)) {
                     candidates.append((modelsSub, "ComfyUI Models (extra_models_config)", "config:extra_models_config.yaml"))
-                } else if PathHelpers.isDirectory(at: URL(fileURLWithPath: expanded)) {
+                } else if PathHelpers.isDirectory(at: url(expanded)) {
                     candidates.append((expanded, "ComfyUI Models (extra_models_config)", "config:extra_models_config.yaml"))
                 } else {
-                    env.unopenedFolders?.addIfUnreachable(URL(fileURLWithPath: expanded))
+                    env.unopenedFolders?.addIfUnreachable(url(expanded))
                 }
             }
         } catch {
-            env.unopenedFolders?.addSettingsFile(URL(fileURLWithPath: extraConfig), of: displayName, error)
+            env.unopenedFolders?.addSettingsFile(url(extraConfig), of: displayName, error)
         }
 
         // 2. ComfyUI Desktop shared models folder
         candidates.append((env.expand("~/ComfyUI-Shared/models"), "ComfyUI Shared Models", "default:desktop-shared"))
 
         // 3. Individual ComfyUI Desktop installs under ~/ComfyUI-Installs/*/models
-        let installsDir = URL(fileURLWithPath: env.expand("~/ComfyUI-Installs"))
+        let installsDir = url(env.expand("~/ComfyUI-Installs"))
         do {
             let installs = try fm.contentsOfDirectory(
-                at: PathHelpers.listableFolder(installsDir),
+                at: PathHelpers.scannableFolder(installsDir, place: place),
                 includingPropertiesForKeys: [.isDirectoryKey],
                 options: [.skipsHiddenFiles]
             )
@@ -86,10 +96,10 @@ public struct ComfyUIProvider: ModelProvider {
         // 4. Legacy / default Desktop location: ~/Documents/ComfyUI/models
         candidates.append((env.expand("~/Documents/ComfyUI/models"), "ComfyUI Desktop Models", "default:documents"))
 
-        env.unopenedFolders?.addIfUnreachable(URL(fileURLWithPath: env.expand("~/ComfyUI-Shared/models")))
+        env.unopenedFolders?.addIfUnreachable(url(env.expand("~/ComfyUI-Shared/models")))
         // Not if macOS keeps the app out of Documents (`EPERM`), because most people have nothing of ComfyUI there.
-        env.unopenedFolders?.addIfUnreachable(URL(fileURLWithPath: env.expand("~/Documents/ComfyUI/models")), codes: [.EACCES])
-        return dedupeExistingDirectories(candidates, providerId: id, usesFileManagerPath: true)
+        env.unopenedFolders?.addIfUnreachable(url(env.expand("~/Documents/ComfyUI/models")), codes: [.EACCES])
+        return dedupeExistingDirectories(candidates, providerId: id, place: place)
     }
 
     public func detectInstallStatus(env: ProviderEnvironment) async -> AppInstallStatus {
@@ -101,7 +111,7 @@ public struct ComfyUIProvider: ModelProvider {
 
     public func scan(root: DiscoveredRoot, env: ProviderEnvironment, installStatus: AppInstallStatus) async throws -> [LocalModel] {
         let fm = FileManager.default
-        let rootURL = PathHelpers.listableFolder(URL(fileURLWithPath: root.path))
+        let rootURL = PathHelpers.scannableFolder(PathHelpers.url(ofItemAt: root.path, place: place), place: place)
 
         let categoryDirs = try fm.contentsOfDirectory(
             at: rootURL,
@@ -120,7 +130,7 @@ public struct ComfyUIProvider: ModelProvider {
             let catName = catDir.lastPathComponent
             let catKey = catName.lowercased()
             let categoryLabel = Self.knownCategories[catKey] ?? catName.capitalized
-            let listedCatDir = PathHelpers.listableFolder(catDir)
+            let listedCatDir = PathHelpers.scannableFolder(catDir, place: place)
             let catIdentity = (try? fileStatus(listedCatDir.path, followLinks: true)).map(FileIdentity.init)
             if let catIdentity, catIdentity == rootIdentity { continue }
 
@@ -147,7 +157,7 @@ public struct ComfyUIProvider: ModelProvider {
                 let rel = "\(catName)/\(name)"
 
                 if PathHelpers.isDirectory(at: item) {
-                    let listedItem = PathHelpers.listableFolder(item)
+                    let listedItem = PathHelpers.scannableFolder(item, place: place)
                     let itemIdentity = (try? fileStatus(listedItem.path, followLinks: true)).map(FileIdentity.init)
                     if let itemIdentity, itemIdentity == rootIdentity || itemIdentity == catIdentity { continue }
 
@@ -187,7 +197,7 @@ public struct ComfyUIProvider: ModelProvider {
                     ))
                 } else {
                     guard isModelWeightFile(name) || PathHelpers.isIncompleteFile(name: name) else { continue }
-                    guard let fileURL = PathHelpers.regularFile(item) else { continue }
+                    guard let fileURL = PathHelpers.regularFile(item, place: place) else { continue }
                     let fileRecord = PathHelpers.fileRecord(at: fileURL, relativePath: name)
                     let meta = MetadataSniffer.sniff(
                         name: name,

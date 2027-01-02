@@ -411,7 +411,7 @@ public struct LocalModel: Encodable, Sendable, Hashable, Identifiable {
     /// at the disk.
     var huggingFaceHubURL: URL {
         if let huggingFaceHubPath {
-            return URL(fileURLWithPath: huggingFaceHubPath, isDirectory: true)
+            return URL(fileURLWithFileSystemRepresentation: huggingFaceHubPath, isDirectory: true, relativeTo: nil)
         }
         return URL(fileURLWithPath: fullPath).deletingLastPathComponent()
     }

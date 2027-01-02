@@ -111,7 +111,7 @@ public enum PathHelpers {
             .contentModificationDateKey,
             .contentAccessDateKey
         ]
-        guard let values = try? url.resourceValues(forKeys: keys) else {
+        guard let values = try? openableURL(url).resourceValues(forKeys: keys) else {
             return (0, 0, nil, nil)
         }
         let logical = Int64(values.fileSize ?? 0)
@@ -120,7 +120,7 @@ public enum PathHelpers {
     }
 
     public static func isSymlink(at url: URL) -> Bool {
-        guard let values = try? url.resourceValues(forKeys: [.isSymbolicLinkKey]) else {
+        guard let values = try? openableURL(url).resourceValues(forKeys: [.isSymbolicLinkKey]) else {
             return false
         }
         return values.isSymbolicLink == true
@@ -210,7 +210,7 @@ public enum PathHelpers {
             let next = folder.appendingPathComponent(String(part))
             // The system gives up after 32 links too, so a loop of links leads nowhere.
             guard linksFollowed < 32,
-                  let target = try? FileManager.default.destinationOfSymbolicLink(atPath: next.path) else {
+                  let target = linkTarget(at: next.path) else {
                 folder = next
                 continue
             }
@@ -279,7 +279,7 @@ public enum PathHelpers {
         onUnopened: ((URL, any Error) -> Void)?,
         place: (String) -> PlaceIdentity?
     ) throws -> (files: [ModelFileRecord], symlinks: [SymlinkRecord], totalBytes: Int64, allocatedBytes: Int64, latestModified: Date?, latestAccessed: Date?, hasIncomplete: Bool) {
-        let rootURL = listableFolder(rootURL)
+        let rootURL = scannableFolder(rootURL, place: place)
         let fm = FileManager.default
         var files: [ModelFileRecord] = []
         var symlinks: [SymlinkRecord] = []
@@ -288,6 +288,9 @@ public enum PathHelpers {
         var latestModified: Date?
         var latestAccessed: Date?
         var hasIncomplete = false
+        // A folder is opened right after it is listed. The URL that comes with an error always has each accent after its letter, so
+        // it can be that of another folder.
+        var lastListedURL = rootURL
 
         guard let enumerator = fm.enumerator(
             at: rootURL,
@@ -302,7 +305,7 @@ public enum PathHelpers {
                 .contentAccessDateKey
             ],
             errorHandler: { url, error in
-                onUnopened?(url, error)
+                onUnopened?(url.path == lastListedURL.path ? lastListedURL : url, error)
                 return true
             }
         ) else {
@@ -310,6 +313,7 @@ public enum PathHelpers {
         }
 
         for case let itemURL as URL in enumerator {
+            lastListedURL = itemURL
             let name = itemURL.lastPathComponent
             // What macOS saves as `.DS_Store` or `._<name>` is always a file, so a folder with such a name is the user's.
             let isUsersFolder = (name == ".DS_Store" || name.hasPrefix("._")) && !isSymlink(at: itemURL) && isDirectory(at: itemURL)
