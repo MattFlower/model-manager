@@ -72,15 +72,14 @@ public struct HuggingFaceProvider: ModelProvider {
                 continue
             }
 
+            // Such a link isn't in `walk`. It can lead to weights, so list the repo, and not as a stub. Archiving it says what is
+            // wrong.
+            var hasUnrecordedLink = false
             let walk = try HuggingFaceSharedBlobStore.walkRepo(
-                at: entryURL, targetURL: targetURL, holders: holders, unopenedFolders: env.unopenedFolders
+                at: entryURL, targetURL: targetURL, holders: holders, unopenedFolders: env.unopenedFolders,
+                onUnrecordedLink: { _ in hasUnrecordedLink = true }
             )
-            if walk.files.isEmpty && walk.symlinks.isEmpty {
-                // List a repo with only links that can't be recorded, so that archiving it says what is wrong.
-                var hasUnrecordedLink = false
-                _ = try PathHelpers.walkDirectory(rootURL: targetURL, onUnrecordedLink: { _ in hasUnrecordedLink = true })
-                if !hasUnrecordedLink { continue }
-            }
+            if walk.files.isEmpty && walk.symlinks.isEmpty && !hasUnrecordedLink { continue }
 
             let displayName = Self.parseRepoDisplayName(folderName)
             var meta = MetadataSniffer.sniff(
@@ -107,7 +106,7 @@ public struct HuggingFaceProvider: ModelProvider {
                 meta.shardCount = meta.shardCount ?? symlinkMeta.shardCount
             }
 
-            let isStub = Self.isMetadataOnlyStub(
+            let isStub = !hasUnrecordedLink && Self.isMetadataOnlyStub(
                 modelURL: targetURL,
                 files: walk.files,
                 symlinks: walk.symlinks,
