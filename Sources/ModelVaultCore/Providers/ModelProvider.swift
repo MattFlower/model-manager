@@ -372,6 +372,11 @@ public final class ProviderRegistry: Sendable {
             }
         }
 
+        for idx in allModels.indices {
+            let path = "\(allModels[idx].rootPath)/\(allModels[idx].relativePath)"
+            allModels[idx].ignoresAccentEncoding = PathHelpers.ignoresAccentEncoding(at: path)
+        }
+
         // Sort deterministically by allocated size descending, then name
         allModels.sort {
             if $0.allocatedBytes != $1.allocatedBytes {

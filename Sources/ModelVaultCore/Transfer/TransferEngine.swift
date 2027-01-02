@@ -158,6 +158,14 @@ public actor TransferEngine {
 
         var positions: [Int] = [] // In `selection`, of the models that can be archived.
         for (position, model) in selection.enumerated() {
+            if let path = Self.pathNotOpened(of: model) {
+                warnings.append(SafetyWarning(
+                    severity: .blockingModel,
+                    title: "\(MessageText.singleLine(model.displayName)) can't be archived",
+                    detail: TransferError.accentEncodingProblem(at: path)
+                ))
+                continue
+            }
             guard let mismatch = Self.ollamaScanMismatch(of: model, files: model.files) else {
                 positions.append(position)
                 continue
@@ -584,6 +592,7 @@ public actor TransferEngine {
         var totalTransferBytes: Int64 = 0
         var bytesRequiredByVolume: [String: (probePath: String, bytes: Int64)] = [:]
         var seenRestoreOllamaBlobs = Set<String>()
+        var destinations = Set<Data>() // In UTF-8, because `==` also ignores the difference between a K and the sign for kelvin.
 
         for manifest in manifests {
             let name = MessageText.singleLine(manifest.displayName)
@@ -604,6 +613,22 @@ public actor TransferEngine {
                     warnings.append(Self.nonDirectoryParentWarning(modelName: manifest.displayName, path: path))
                     continue
                 }
+            }
+            // Such as of two archives whose paths differ only in how an accent is encoded, because restoring ignores that.
+            if !destinations.insert(Data(resolvedDestURL.path.utf8)).inserted {
+                warnings.append(SafetyWarning(
+                    severity: .blocking,
+                    title: "Another selected archive would be restored to the same place as \(name)",
+                    detail: "Both go to \(MessageText.singleLine(resolvedDestURL.path)), so one would replace the other. Restore one of them, move it somewhere else, and then restore the other."
+                ))
+            }
+            let exactPath = destRoot + "/" + manifest.originalRelativePath
+            if !PathHelpers.isOpenedByFileManager(exactPath) {
+                warnings.append(SafetyWarning(
+                    severity: .blocking,
+                    title: "\(name) can't be restored to its own place",
+                    detail: "The disk tells apart names that differ only in how an accent is encoded, and macOS can't open \(MessageText.singleLine(exactPath)) there by its name. It would use another name, which another model may have. To restore this archive, first move what has either name somewhere else."
+                ))
             }
             // An Ollama model's local copy may have its manifest in another place.
             var localCopyPath = FileManager.default.fileExists(atPath: resolvedDestURL.path) ? destPath : nil
@@ -1132,6 +1157,7 @@ public actor TransferEngine {
                 checkProcesses: false
             )
             // First, because the error of the pre-flight check wouldn't say what is wrong with the model.
+            try Self.checkPaths(of: model)
             try Self.checkOllamaBlobs(of: model, files: model.files)
             if preflight.hasBlockingIssues {
                 throw TransferError.preFlightBlocked(preflight.blockingWarnings)
@@ -2235,6 +2261,7 @@ public actor TransferEngine {
         manifest: ArchiveManifest,
         cleanupMode: LocalCleanupMode = .deleteImmediatelyAfterVerify
     ) async throws -> Int64 {
+        try Self.checkPaths(of: model)
         guard !manifest.isIncomplete else {
             throw TransferError.archiveIncomplete(model: model.displayName)
         }
@@ -2781,6 +2808,23 @@ public actor TransferEngine {
                     throw TransferError.localContentChanged(model: model.displayName, detail: "\(liveFile.relativePath) contents changed on disk")
                 }
             }
+        }
+    }
+
+    /// Throws if reading or removing the files of `model` would open others instead: see `pathNotOpened`.
+    private static func checkPaths(of model: LocalModel) throws {
+        if let path = pathNotOpened(of: model) {
+            throw TransferError.accentEncodingNotSupported(model: model.displayName, path: path)
+        }
+    }
+
+    /// The path of `model` or of one of its files if `FileManager` would open something else there, such as the file of another
+    /// model: see `PathHelpers.isOpenedByFileManager`.
+    static func pathNotOpened(
+        of model: LocalModel, place: (String) -> PlaceIdentity? = PathHelpers.place(ofItemAt:)
+    ) -> String? {
+        ([model.fullPath] + model.files.compactMap(\.absolutePath)).first {
+            !PathHelpers.isOpenedByFileManager($0, place: place)
         }
     }
 

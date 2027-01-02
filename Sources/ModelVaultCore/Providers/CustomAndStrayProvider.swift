@@ -195,7 +195,7 @@ public struct StrayModelScanner: Sendable {
                     // If the scanned folder is itself the model, and is a link, the model has the path that the link leads to.
                     // With the link's own path it couldn't be restored, because removing it leaves a broken link there.
                     let effectiveRoot = depth == 0 ? dirURL.deletingLastPathComponent().path : rootURL.path
-                    let rel = depth == 0 ? dirURL.lastPathComponent : PathHelpers.relativePath(of: dirURL, under: listedRootURL)
+                    let rel = depth == 0 ? dirURL.lastPathComponent : Self.relativePath(of: dirURL, under: listedRootURL)
                     let meta = MetadataSniffer.sniff(
                         name: dirURL.lastPathComponent,
                         files: walkResult.files,
@@ -237,7 +237,7 @@ public struct StrayModelScanner: Sendable {
                     if name.hasSuffix(".mlmodelc") && !containsClaimedRoot(item, claimedOnNetwork) {
                         let walkResult = try PathHelpers.walkModelFolder(rootURL: item, onUnopened: env.unopenedFolders?.add)
                         if walkResult.totalBytes >= minimumSingleFileBytes {
-                            let rel = PathHelpers.relativePath(of: item, under: listedRootURL)
+                            let rel = Self.relativePath(of: item, under: listedRootURL)
                             let meta = ModelMetadata(format: "CoreML", category: "Stray Model", sourceHost: env.hostName)
                             found.append(LocalModel(
                                 providerId: .stray,
@@ -263,7 +263,7 @@ public struct StrayModelScanner: Sendable {
                 } else if isModelWeightFile(name) {
                     let rec = PathHelpers.fileRecord(at: item, relativePath: name)
                     guard rec.sizeBytes >= minimumSingleFileBytes else { continue }
-                    let rel = PathHelpers.relativePath(of: item, under: listedRootURL)
+                    let rel = Self.relativePath(of: item, under: listedRootURL)
                     let meta = MetadataSniffer.sniff(
                         name: name,
                         files: [rec],
@@ -291,6 +291,18 @@ public struct StrayModelScanner: Sendable {
 
         try walk(listedRootURL, depth: 0)
         return found
+    }
+
+    /// The path in the scanned folder of a model that was found by listing its folders, for the model's ID.
+    /// `PathHelpers.relativePath` always encodes accents in the same way, and the IDs of archives have them like that. But where
+    /// that path leads to something else, such as another model, this is the path as it is on disk, so that each has its own ID.
+    static func relativePath(
+        of itemURL: URL, under rootURL: URL, place: (String) -> PlaceIdentity? = PathHelpers.place(ofItemAt:)
+    ) -> String {
+        let path = PathHelpers.relativePath(of: itemURL, under: rootURL)
+        if PathHelpers.isOpenedByFileManager(itemURL.path, place: place) { return path }
+        let pathOnDisk = PathHelpers.components(itemURL.path).suffix(PathHelpers.components(path).count).joined(separator: "/")
+        return pathOnDisk == path ? pathOnDisk : path
     }
 
     private func claimedNetworkFolders() -> ClaimedNetworkFolders {

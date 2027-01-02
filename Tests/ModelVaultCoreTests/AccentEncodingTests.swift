@@ -1,0 +1,228 @@
+import Foundation
+import Testing
+@testable import ModelVaultCore
+
+/// No volume that macOS can create holds two items whose names differ only in how an accent is encoded, but a network share can.
+/// These tests stand in for one with `place`, or with models that are marked as being on one.
+@Suite("Models whose paths differ only in how an accent is encoded")
+struct AccentEncodingTests {
+    private static let composed = "caf\u{e9}"
+    private static let decomposed = "cafe\u{301}"
+
+    private func model(_ name: String, in root: String = "/share", ignoresAccentEncoding: Bool = false) -> LocalModel {
+        var model = LocalModel(
+            providerId: .stray, displayName: name, rootPath: root, relativePath: name, fullPath: "\(root)/\(name)",
+            totalBytes: 1, allocatedBytes: 1, fileCount: 1,
+            files: [ModelFileRecord(relativePath: "a.gguf", absolutePath: "\(root)/\(name)/a.gguf", sizeBytes: 1)]
+        )
+        model.ignoresAccentEncoding = ignoresAccentEncoding
+        return model
+    }
+
+    private func archive(_ name: String, id: String, archivedAt: Double = 0, in root: String = "/share") -> ArchiveManifest {
+        ArchiveManifest(
+            archiveId: id, providerId: .stray, displayName: name, metadata: ModelMetadata(), originalRoot: root,
+            originalRelativePath: name, archiveFolderRelativePath: "archives/stray/\(id)",
+            archivedAt: Date(timeIntervalSince1970: archivedAt), totalBytes: 1, files: []
+        )
+    }
+
+    /// Each entry as the path of its model and the ID of its archive.
+    private func listed(_ entries: [CatalogEntry]) -> Set<[Data?]> {
+        #expect(Set(entries.map(\.id)).count == entries.count)
+        return Set(entries.map { [$0.local.map { Data($0.fullPath.utf8) }, $0.archive.map { Data($0.archiveId.utf8) }] })
+    }
+
+    private func row(_ name: String?, _ archiveId: String?) -> [Data?] {
+        [name.map { Data("/share/\($0)".utf8) }, archiveId.map { Data($0.utf8) }]
+    }
+
+    /// Two different items on the Mac's own volume, for `place`.
+    private func twoPlaces() throws -> (PlaceIdentity, PlaceIdentity) {
+        let one = try PlaceIdentity("/usr/bin"), other = try PlaceIdentity("/usr/lib")
+        try #require(one != other)
+        return (one, other)
+    }
+
+    @Test("Both models are listed, each with its own archive")
+    func bothListed() {
+        let models = [model(Self.composed), model(Self.decomposed)]
+        #expect(models[0].id == models[1].id)
+        #expect(listed(CatalogEntry.entries(models: models, archives: [])) == [row(Self.composed, nil), row(Self.decomposed, nil)])
+
+        let archives = [archive(Self.composed, id: "C"), archive(Self.decomposed, id: "D", archivedAt: 1)]
+        let entries = CatalogEntry.entries(models: models, archives: archives)
+        #expect(listed(entries) == [row(Self.composed, "C"), row(Self.decomposed, "D")])
+        let transferring = CatalogEntry.entries(models: models, archives: archives, transferring: [entries[0].id])
+        #expect(transferring.map(\.isTransferring) == [true, false])
+    }
+
+    @Test("A model isn't listed with the archive of the other one")
+    func archiveOfOtherModel() {
+        for (name, other) in [(Self.composed, Self.decomposed), (Self.decomposed, Self.composed)] {
+            let entries = CatalogEntry.entries(models: [model(name)], archives: [archive(other, id: "other")])
+            #expect(listed(entries) == [row(name, nil), row(nil, "other")])
+        }
+    }
+
+    @Test("Both archives are listed if neither model is on the Mac")
+    func onlyArchives() {
+        let archives = [
+            archive(Self.composed, id: "C"), archive(Self.decomposed, id: "old"), archive(Self.decomposed, id: "new", archivedAt: 1),
+        ]
+        for archives in [archives, archives.reversed()] {
+            #expect(listed(CatalogEntry.entries(models: [], archives: archives)) == [row(nil, "C"), row(nil, "new")])
+        }
+    }
+
+    @Test("On a volume that ignores how accents are encoded, a model is listed with an archive that encodes them in another way")
+    func volumeIgnoresEncoding() {
+        let models = [model(Self.decomposed, ignoresAccentEncoding: true)]
+        let archives = [archive(Self.composed, id: "C", archivedAt: 1)]
+        #expect(listed(CatalogEntry.entries(models: models, archives: archives)) == [row(Self.decomposed, "C")])
+        // Its own archive comes first, and the other one can still be found.
+        let both = archives + [archive(Self.decomposed, id: "D")]
+        #expect(listed(CatalogEntry.entries(models: models, archives: both)) == [row(Self.decomposed, "D"), row(nil, "C")])
+    }
+
+    @Test("An archive isn't listed with a model whose name only has another letter that looks the same")
+    func otherLetter() {
+        let models = [model("\(Self.decomposed)/K", ignoresAccentEncoding: true)]
+        for folder in [Self.composed, Self.decomposed] {
+            let kelvin = archive("\(folder)/\u{212a}", id: "kelvin")
+            #expect(kelvin.modelKey == models[0].id)
+            #expect(listed(CatalogEntry.entries(models: models, archives: [kelvin])) == [row("\(Self.decomposed)/K", nil), row(nil, "kelvin")])
+        }
+        #expect(listed(CatalogEntry.entries(models: models, archives: [archive("\(Self.composed)/K", id: "C")])) == [row("\(Self.decomposed)/K", "C")])
+    }
+
+    @Test("An archive isn't listed with a model if its path encodes accents in a way that wasn't looked for on disk")
+    func mixedEncoding() {
+        let models = [model("\(Self.decomposed)/\(Self.decomposed)", ignoresAccentEncoding: true)]
+        let mixed = archive("\(Self.composed)/\(Self.decomposed)", id: "mixed")
+        let composed = archive("\(Self.composed)/\(Self.composed)", id: "C")
+        #expect(listed(CatalogEntry.entries(models: models, archives: [mixed])) == [row(models[0].displayName, nil), row(nil, "mixed")])
+        #expect(listed(CatalogEntry.entries(models: models, archives: [mixed, composed])) == [row(models[0].displayName, "C"), row(nil, "mixed")])
+    }
+
+    @Test("Hard links to one file in two folders are two places")
+    func hardLinksInTwoFolders() throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        let file = try sandbox.writeFile("A/a.gguf", data: Data(count: 10))
+        let other = try sandbox.writeFile("B/b", data: Data()).deletingLastPathComponent().appendingPathComponent("a.gguf")
+        try FileManager.default.linkItem(at: file, to: other)
+        #expect(PathHelpers.place(ofItemAt: file.path) != PathHelpers.place(ofItemAt: other.path))
+        let item = try #require(URL(string: "file:///share/caf%C3%A9/a.gguf"))
+        let path = StrayModelScanner.relativePath(of: item, under: URL(fileURLWithPath: "/share", isDirectory: true)) {
+            PathHelpers.place(ofItemAt: $0.utf8.elementsEqual(item.path.utf8) ? file.path : other.path)
+        }
+        #expect(path.utf8.elementsEqual("\(Self.composed)/a.gguf".utf8))
+    }
+
+    @Test("Two archives that would be restored to the same place can't be restored together")
+    func restoredToSamePlace() async throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        let vault = VaultStore(rootURL: sandbox.vaultURL)
+        try vault.ensureInitialized()
+        let engine = TransferEngine(vault: vault, database: try CatalogDatabase(path: sandbox.dbURL.path))
+        let options = TransferOptions(restoreHomeDirectory: sandbox.homeURL.path)
+        let archives = [Self.composed, Self.decomposed, "other"].map { archive($0, id: $0, in: "~/models") }
+        func blocking(_ archives: [ArchiveManifest]) async -> [String] {
+            await engine.preflightRestore(manifests: archives, options: options).blockingWarnings.map(\.title)
+        }
+        #expect(await blocking(archives) == ["Another selected archive would be restored to the same place as \(Self.decomposed)"])
+        for archive in archives.prefix(2) { #expect(await blocking([archive, archives[2]]).isEmpty) }
+        // The sign for kelvin equals a K as a string, but `FileManager` keeps them apart.
+        #expect(await blocking(["K", "\u{212a}"].map { archive($0, id: $0, in: "~/models") }).isEmpty)
+    }
+
+    @Test("A model that was found by two scans is listed once")
+    func foundTwice() {
+        #expect(listed(CatalogEntry.entries(models: [model("a"), model("a")], archives: [])) == [row("a", nil)])
+    }
+
+    @Test("Whether a volume ignores how accents are encoded is told by what is on disk")
+    func accentEncodingOnDisk() throws {
+        let (one, other) = try twoPlaces()
+        func ignores(_ path: String, _ items: [Data: PlaceIdentity]) -> Bool {
+            PathHelpers.ignoresAccentEncoding(at: path) { items[Data($0.utf8)] }
+        }
+        let (composed, decomposed) = (Data(Self.composed.utf8), Data(Self.decomposed.utf8))
+        for path in [Self.composed, Self.decomposed] {
+            #expect(ignores(path, [composed: one, decomposed: one]))
+            #expect(!ignores(path, [composed: one, decomposed: other]))
+            #expect(!ignores(path, [Data(path.utf8): one]))
+            #expect(!ignores(path, [:]))
+        }
+        #expect(!ignores("K.gguf", [Data("K.gguf".utf8): one]))
+    }
+
+    @Test("A model that macOS can't open by its name is recognised, also if only one of its files has such a name")
+    func notOpened() throws {
+        let (one, other) = try twoPlaces()
+        func path(of model: LocalModel, _ items: [String: PlaceIdentity]) -> String? {
+            let items = Dictionary(items.map { (Data($0.key.utf8), $0.value) }) { first, _ in first }
+            return TransferEngine.pathNotOpened(of: model) { items[Data($0.utf8)] }
+        }
+        let (composed, decomposed) = (model(Self.composed), model(Self.decomposed))
+        #expect(path(of: composed, [composed.fullPath: one]) == composed.fullPath)
+        #expect(TransferEngine.pathNotOpened(of: composed) { $0.utf8.elementsEqual(composed.fullPath.utf8) ? one : other } == composed.fullPath)
+        #expect(path(of: decomposed, [decomposed.fullPath: one]) == nil)
+        #expect(TransferEngine.pathNotOpened(of: composed) { _ in one } == nil)
+        // If it is gone since the scan, the other one is what would be removed.
+        #expect(path(of: composed, [decomposed.fullPath: one]) == composed.fullPath)
+        #expect(path(of: composed, [:]) == nil)
+
+        let folder = LocalModel(
+            providerId: .stray, displayName: "M", rootPath: "/share", relativePath: "M", fullPath: "/share/M",
+            totalBytes: 1, allocatedBytes: 1, fileCount: 1,
+            files: [ModelFileRecord(relativePath: "x", absolutePath: "/share/M/\(Self.composed).gguf", sizeBytes: 1)]
+        )
+        #expect(path(of: folder, ["/share/M": one, "/share/M/\(Self.composed).gguf": other]) == "/share/M/\(Self.composed).gguf")
+    }
+
+    @Test("A stray model's ID has its path as on disk only if the usual encoding leads to something else")
+    func strayPath() throws {
+        let (one, other) = try twoPlaces()
+        let root = URL(fileURLWithPath: "/share", isDirectory: true)
+        // Like a URL from listing the folder, this keeps the name as it is.
+        let item = try #require(URL(string: "file:///share/caf%C3%A9/a.gguf"))
+        try #require(item.path.utf8.elementsEqual("/share/\(Self.composed)/a.gguf".utf8))
+        func path(_ place: (String) -> PlaceIdentity?) -> Data {
+            Data(StrayModelScanner.relativePath(of: item, under: root, place: place).utf8)
+        }
+        let (composed, decomposed) = (Data("\(Self.composed)/a.gguf".utf8), Data("\(Self.decomposed)/a.gguf".utf8))
+        #expect(path { $0.utf8.elementsEqual(item.path.utf8) ? one : other } == composed)
+        #expect(path { $0.utf8.elementsEqual(item.path.utf8) ? one : nil } == composed)
+        #expect(path { _ in one } == decomposed)
+        #expect(path { _ in nil } == decomposed)
+    }
+
+    @Test("A restored model is listed with its archive, although restoring encodes the accent in another way")
+    func restoredModel() async throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        try sandbox.writeFile("models/keep.txt", data: Data())
+        // Not with `FileManager`, which would put the accent after the letter.
+        let folder = sandbox.homeURL.path + "/models/" + Self.composed
+        try #require(mkdir(folder, 0o755) == 0)
+        try sandbox.writeFile("models/\(Self.composed)/weights.gguf", data: Data(repeating: 1, count: 4096))
+
+        let vault = VaultStore(rootURL: sandbox.vaultURL)
+        let engine = TransferEngine(vault: vault, database: try CatalogDatabase(path: sandbox.dbURL.path))
+        let options = TransferOptions(nasSafetyBufferBytes: 1024 * 1024, restoreHomeDirectory: sandbox.homeURL.path)
+        func scan() async -> [LocalModel] {
+            await ProviderRegistry().scanAll(env: sandbox.environment(), customFolders: ["~/models"]).models
+        }
+        let archive = try await engine.archive(model: try #require(await scan().first), options: options)
+        #expect(await scan().isEmpty)
+        _ = try await engine.restore(manifest: archive, options: options)
+
+        let restored = await scan()
+        try #require(restored.count == 1 && !restored[0].id.utf8.elementsEqual(archive.modelKey.utf8))
+        let entries = CatalogEntry.entries(models: restored, archives: try vault.loadAllManifests())
+        #expect(entries.map(\.state) == [.both])
+    }
+}

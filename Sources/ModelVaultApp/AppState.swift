@@ -103,7 +103,7 @@ public final class AppState {
 
     // UI Navigation & Filters
     public var selectedSection: SidebarSection = .allModels
-    public var selectedEntryIDs: Set<String> = []
+    public var selectedEntryIDs: Set<CatalogEntry.ID> = []
     public var searchText: String = ""
     public var onlyLargeModels: Bool = false // > 10 GB
     public var showMetadataStubs: Bool = false
@@ -124,7 +124,7 @@ public final class AppState {
     public var isScanning: Bool = false
     public var activeProgress: TransferProgress?
     public var queuedModelNames: [String] = []
-    public var transferringEntryIDs: Set<String> = []
+    public var transferringEntryIDs: Set<CatalogEntry.ID> = []
     public var lastVerificationReport: VerificationReport?
 
     public init() {
@@ -151,32 +151,7 @@ public final class AppState {
     // MARK: - Computed Catalog
 
     public var allEntries: [CatalogEntry] {
-        var byKey: [String: (local: LocalModel?, archive: ArchiveManifest?)] = [:]
-
-        for local in scanResult?.models ?? [] {
-            byKey[local.id] = (local, nil)
-        }
-        for manifest in archivedManifests {
-            if var existing = byKey[manifest.modelKey] {
-                if existing.archive == nil || manifest.archivedAt > existing.archive!.archivedAt {
-                    existing.archive = manifest
-                }
-                byKey[manifest.modelKey] = existing
-            } else {
-                byKey[manifest.modelKey] = (nil, manifest)
-            }
-        }
-
-        return byKey.map { key, pair in
-            CatalogEntry(
-                id: key,
-                providerId: pair.local?.providerId ?? pair.archive?.providerId ?? .custom,
-                displayName: pair.local?.displayName ?? pair.archive?.displayName ?? key,
-                local: pair.local,
-                archive: pair.archive,
-                isTransferring: transferringEntryIDs.contains(key)
-            )
-        }
+        CatalogEntry.entries(models: scanResult?.models ?? [], archives: archivedManifests, transferring: transferringEntryIDs)
     }
 
     public var metadataStubEntries: [CatalogEntry] {

@@ -250,6 +250,8 @@ public enum TransferError: Error, LocalizedError {
     case sizeMismatch(file: String, expected: Int64, actual: Int64)
     case uncachedVerificationUnavailable(file: String)
     case localContentChanged(model: String, detail: String)
+    /// `path` is where the model or one of its files is, but `FileManager` opens something else there, or nothing.
+    case accentEncodingNotSupported(model: String, path: String)
     case archiveIncomplete(model: String)
     /// `problems` are the `mismatches` of a `VerificationReport`.
     case archiveNotHealthy(model: String, problems: [String])
@@ -263,6 +265,11 @@ public enum TransferError: Error, LocalizedError {
     case archivePartlyDeleted(model: String, stagingFolder: String, reason: String)
     case ioFailure(path: String, underlying: String)
     case cancelled
+
+    /// What `accentEncodingNotSupported` says about `path`, and what helps.
+    static func accentEncodingProblem(at path: String) -> String {
+        "Its disk tells apart names that differ only in how an accent is encoded, and macOS can't open \(MessageText.singleLine(path)) by its name. It may open another file or folder instead. Give it a name without accents, such as with \"mv\" in Terminal, and rescan."
+    }
 
     /// Names and paths can come from an archive on the share, so this escapes them.
     public var errorDescription: String? {
@@ -285,6 +292,8 @@ public enum TransferError: Error, LocalizedError {
             return "Could not enable F_NOCACHE uncached verification for \(MessageText.singleLine(file)). Local copy was NOT touched."
         case .localContentChanged(let model, let detail):
             return "Local files for \(MessageText.singleLine(model)) changed since scanning/archiving (\(MessageText.singleLine(detail))). Local copy was NOT deleted to prevent data loss."
+        case .accentEncodingNotSupported(let model, let path):
+            return "\(MessageText.singleLine(model)) can't be archived or removed from this Mac. \(Self.accentEncodingProblem(at: path)) Local copy was NOT touched."
         case .archiveIncomplete(let model):
             return "The archive of \(MessageText.singleLine(model)) holds only links to some of its files, so it can't stand in for the local copy. Local copy was NOT deleted."
         case .archiveNotHealthy(let model, let problems):
