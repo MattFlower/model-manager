@@ -725,8 +725,11 @@ public actor TransferEngine {
             totalTransferBytes += manifestBytesToRestore
 
             // Resolve nearest existing ancestor of the destination so space is checked on the ACTUAL destination volume (F7)
-            let spaceTarget = manifest.providerId == .ollama ? destRoot : resolvedDestURL.path
-            let probePath = Self.nearestExistingAncestor(of: spaceTarget) ?? options.restoreHomeDirectory
+            // An Ollama model's `blobs/` may be a link to another disk. Its manifests are too small to check another disk for.
+            let spaceTarget = manifest.providerId == .ollama ? destRoot + "/blobs" : resolvedDestURL.path
+            // For a link, the free space would be that of the disk with the link.
+            let probePath = Self.nearestExistingAncestor(of: spaceTarget).map { PathHelpers.canonicalFolder(URL(fileURLWithPath: $0)).path }
+                ?? options.restoreHomeDirectory
             let volumeKey = VolumeInspector.inspect(path: probePath)?.mountPath ?? probePath
             let existingEntry = bytesRequiredByVolume[volumeKey]
             bytesRequiredByVolume[volumeKey] = (probePath, (existingEntry?.bytes ?? 0) + manifestBytesToRestore)
@@ -1703,7 +1706,8 @@ public actor TransferEngine {
 
     // MARK: - Restore Transaction
 
-    /// Restores an archived model from the NAS back to its original local location with SHA-256 verification.
+    /// Restores an archived model from the NAS back to its original local location with SHA-256 verification. Every copied file
+    /// is read back from the Mac's disk before it replaces a local one, and so before the archive may be deleted.
     /// If the archive is deleted after that, `onWarning` is for `deleteArchive`. The model is restored by then.
     public func restore(
         manifest: ArchiveManifest,
@@ -1762,6 +1766,45 @@ public actor TransferEngine {
             ))
         }
 
+        /// Copies a file to `staged` and checks it. Shows copying as the first half of the progress, and reading back as the rest.
+        /// Adds what was copied to `transferredBytes` even if the check fails.
+        func stage(
+            _ file: ModelFileRecord, from source: URL, to staged: URL, completedFiles: Int, baseBytes: Int64, transferredBytes: inout Int64,
+            message: String
+        ) async throws {
+            let midBytes = baseBytes + file.sizeBytes / 2
+            let endBytes = baseBytes + file.sizeBytes
+            func chunkHandler(phase: TransferPhase, from start: Int64, to end: Int64, message: String) -> @Sendable (Int64) -> Void {
+                // Not twice the remaining bytes, as when archiving: the Mac's own disk is usually much faster than the share.
+                throttler.makeChunkHandler(
+                    baseDisplayBytes: start,
+                    maxDisplayBytes: end,
+                    displayScaleDivisor: 2,
+                    totalDisplayBytes: manifest.totalBytes,
+                    remainingIOMultiplier: 1.0
+                ) { displayBytes, speed, eta in
+                    emit(phase: phase, file: file.relativePath, completedFiles: completedFiles, bytesProcessed: displayBytes, speedOverride: speed, etaOverride: eta, message: message)
+                }
+            }
+            let copied = try await copyUncached(
+                file,
+                from: source,
+                to: staged,
+                bandwidthLimitMBps: options.bandwidthLimitMBps,
+                onChunk: chunkHandler(phase: .staging, from: baseBytes, to: midBytes, message: message)
+            )
+            transferredBytes += copied.sizeBytes
+            try Self.checkIsArchived(copied, file)
+
+            let verifyMessage = "Verifying SHA-256 on this Mac"
+            emit(phase: .verifying, file: file.relativePath, completedFiles: completedFiles, bytesProcessed: midBytes, message: verifyMessage)
+            try await readBack(
+                file, at: staged, sha256: copied.sha256,
+                onChunk: chunkHandler(phase: .verifying, from: midBytes, to: endBytes, message: verifyMessage)
+            )
+            emit(phase: .staging, file: file.relativePath, completedFiles: completedFiles + 1, bytesProcessed: endBytes)
+        }
+
         do {
             emit(phase: .preFlight, message: "Checking local free space and archive availability")
             let preflight = await preflightRestore(manifests: [manifest], options: options)
@@ -1809,6 +1852,10 @@ public actor TransferEngine {
                 // OLLAMA RESTORE: Place blobs into ~/.ollama/models/blobs FIRST, then write manifest atomically LAST
                 let localBlobsDir = destRootURL.appendingPathComponent("blobs", isDirectory: true)
                 try fm.createDirectory(at: localBlobsDir, withIntermediateDirectories: true)
+                // `blobs/` may be a link to another disk. Staged there, the copies that were checked only have to be renamed.
+                // Not named after the job: if there is a folder with that name already, it may hold something else.
+                let blobStageDir = localBlobsDir.appendingPathComponent(".modelvault-restore-\(UUID().uuidString)", isDirectory: true)
+                defer { try? fm.removeItem(at: blobStageDir) }
 
                 var manifestFiles: [ModelFileRecord] = []
                 emit(phase: .staging, message: "Restoring Ollama blobs from share")
@@ -1834,31 +1881,21 @@ public actor TransferEngine {
                         guard fm.fileExists(atPath: srcBlob.path) else {
                             throw TransferError.sourceMissing(srcBlob.path)
                         }
-                        let stagedBlob = localStageDir.appendingPathComponent(blobName)
-                        let baseBytes = bytesSoFar
-                        let restoreChunk = throttler.makeChunkHandler(
-                            baseDisplayBytes: baseBytes,
-                            maxDisplayBytes: baseBytes + file.sizeBytes,
-                            displayScaleDivisor: 1,
-                            totalDisplayBytes: manifest.totalBytes,
-                            remainingIOMultiplier: 1.0
-                        ) { displayBytes, speed, eta in
-                            emit(phase: .staging, file: file.relativePath, completedFiles: idx, bytesProcessed: displayBytes, speedOverride: speed, etaOverride: eta, message: "Restoring Ollama blob")
+                        let stagedBlob = blobStageDir.appendingPathComponent(blobName)
+                        try await stage(
+                            file, from: srcBlob, to: stagedBlob, completedFiles: idx, baseBytes: bytesSoFar, transferredBytes: &totalTransferred,
+                            message: "Restoring Ollama blob"
+                        )
+                        bytesSoFar += file.sizeBytes
+                        // Only some users may be allowed to read the damaged file that is replaced.
+                        if let replaced = try? fileStatus(localBlobURL.path, followLinks: false), replaced.st_mode & S_IFMT == S_IFREG,
+                           chmod(stagedBlob.path, replaced.st_mode & 0o777) != 0 {
+                            throw TransferError.ioFailure(path: stagedBlob.path, underlying: String(cString: strerror(errno)))
                         }
-                        let copyRes = try await FileHasher.copyAndHash(from: srcBlob, to: stagedBlob, bandwidthLimitMBps: options.bandwidthLimitMBps, onChunk: restoreChunk)
-                        totalTransferred += copyRes.sizeBytes
-                        bytesSoFar += copyRes.sizeBytes
-
-                        if let expectedSHA = file.sha256, copyRes.sha256 != expectedSHA {
-                            throw TransferError.verificationFailed(file: file.relativePath, expected: expectedSHA, actual: copyRes.sha256)
+                        // Not `moveItem`, which copies the file if it can't be renamed.
+                        guard rename(stagedBlob.path, localBlobURL.path) == 0 else {
+                            throw TransferError.ioFailure(path: localBlobURL.path, underlying: String(cString: strerror(errno)))
                         }
-
-                        if fm.fileExists(atPath: localBlobURL.path) {
-                            _ = try fm.replaceItemAt(localBlobURL, withItemAt: stagedBlob)
-                        } else {
-                            try fm.moveItem(at: stagedBlob, to: localBlobURL)
-                        }
-                        emit(phase: .staging, file: file.relativePath, completedFiles: idx + 1, bytesProcessed: bytesSoFar)
                     } else {
                         manifestFiles.append(file)
                     }
@@ -1869,18 +1906,17 @@ public actor TransferEngine {
                 for mf in manifestFiles {
                     emit(phase: .committing, file: mf.relativePath, completedFiles: manifest.files.count, bytesProcessed: bytesSoFar, message: "Writing Ollama manifest")
                     let srcManifest = payloadURL.appendingPathComponent(mf.relativePath)
-                    let copyRes = try await FileHasher.copyAndHash(from: srcManifest, to: stagedManifest)
-                    if let expectedSHA = mf.sha256, copyRes.sha256 != expectedSHA {
-                        throw TransferError.verificationFailed(file: mf.relativePath, expected: expectedSHA, actual: copyRes.sha256)
-                    }
-                    try Self.place(stagedManifest, at: destRootURL.appendingPathComponent(mf.relativePath))
+                    let copied = try await copyUncached(mf, from: srcManifest, to: stagedManifest)
+                    try Self.checkIsArchived(copied, mf)
+                    try await readBack(mf, at: stagedManifest, sha256: copied.sha256)
+                    try await place(stagedManifest, at: destRootURL.appendingPathComponent(mf.relativePath), file: (mf, copied.sha256))
                 }
                 for link in manifest.symlinks {
                     let destination = destRootURL.appendingPathComponent(link.linkPath)
                     try fm.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
                     let target = OllamaProvider.linkTarget(for: link, modelsRootPath: destRootURL.path)
                     try fm.createSymbolicLink(atPath: stagedManifest.path, withDestinationPath: target)
-                    try Self.place(stagedManifest, at: destination)
+                    try await place(stagedManifest, at: destination, file: nil)
                 }
                 try Self.removeReplacedOllamaManifests(of: manifest, in: destRootURL)
             } else {
@@ -1894,33 +1930,11 @@ public actor TransferEngine {
                         throw TransferError.sourceMissing(srcFile.path)
                     }
                     let dstFile = localStageDir.appendingPathComponent(file.relativePath)
-                    let baseBytes = bytesSoFar
-                    let restoreChunk = throttler.makeChunkHandler(
-                        baseDisplayBytes: baseBytes,
-                        maxDisplayBytes: baseBytes + file.sizeBytes,
-                        displayScaleDivisor: 1,
-                        totalDisplayBytes: manifest.totalBytes,
-                        remainingIOMultiplier: 1.0
-                    ) { displayBytes, speed, eta in
-                        emit(phase: .staging, file: file.relativePath, completedFiles: idx, bytesProcessed: displayBytes, speedOverride: speed, etaOverride: eta, message: "Downloading and verifying model files")
-                    }
-                    let copyRes = try await FileHasher.copyAndHash(
-                        from: srcFile,
-                        to: dstFile,
-                        bandwidthLimitMBps: options.bandwidthLimitMBps,
-                        onChunk: restoreChunk
+                    try await stage(
+                        file, from: srcFile, to: dstFile, completedFiles: idx, baseBytes: bytesSoFar, transferredBytes: &totalTransferred,
+                        message: "Downloading and verifying model files"
                     )
-                    totalTransferred += copyRes.sizeBytes
-                    bytesSoFar += copyRes.sizeBytes
-
-                    if copyRes.sizeBytes != file.sizeBytes {
-                        throw TransferError.sizeMismatch(file: file.relativePath, expected: file.sizeBytes, actual: copyRes.sizeBytes)
-                    }
-                    if let expectedSHA = file.sha256, copyRes.sha256 != expectedSHA {
-                        throw TransferError.verificationFailed(file: file.relativePath, expected: expectedSHA, actual: copyRes.sha256)
-                    }
-
-                    emit(phase: .staging, file: file.relativePath, completedFiles: idx + 1, bytesProcessed: bytesSoFar)
+                    bytesSoFar += file.sizeBytes
                 }
 
                 // Reconstruct POSIX symlinks natively on local APFS (e.g. Hugging Face snapshots/* -> ../../blobs/*)
@@ -2044,18 +2058,62 @@ public actor TransferEngine {
         OllamaProvider.sha256(inBlobName: (file.relativePath as NSString).lastPathComponent) ?? file.sha256
     }
 
+    /// Copies `file` of an archive to the Mac without leaving the written bytes in memory. Otherwise `readBack` would get them
+    /// from there, and say nothing about the disk.
+    private func copyUncached(
+        _ file: ModelFileRecord,
+        from source: URL,
+        to destination: URL,
+        bandwidthLimitMBps: Int? = nil,
+        onChunk: (@Sendable (Int64) -> Void)? = nil
+    ) async throws -> FileCopyResult {
+        try await faultHook.beforeCopyFile(relativePath: file.relativePath, destinationURL: destination)
+        let copied = try await FileHasher.copyAndHash(
+            from: source, to: destination, bypassDestinationCache: true, bandwidthLimitMBps: bandwidthLimitMBps, onChunk: onChunk
+        )
+        guard copied.uncachedWriteUsed else { throw TransferError.uncachedVerificationUnavailable(file: file.relativePath) }
+        return copied
+    }
+
+    /// Throws if what was copied from the share isn't the `file` that was archived.
+    private static func checkIsArchived(_ copied: FileCopyResult, _ file: ModelFileRecord) throws {
+        guard copied.sizeBytes == file.sizeBytes else {
+            throw TransferError.sizeMismatch(file: file.relativePath, expected: file.sizeBytes, actual: copied.sizeBytes)
+        }
+        if let expectedSHA = file.sha256, copied.sha256 != expectedSHA {
+            throw TransferError.verificationFailed(file: file.relativePath, expected: expectedSHA, actual: copied.sha256)
+        }
+    }
+
+    /// Reads the `copy` of an archive's `file` from the Mac's disk, and throws if its SHA-256 isn't `sha256`.
+    private func readBack(
+        _ file: ModelFileRecord, at copy: URL, sha256: String, onChunk: (@Sendable (Int64) -> Void)? = nil
+    ) async throws {
+        try await faultHook.afterCopyBeforeVerify(relativePath: file.relativePath, destinationURL: copy)
+        let result = try await FileHasher.hashFile(at: copy, bypassCache: true, onChunk: onChunk)
+        guard result.uncachedReadUsed else { throw TransferError.uncachedVerificationUnavailable(file: file.relativePath) }
+        guard result.sha256 == sha256 else { throw TransferError.restoredCopyDamaged(file: file.relativePath) }
+    }
+
     /// Moves a file or link to `destination`, replacing the file or link there. If that is a link, replaces the link and not
-    /// the file it leads to. Throws if a folder is there.
-    private static func place(_ staged: URL, at destination: URL) throws {
+    /// the file it leads to. Throws if a folder is there. `file` is nil for a link, or else the archive's
+    /// record of the file and the SHA-256 of the copy that was checked.
+    private func place(_ staged: URL, at destination: URL, file: (record: ModelFileRecord, sha256: String)?) async throws {
         let fm = FileManager.default
         try fm.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
         if rename(staged.path, destination.path) == 0 { return }
         let error = POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         guard error.code == .EXDEV else { throw error }
-        // The folder is on another volume. Copying there can fail, so what is there stays until the copy is complete.
+        // The folder is on another volume. Copying there can fail, so what is there stays until the copy was checked.
         let copy = destination.deletingLastPathComponent().appendingPathComponent(".\(UUID().uuidString)")
         do {
-            try fm.moveItem(at: staged, to: copy)
+            if let file {
+                _ = try await copyUncached(file.record, from: staged, to: copy)
+                try await readBack(file.record, at: copy, sha256: file.sha256)
+                try fm.removeItem(at: staged) // The next file or link is staged at the same path.
+            } else {
+                try fm.moveItem(at: staged, to: copy)
+            }
             guard rename(copy.path, destination.path) == 0 else {
                 throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
             }

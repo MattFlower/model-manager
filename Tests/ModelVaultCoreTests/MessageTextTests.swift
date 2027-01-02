@@ -240,6 +240,7 @@ struct MessageTextTests {
         .destinationConflict(name),
         .verificationFailed(file: name, expected: "a", actual: "b"),
         .sizeMismatch(file: name, expected: 1, actual: 2),
+        .restoredCopyDamaged(file: name),
         .uncachedVerificationUnavailable(file: name),
         .localContentChanged(model: name, detail: "unexpected local file"),
         .localContentChanged(model: "Solo", detail: name),
