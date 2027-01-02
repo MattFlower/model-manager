@@ -132,9 +132,8 @@ public enum FileHasher {
             }
 
             totalBytes += Int64(bytesRead)
-            onChunk?(Int64(bytesRead))
 
-            // Optional bandwidth throttling
+            // Optional bandwidth throttling. Before `onChunk`, so that the progress doesn't say that the last chunk is done while this waits.
             if let limit = maxBytesPerSec {
                 let elapsed = Date().timeIntervalSince(startTime)
                 let expectedElapsed = Double(totalBytes) / limit
@@ -143,6 +142,7 @@ public enum FileHasher {
                     try await Task.sleep(nanoseconds: min(sleepNs, 2_000_000_000))
                 }
             }
+            onChunk?(Int64(bytesRead))
         }
 
         // Flush written bytes toward target storage before closing
