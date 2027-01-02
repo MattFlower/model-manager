@@ -603,7 +603,11 @@ public actor TransferEngine {
                     continue
                 }
             }
-            if !destinations.insert(RestorePlace(resolvedDestURL)).inserted {
+            // Ollama keeps a model's manifest in one of several places, and restoring a model deletes those in the others.
+            let place = manifest.providerId == .ollama
+                ? URL(fileURLWithPath: destRoot).appendingPathComponent(OllamaModelName.pathInID(ofManifestAt: manifest.originalRelativePath))
+                : resolvedDestURL
+            if !destinations.insert(RestorePlace(place)).inserted {
                 warnings.append(SafetyWarning(
                     severity: .blocking,
                     title: "Another selected archive would be restored to the same place as \(name)",

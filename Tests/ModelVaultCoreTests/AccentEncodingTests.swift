@@ -154,11 +154,11 @@ struct AccentEncodingTests {
         let engine = TransferEngine(vault: vault, database: try CatalogDatabase(path: sandbox.dbURL.path))
         try sandbox.writeFile(".ollama/models/blobs/sha256-1", data: Data())
         try sandbox.moveAndLink(".ollama/models")
-        func blocking(_ roots: [String], _ names: [String]) async -> [String] {
+        func blocking(_ roots: [String], _ names: [String], folder: String = "manifests/registry.ollama.ai") async -> [String] {
             let archives = zip(roots, names).map { root, name in
                 ArchiveManifest(
                     archiveId: root, providerId: .ollama, displayName: root, metadata: ModelMetadata(), originalRoot: root,
-                    originalRelativePath: "manifests/registry.ollama.ai/library/\(name)/latest",
+                    originalRelativePath: "\(root == roots[0] ? "manifests/registry.ollama.ai" : folder)/library/\(name)/latest",
                     archiveFolderRelativePath: "archives/ollama/x", archivedAt: Date(), totalBytes: 0, files: []
                 )
             }
@@ -166,7 +166,11 @@ struct AccentEncodingTests {
             return await engine.preflightRestore(manifests: archives, options: options).blockingWarnings.map(\.title)
         }
         let roots = ["~/.ollama/models", "~/elsewhere/.ollama/models"]
-        #expect(await blocking(roots, ["a", "a"]) == ["Another selected archive would be restored to the same place as \(roots[1])"])
+        // To Ollama, a model with its manifest in one of the other places is the same one.
+        for folder in ["manifests/registry.ollama.ai", "manifests/ollama.com", "manifests-v2/ollama.com"] {
+            #expect(await blocking(roots, ["a", "a"], folder: folder)
+                == ["Another selected archive would be restored to the same place as \(roots[1])"])
+        }
         #expect(await blocking(roots, ["a", "b"]).isEmpty)
         #expect(await blocking([roots[0], "~/other"], ["a", "a"]).isEmpty)
     }
@@ -219,6 +223,25 @@ struct AccentEncodingTests {
             #expect(!ignores(path, [:]))
         }
         #expect(!ignores("K.gguf", [Data("K.gguf".utf8): one]))
+    }
+
+    @Test("Two models that are hard links in one folder each keep their own archive")
+    func hardLinksInOneFolder() throws {
+        let (one, _) = try twoPlaces()
+        func scanned(_ names: [String]) -> [LocalModel] {
+            // In a custom folder, IDs keep the name as on disk.
+            var models = names.map { model($0) }
+            ProviderRegistry.findWhatIgnoresAccentEncoding(in: &models) { _ in one }
+            return models
+        }
+        #expect(scanned([Self.decomposed, "other"]).map(\.ignoresAccentEncoding) == [true, false])
+        // Listed twice, as by a scan of the folder and of one inside it.
+        #expect(scanned([Self.decomposed, Self.decomposed]).map(\.ignoresAccentEncoding) == [true, true])
+        let models = scanned([Self.decomposed, Self.composed])
+        #expect(models.map(\.ignoresAccentEncoding) == [false, false])
+        let archives = [archive(Self.composed, id: "C")]
+        #expect(models[0].archives(in: ArchiveManifest.byKey(archives)).isEmpty)
+        #expect(listed(CatalogEntry.entries(models: models, archives: archives)) == [row(Self.decomposed, nil), row(Self.composed, "C")])
     }
 
     @Test("A model that macOS can't open by its name is recognised, also if only one of its files has such a name")

@@ -375,10 +375,7 @@ public final class ProviderRegistry: Sendable {
         if let warning = unopenedFolders.takeWarning() { warnings.append(warning) }
         warnings += unopenedFolders.takeSettingsWarnings()
 
-        for idx in allModels.indices {
-            let path = "\(allModels[idx].rootPath)/\(allModels[idx].relativePath)"
-            allModels[idx].ignoresAccentEncoding = PathHelpers.ignoresAccentEncoding(at: path)
-        }
+        Self.findWhatIgnoresAccentEncoding(in: &allModels)
 
         // Sort deterministically by allocated size descending, then name
         allModels.sort {
@@ -395,6 +392,22 @@ public final class ProviderRegistry: Sendable {
             sharedBlobRefCounts: Self.holderCounts(for: allModels, ollamaRefCounts: ollamaRefCounts, storeHolders: storeHolders),
             warnings: warnings
         )
+    }
+
+    /// Sets `ignoresAccentEncoding` of each model. `place` is there for tests.
+    static func findWhatIgnoresAccentEncoding(
+        in models: inout [LocalModel], place: (String) -> PlaceIdentity? = PathHelpers.place(ofItemAt:)
+    ) {
+        for idx in models.indices {
+            let path = "\(models[idx].rootPath)/\(models[idx].relativePath)"
+            models[idx].ignoresAccentEncoding = PathHelpers.ignoresAccentEncoding(at: path, place: place)
+        }
+        // A share that tells the encodings apart can also have both as hard links to one file. Those can't be told from one item
+        // that has both names, but a scan lists them as two models, and each can have its own archive.
+        for sameIfIgnored in Dictionary(grouping: models.indices.filter({ models[$0].ignoresAccentEncoding }), by: { models[$0].id }).values
+        where Set(sameIfIgnored.map { Data(models[$0].id.utf8) }).count > 1 {
+            for idx in sameIfIgnored { models[idx].ignoresAccentEncoding = false }
+        }
     }
 
     private static func couldNotScan(_ label: String, at path: String, _ error: any Error) -> SafetyWarning {
