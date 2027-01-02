@@ -114,7 +114,7 @@ struct AccentEncodingTests {
         try FileManager.default.linkItem(at: file, to: other)
         #expect(PathHelpers.place(ofItemAt: file.path) != PathHelpers.place(ofItemAt: other.path))
         let item = try #require(URL(string: "file:///share/caf%C3%A9/a.gguf"))
-        let path = StrayModelScanner.relativePath(of: item, under: URL(fileURLWithPath: "/share", isDirectory: true)) {
+        let path = PathHelpers.relativePath(ofListed: item, under: URL(fileURLWithPath: "/share", isDirectory: true)) {
             PathHelpers.place(ofItemAt: $0.utf8.elementsEqual(item.path.utf8) ? file.path : other.path)
         }
         #expect(path.utf8.elementsEqual("\(Self.composed)/a.gguf".utf8))
@@ -284,6 +284,85 @@ struct AccentEncodingTests {
         #expect(path(of: folder, ["/share/M": one, "/share/M/\(Self.composed).gguf": other]) == "/share/M/\(Self.composed).gguf")
     }
 
+    @Test("A model isn't archived if macOS can't open one of its links by its name, or if two of its names look the same")
+    func linkNotOpened() throws {
+        let (one, other) = try twoPlaces()
+        let (composed, decomposed) = ("sub/\(Self.composed)", "sub/\(Self.decomposed)")
+        func model(links: [String], files: [String] = ["a.gguf"], provider: ProviderID = .stray) -> LocalModel {
+            LocalModel(
+                providerId: provider, displayName: "M", rootPath: "/share", relativePath: "M", fullPath: "/share/M",
+                totalBytes: 1, allocatedBytes: 1, fileCount: files.count,
+                files: files.map { ModelFileRecord(relativePath: $0, absolutePath: "/share/M/\($0)", sizeBytes: 1) },
+                symlinks: links.map { SymlinkRecord(linkPath: $0, target: "a.gguf") }
+            )
+        }
+        func path(of model: LocalModel, in walk: ModelFolderWalk? = nil, twin: PlaceIdentity?) -> Data? {
+            TransferEngine.pathNotOpened(of: model, in: walk) { $0.unicodeScalars.contains("\u{e9}") ? one : twin }.map { Data($0.utf8) }
+        }
+        let onDisk = Data("/share/M/\(composed)".utf8)
+        for twin in [other, nil] {
+            #expect(path(of: model(links: [composed]), twin: twin) == onDisk)
+            #expect(path(of: model(links: [decomposed, composed]), twin: twin) == onDisk)
+            #expect(path(of: model(links: [decomposed]), twin: twin) == nil)
+            // The manifests of an Ollama model are relative to its location.
+            #expect(path(of: model(links: [composed], provider: .ollama), twin: twin) == Data("/share/\(composed)".utf8))
+        }
+        #expect(path(of: model(links: [composed]), twin: one) == nil) // As on a Mac's own disks.
+
+        // Two hard links in one folder look like one item with both names.
+        #expect(path(of: model(links: [composed, decomposed]), twin: one) == Data("/share/M/\(decomposed)".utf8))
+        #expect(path(of: model(links: [], files: [composed, decomposed]), twin: one) == Data("/share/M/\(decomposed)".utf8))
+        #expect(path(of: model(links: [composed], files: [decomposed]), twin: one) == onDisk)
+
+        // What is there now counts, not what the scan found.
+        let links = model(links: [decomposed, composed]).symlinks
+        let walk: ModelFolderWalk = ([], links, 0, 0, nil, nil, false, [:])
+        #expect(path(of: model(links: [decomposed]), in: walk, twin: other) == onDisk)
+        #expect(path(of: model(links: [composed]), in: ([], [], 0, 0, nil, nil, false, [:]), twin: other) == nil)
+    }
+
+    @Test("Files and links in a model are recorded by their names on disk if the usual encoding leads to something else")
+    func filesAndLinksInModel() async throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        let folder = sandbox.homeURL.path + "/models/M"
+        try sandbox.writeFile("models/M/config.json", data: Data("{}".utf8))
+        // Not with `FileManager`, which would put the accent after the letter.
+        try #require(mkdir("\(folder)/\(Self.composed)", 0o755) == 0)
+        for name in [".gguf", "/b.gguf"] {
+            let file = open("\(folder)/\(Self.composed)\(name)", O_CREAT | O_WRONLY, 0o644)
+            try #require(file >= 0 && write(file, "weights", 7) == 7 && close(file) == 0)
+        }
+        let links = ["link-\(Self.composed)": Self.composed, "\(Self.composed)/link": "\(Self.decomposed)/", "plain": "/gone"]
+        for (link, target) in links { try #require(symlink(target, "\(folder)/\(link)") == 0) }
+
+        let (one, other) = try twoPlaces()
+        for (tellsApart, name) in [(true, Self.composed), (false, Self.decomposed)] {
+            let place: @Sendable (String) -> PlaceIdentity? = { tellsApart && $0.unicodeScalars.contains("\u{e9}") ? one : other }
+            let env = sandbox.environment()
+            let custom = CustomFolderProvider(folders: ["~/models"], place: place)
+            let root = try #require(await custom.discoverRoots(env: env).first)
+            let stray = StrayModelScanner(
+                claimedRoots: [], minimumSingleFileBytes: 1, networkIdentities: { _ in [] }, networkMounts: { [] }, place: place
+            )
+            for models in [
+                try await custom.scan(root: root, env: env, installStatus: .unknown),
+                try await stray.scan(directory: sandbox.homeURL.path + "/models", env: env),
+            ] {
+                let model = try #require(models.first)
+                #expect(models.count == 1)
+                #expect(Set(model.files.map { Data($0.relativePath.utf8) })
+                    == Set(["config.json", "\(name).gguf", "\(name)/b.gguf"].map { Data($0.utf8) }))
+                // Targets are always as on disk.
+                #expect(Set(model.symlinks.map { [Data($0.linkPath.utf8), Data($0.target.utf8)] }) == Set([
+                    ["link-\(name)", Self.composed], ["\(name)/link", "\(Self.decomposed)/"], ["plain", "/gone"],
+                ].map { $0.map { Data($0.utf8) } }))
+            }
+        }
+        #expect(PathHelpers.linkTarget(at: "\(folder)/config.json") == nil)
+        #expect(PathHelpers.linkTarget(at: "\(folder)/missing") == nil)
+    }
+
     @Test("A stray model's ID has its path as on disk only if the usual encoding leads to something else")
     func strayPath() throws {
         let (one, other) = try twoPlaces()
@@ -292,7 +371,7 @@ struct AccentEncodingTests {
         let item = try #require(URL(string: "file:///share/caf%C3%A9/a.gguf"))
         try #require(item.path.utf8.elementsEqual("/share/\(Self.composed)/a.gguf".utf8))
         func path(_ place: (String) -> PlaceIdentity?) -> Data {
-            Data(StrayModelScanner.relativePath(of: item, under: root, place: place).utf8)
+            Data(PathHelpers.relativePath(ofListed: item, under: root, place: place).utf8)
         }
         let (composed, decomposed) = (Data("\(Self.composed)/a.gguf".utf8), Data("\(Self.decomposed)/a.gguf".utf8))
         #expect(path { $0.utf8.elementsEqual(item.path.utf8) ? one : other } == composed)

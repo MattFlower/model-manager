@@ -1001,7 +1001,10 @@ public actor TransferEngine {
         guard archive.providerId != .ollama, PathHelpers.isDirectory(at: url) else { return [] }
         let walk = try PathHelpers.walkDirectory(rootURL: url)
         let files = walk.files.filter { $0.sizeBytes > 0 }.map(\.relativePath)
-        let links = walk.symlinks.map(\.linkPath).filter { FileManager.default.fileExists(atPath: url.path + "/" + $0) }
+        let links = walk.symlinks.map(\.linkPath).filter { link in
+            // Not with `FileManager`, which can look at another link whose path only encodes an accent in another way.
+            (try? fileStatus(url.path + "/" + link, followLinks: true)) != nil
+        }
         // An edited manifest can have paths such as `./<name>`. A path with `..` matches nothing, because it can lead out of the
         // folder or, after a link, to another place than its name says.
         let archivedPaths = (archive.files.map(\.relativePath) + archive.symlinks.map(\.linkPath))
@@ -2931,6 +2934,7 @@ public actor TransferEngine {
 
         // Directory model: re-walk live directory to ensure no files/symlinks were added, removed, or modified
         let liveWalk = try Self.walkFolder(of: model)
+        try Self.checkPaths(of: model, in: liveWalk)
         let liveRelPaths = Set(liveWalk.files.map(\.relativePath))
         let expectedRelPaths = Set(expectedFiles.map(\.relativePath))
 
@@ -2964,21 +2968,29 @@ public actor TransferEngine {
         }
     }
 
-    /// Throws if reading or removing the files of `model` would open others instead: see `pathNotOpened`.
-    private static func checkPaths(of model: LocalModel) throws {
-        if let path = pathNotOpened(of: model) {
+    /// Throws if reading, removing or restoring the files of `model` would open others instead: see `pathNotOpened`.
+    private static func checkPaths(of model: LocalModel, in walk: ModelFolderWalk? = nil) throws {
+        if let path = pathNotOpened(of: model, in: walk) {
             throw TransferError.accentEncodingNotSupported(model: model.displayName, path: path)
         }
     }
 
-    /// The path of `model` or of one of its files if `FileManager` would open something else there, such as the file of another
-    /// model: see `PathHelpers.isOpenedByFileManager`.
+    /// The path of `model`, or of one of its files or links, if `FileManager` would open something else there, such as the file
+    /// of another model: see `PathHelpers.isOpenedByFileManager`. Also one of two in the model whose names differ only in how an
+    /// accent is encoded if that can't tell them apart, because they are hard links: restoring would put both in one place.
+    /// `walk` is what the model's folder holds now, if the scan may be out of date.
     static func pathNotOpened(
-        of model: LocalModel, place: (String) -> PlaceIdentity? = PathHelpers.place(ofItemAt:)
+        of model: LocalModel, in walk: ModelFolderWalk? = nil, place: (String) -> PlaceIdentity? = PathHelpers.place(ofItemAt:)
     ) -> String? {
-        ([model.fullPath] + model.files.compactMap(\.absolutePath)).first {
-            !PathHelpers.isOpenedByFileManager($0, place: place)
-        }
+        let folder = model.providerId == .ollama ? model.rootPath : model.fullPath
+        let links = (walk?.symlinks ?? model.symlinks).map { (name: $0.linkPath, path: "\(folder)/\($0.linkPath)") }
+        let items = (walk?.files ?? model.files).map { (name: $0.relativePath, path: $0.absolutePath) } + links
+        let paths = [model.fullPath] + items.compactMap(\.path)
+        if let path = paths.first(where: { !PathHelpers.isOpenedByFileManager($0, place: place) }) { return path }
+        // Two manifests of an Ollama model can name one file, and its names have no accents.
+        guard model.providerId != .ollama else { return nil }
+        var names: Set<String> = [] // Equal however their accents are encoded.
+        return items.first { !names.insert($0.name).inserted }?.path
     }
 
     /// Throws if an Ollama model isn't as in the scan that `model` is from: see `ollamaScanMismatch`.

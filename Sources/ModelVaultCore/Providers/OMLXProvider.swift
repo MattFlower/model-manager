@@ -144,7 +144,7 @@ func scanDirectoryPerModel(
         }
 
         // Treat this directory as a single logical model ONLY if it actually contains weight or incomplete weight files
-        let walk = try PathHelpers.walkModelFolder(rootURL: listedURL, onUnopened: env.unopenedFolders?.add)
+        let walk = try PathHelpers.walkModelFolder(rootURL: listedURL, onUnopened: env.unopenedFolders?.add, place: place)
         let containsModelWeights = walk.files.contains { file in
             let fileName = URL(fileURLWithPath: file.relativePath).lastPathComponent
             return isModelWeightOrIncompleteWeightFile(fileName)
