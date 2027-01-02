@@ -116,10 +116,19 @@ public struct OllamaProvider: ModelProvider {
     public let displayName = "Ollama"
     public let runningProcessNames = ["ollama", "Ollama"]
 
-    public init() {}
+    private let place: @Sendable (String) -> PlaceIdentity?
+
+    public init() {
+        self.init(place: { PathHelpers.place(ofItemAt: $0) })
+    }
+
+    /// `place` is a parameter so that tests don't need a network share.
+    init(place: @escaping @Sendable (String) -> PlaceIdentity?) {
+        self.place = place
+    }
 
     public func discoverRoots(env: ProviderEnvironment) async -> [DiscoveredRoot] {
-        dedupeExistingDirectories(possibleRoots(env: env), providerId: id, usesFileManagerPath: true)
+        dedupeExistingDirectories(possibleRoots(env: env), providerId: id, place: place)
     }
 
     /// Where Ollama may keep models, whether or not there is a folder.
@@ -150,10 +159,10 @@ public struct OllamaProvider: ModelProvider {
         readLiveBlobs: (_ modelsRootPath: String, _ otherFolders: [OtherOllamaFolder]) throws -> [BlobsByModel]
             = OllamaProvider.liveLocalBlobs
     ) -> (models: [LocalModel], blobRefCounts: Result<[String: Int], any Error>) {
-        let fm = FileManager.default
-        let rootURL = URL(fileURLWithPath: root.path)
+        let rootURL = PathHelpers.url(ofItemAt: root.path, place: place)
         // Canonical, so that a scan of a folder around this one lists the blobs under the same paths.
-        let blobsRoot = PathHelpers.canonicalFolder(rootURL.appendingPathComponent("blobs"))
+        let blobsFolder = rootURL.appendingPathComponent("blobs")
+        let blobsRoot = PathHelpers.followingLinks(blobsFolder, place: place) ?? blobsFolder
 
         // Step 1: Find the manifests of each model and parse their blob references
         struct ParsedModel {
@@ -165,7 +174,7 @@ public struct OllamaProvider: ModelProvider {
         var parsed: [ParsedModel] = []
         var seenFolders: Set<FileIdentity> = []
 
-        let entriesByName = Dictionary(grouping: Self.manifestEntries(in: rootURL, seenFolders: &seenFolders)) {
+        let entriesByName = Dictionary(grouping: Self.manifestEntries(in: rootURL, seenFolders: &seenFolders, place: place)) {
             OllamaModelName(manifestPath: $0.relativePath)
         }
         for (name, allEntries) in entriesByName {
@@ -177,10 +186,10 @@ public struct OllamaProvider: ModelProvider {
                 digests.formUnion(used)
             }
             // A link can lead to a manifest that is gone. The model still works if it has another one.
-            guard entries.contains(where: { fm.fileExists(atPath: $0.url.path) }) else { continue }
+            guard entries.contains(where: { PathHelpers.itemExists(at: $0.url.path) }) else { continue }
 
             func rank(_ entry: OllamaManifestEntry) -> Int {
-                if !fm.fileExists(atPath: entry.url.path) { return 3 }
+                if !PathHelpers.itemExists(at: entry.url.path) { return 3 }
                 if entry.relativePath == name.defaultManifestPath { return 0 }
                 return entry.isInManifestsFolder ? 1 : 2
             }
@@ -226,7 +235,7 @@ public struct OllamaProvider: ModelProvider {
             // Referenced blobs
             for blobName in item.digests {
                 let blobURL = blobsRoot.appendingPathComponent(blobName)
-                guard fm.fileExists(atPath: blobURL.path) else {
+                guard PathHelpers.itemExists(at: blobURL.path) else {
                     missingBlob = true
                     continue
                 }
@@ -304,7 +313,7 @@ public struct OllamaProvider: ModelProvider {
     public static func liveLocalBlobRefCounts(
         in modelsRootPath: String, otherFolders: [OtherOllamaFolder] = []
     ) throws -> [String: Int] {
-        let manifestsFolders = manifestsFolders(in: URL(fileURLWithPath: modelsRootPath).path)
+        let manifestsFolders = manifestsFolders(in: PathHelpers.url(ofItemAt: modelsRootPath).path)
         guard !manifestsFolders.allSatisfy(isMissing) else { throw UnreadableOllamaManifest(path: manifestsFolders[0]) }
         return refCounts(of: try liveLocalBlobs(in: modelsRootPath, otherFolders: otherFolders))
     }
@@ -312,13 +321,13 @@ public struct OllamaProvider: ModelProvider {
     /// The blobs behind `liveLocalBlobRefCounts`: first those of the models in `modelsRootPath`, then those of each other
     /// folder that counts. Without any folder for manifests, which Ollama deletes when they are empty, there are no models.
     static func liveLocalBlobs(in modelsRootPath: String, otherFolders: [OtherOllamaFolder]) throws -> [BlobsByModel] {
-        let rootPath = URL(fileURLWithPath: modelsRootPath).path
-        let otherPaths = try otherFolders.filter { try $0.sharesBlobs(with: rootPath) }.map { URL(fileURLWithPath: $0.path).path }
+        let rootPath = PathHelpers.url(ofItemAt: modelsRootPath).path
+        let otherPaths = try otherFolders.filter { try $0.sharesBlobs(with: rootPath) }.map { PathHelpers.url(ofItemAt: $0.path).path }
         var seenFolders: Set<FileIdentity> = []
         return try ([rootPath] + otherPaths).map { folder in
             var blobsByModel: BlobsByModel = [:]
             for path in try manifestPaths(in: folder, seenFolders: &seenFolders, onUnreadable: { throw $0 }) {
-                guard let names = blobNames(inManifestAt: URL(fileURLWithPath: path), modelsRootPath: folder) else {
+                guard let names = blobNames(inManifestAt: PathHelpers.url(ofItemAt: path), modelsRootPath: folder) else {
                     throw UnreadableOllamaManifest(path: path)
                 }
                 let name = OllamaModelName(manifestPath: String(path.dropFirst(folder.count + 1)))
@@ -352,7 +361,7 @@ public struct OllamaProvider: ModelProvider {
                     continue
                 }
                 guard !seenFolders.contains(FileIdentity(item)) else { continue }
-                let names = try FileManager.default.contentsOfDirectory(atPath: path).filter { !$0.hasPrefix(".") }
+                let names = try PathHelpers.namesInFolder(at: path).filter { !$0.hasPrefix(".") }
                 seenFolders.insert(FileIdentity(item))
                 itemsToVisit += names.map { path + "/" + $0 }
             } catch {
@@ -380,7 +389,7 @@ public struct OllamaProvider: ModelProvider {
     /// The blobs that `model` uses now, or nil if any of the manifests that the scan found can't be read. If `copiesFolder` is
     /// given, reads the manifests that aren't links from there.
     static func blobNames(usedBy model: LocalModel, copiesFolder: URL? = nil) -> Set<String>? {
-        let rootURL = URL(fileURLWithPath: model.rootPath)
+        let rootURL = PathHelpers.url(ofItemAt: model.rootPath)
         let manifests = model.ollamaManifestFiles.map { (copiesFolder ?? rootURL).appendingPathComponent($0) }
             + model.symlinks.map { rootURL.appendingPathComponent($0.linkPath) }
         var names: Set<String> = []
@@ -457,7 +466,7 @@ public struct OllamaProvider: ModelProvider {
     private static func document(at path: String) -> OllamaManifestDocument? {
         // Reading something else, such as a named pipe, may never end.
         guard let file = try? fileStatus(path, followLinks: true), file.st_mode & S_IFMT == S_IFREG,
-              let data = try? Data(contentsOf: URL(fileURLWithPath: path)) else { return nil }
+              let data = try? Data(contentsOf: PathHelpers.url(ofItemAt: path)) else { return nil }
         return try? JSONDecoder().decode(OllamaManifestDocument.self, from: data)
     }
 
@@ -562,7 +571,7 @@ public struct OllamaProvider: ModelProvider {
     static func linkedBlobName(at path: String, modelsRootPath: String) -> String? {
         var path = path
         for _ in 0..<MAXSYMLINKS { // It can lead there through other links, which can form loops.
-            guard let target = try? FileManager.default.destinationOfSymbolicLink(atPath: path) else { return nil }
+            guard let target = PathHelpers.linkTarget(at: path) else { return nil }
             if let name = blobName(atTarget: target, ofLinkAt: path, modelsRootPath: modelsRootPath) { return name }
             path = fullPath(ofTarget: target, ofLinkAt: path)
         }
@@ -598,15 +607,17 @@ public struct OllamaProvider: ModelProvider {
     }
 
     /// The manifests that a scan lists: files, and links to blobs.
-    private static func manifestEntries(in rootURL: URL, seenFolders: inout Set<FileIdentity>) -> [OllamaManifestEntry] {
+    private static func manifestEntries(
+        in rootURL: URL, seenFolders: inout Set<FileIdentity>, place: (String) -> PlaceIdentity?
+    ) -> [OllamaManifestEntry] {
         manifestPaths(in: rootURL.path, seenFolders: &seenFolders, onUnreadable: { _ in }).compactMap { path in
             let relativePath = String(path.dropFirst(rootURL.path.count + 1))
             let linkedBlob = linkedBlobName(at: path, modelsRootPath: rootURL.path)
             let isFile = (try? fileStatus(path, followLinks: false)).map { $0.st_mode & S_IFMT == S_IFREG } ?? false
             guard linkedBlob != nil || isFile else { return nil }
             // Canonical, like the paths of the blobs.
-            let url = URL(fileURLWithPath: path)
-            let folder = PathHelpers.canonicalFolder(url.deletingLastPathComponent())
+            let url = PathHelpers.url(ofItemAt: path, place: place)
+            let folder = PathHelpers.followingLinks(url.deletingLastPathComponent(), place: place) ?? url.deletingLastPathComponent()
             return OllamaManifestEntry(
                 url: folder.appendingPathComponent(url.lastPathComponent), relativePath: relativePath,
                 linkTarget: linkedBlob.map { linkTarget(toBlob: $0, from: relativePath) }
@@ -620,7 +631,7 @@ public struct OllamaProvider: ModelProvider {
     static func manifestPaths(
         ofModelAt relativePath: String, in modelsRootPath: String, onUnreadable: (String) -> Void = { _ in }
     ) -> [String] {
-        let rootPath = URL(fileURLWithPath: modelsRootPath).path
+        let rootPath = PathHelpers.url(ofItemAt: modelsRootPath).path
         let name = OllamaModelName(manifestPath: relativePath)
         func relative(_ path: String) -> String { String(path.dropFirst(rootPath.count + 1)) }
         var seenFolders: Set<FileIdentity> = []
@@ -635,7 +646,7 @@ public struct OllamaProvider: ModelProvider {
         return listed + name.usualManifestPaths.filter { path in
             let fullPath = rootPath + "/" + path
             do {
-                return try !listedPlaces.contains(PlaceIdentity(fullPath)) && !PathHelpers.isDirectory(at: URL(fileURLWithPath: fullPath))
+                return try !listedPlaces.contains(PlaceIdentity(fullPath)) && !PathHelpers.isDirectory(at: PathHelpers.url(ofItemAt: fullPath))
             } catch let error as POSIXError where [.ENOENT, .ENOTDIR, .ENAMETOOLONG].contains(error.code) {
                 return false // There is certainly nothing.
             } catch {

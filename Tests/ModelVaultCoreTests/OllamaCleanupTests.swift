@@ -372,7 +372,7 @@ struct OllamaCleanupTests {
         #expect(Set(unshared.map(\.relativePath)) == expected)
 
         // A selection of one model shows the same sizes as the model itself.
-        let counts = ProviderRegistry.holderCounts(for: result.models, ollamaRefCounts: [root.path: try result.blobRefCounts.get()])
+        let counts = ProviderRegistry.holderCounts(for: result.models, ollamaRefCounts: [Data(root.path.utf8): try result.blobRefCounts.get()])
         for model in result.models {
             let batch = ProviderRegistry.computeBatchReclaimableBytes(selected: [model], sharedBlobRefCounts: counts)
             #expect(batch == (model.reclaimableBytes, model.sharedBytes))

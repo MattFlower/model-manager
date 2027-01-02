@@ -53,6 +53,24 @@ extension PathHelpers {
         return URL(fileURLWithFileSystemRepresentation: absolutePath, isDirectory: false, relativeTo: nil)
     }
 
+    /// `url`, or another URL for the same path if `FileManager` would open something else with `url`, as it can with one that was
+    /// made with `appendingPathComponent`.
+    static func openableURL(_ url: URL) -> URL {
+        isOpenedByFileManager(url.path) ? url : self.url(ofItemAt: url.path)
+    }
+
+    /// Whether `path` leads to anything. As `fileExists(atPath:)`, which can look at another item whose path only encodes an
+    /// accent in another way.
+    static func itemExists(at path: String) -> Bool { (try? fileStatus(path, followLinks: true)) != nil }
+
+    /// The names of everything in the folder that `path` leads to. As `contentsOfDirectory(atPath:)`, which can list another
+    /// folder whose path only encodes an accent in another way.
+    static func namesInFolder(at path: String) throws -> [String] {
+        if isOpenedByFileManager(path) { return try FileManager.default.contentsOfDirectory(atPath: path) }
+        return try FileManager.default.contentsOfDirectory(at: scannableFolder(url(ofItemAt: path)), includingPropertiesForKeys: nil)
+            .map(\.lastPathComponent)
+    }
+
     /// What `url` leads to if every link in its path is followed, or nil if nothing is there. As `canonicalFolder`, but also right
     /// if `FileManager` can't open that by its path.
     static func followingLinks(_ url: URL, place: (String) -> PlaceIdentity? = place(ofItemAt:)) -> URL? {

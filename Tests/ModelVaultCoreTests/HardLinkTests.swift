@@ -315,7 +315,7 @@ struct HardLinkTests {
         }
         let live = try OllamaProvider.liveLocalBlobRefCounts(in: root.path)
         let after = ProviderRegistry.computeBatchReclaimableBytes(
-            selected: [model], sharedBlobRefCounts: ProviderRegistry.holderCounts(for: [model], ollamaRefCounts: [root.path: live])
+            selected: [model], sharedBlobRefCounts: ProviderRegistry.holderCounts(for: [model], ollamaRefCounts: [Data(root.path.utf8): live])
         )
         #expect(after == (before.reclaimableBytes - bytes, before.remainingSharedBytes + bytes))
     }

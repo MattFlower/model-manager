@@ -19,7 +19,7 @@ enum HuggingFaceSharedBlobStore {
         at repoURL: URL, targetURL explicitTargetURL: URL? = nil, holders: StoreHolders? = nil,
         unopenedFolders: UnopenedFolders? = nil
     ) throws -> ModelFolderWalk {
-        let targetURL = explicitTargetURL ?? PathHelpers.listableFolder(repoURL)
+        let targetURL = explicitTargetURL ?? PathHelpers.scannableFolder(repoURL)
         var walk = try PathHelpers.walkModelFolder(rootURL: targetURL, onUnopened: unopenedFolders?.add)
         let hubURL = repoURL.deletingLastPathComponent()
         var remainingLinks: [SymlinkRecord] = []
@@ -31,7 +31,7 @@ enum HuggingFaceSharedBlobStore {
                 linksByBlob[blobURL, default: []].append(link)
                 continue
             }
-            if link.linkPath.hasPrefix("blobs/"), !FileManager.default.fileExists(atPath: linkURL.path) {
+            if link.linkPath.hasPrefix("blobs/"), !PathHelpers.itemExists(at: linkURL.path) {
                 walk.hasIncomplete = true // The stored file is gone, so this repo is missing one of its blobs.
                 unopenedFolders?.addFolderClosed(onTheWayTo: linkURL)
             }
@@ -88,7 +88,7 @@ enum HuggingFaceSharedBlobStore {
         var attemptsLeft = 3
         while true {
             // A new URL each time, because a URL can keep the attributes it has read.
-            let attrs = PathHelpers.fileAttributes(at: URL(fileURLWithPath: url.path))
+            let attrs = PathHelpers.fileAttributes(at: PathHelpers.url(ofItemAt: url.path))
             // If the file is gone or can't be read by now, reading again could lose what was just read.
             guard let after = try? fileStatus(url.path, followLinks: false) else {
                 // Without a date, nothing was read, so the size isn't that of the file seen before.
@@ -105,7 +105,7 @@ enum HuggingFaceSharedBlobStore {
     /// The files of a walked repo that live in the shared store rather than in the repo folder.
     static func storeBlobs(in files: [ModelFileRecord], ofRepoAt repoURL: URL) -> Set<URL> {
         let store = repoURL.deletingLastPathComponent().appendingPathComponent("blobs").pathComponents
-        return Set(files.compactMap(\.absolutePath).map { URL(fileURLWithPath: $0) }.filter {
+        return Set(files.compactMap(\.absolutePath).map { PathHelpers.url(ofItemAt: $0) }.filter {
             storeEntry($0.pathComponents, in: store) != nil
         })
     }
@@ -180,7 +180,7 @@ enum HuggingFaceSharedBlobStore {
     private static func otherRepos(than repoURL: URL) throws -> [String] {
         let hubURL = repoURL.deletingLastPathComponent()
         let ownEntry = try reachableFileStatus(repoURL.path, followLinks: false).map(FileIdentity.init)
-        return try FileManager.default.contentsOfDirectory(atPath: hubURL.path).filter { $0 != "blobs" }.compactMap { name in
+        return try PathHelpers.namesInFolder(at: hubURL.path).filter { $0 != "blobs" }.compactMap { name in
             let path = hubURL.appendingPathComponent(name).path
             guard let entry = try reachableFileStatus(path, followLinks: false) else { return nil }
             return FileIdentity(entry) == ownEntry ? nil : path
@@ -274,7 +274,6 @@ enum HuggingFaceSharedBlobStore {
     private static func followLinks(
         from folders: [String], linkTargets: [String], found: (_ path: String, _ file: stat) -> Void
     ) throws {
-        let fm = FileManager.default
         var foldersToRead: [(path: String, viaLink: Bool)] = []
         // Whether each folder was reached through a link. Links can form loops, so a folder is read again only when
         // a link leads to it for the first time.
@@ -298,7 +297,7 @@ enum HuggingFaceSharedBlobStore {
         for path in folders { try visit(path, viaLink: false) }
         for path in linkTargets { try visit(path, viaLink: true) }
         while let folder = foldersToRead.popLast() {
-            for name in try fm.contentsOfDirectory(atPath: folder.path) {
+            for name in try PathHelpers.namesInFolder(at: folder.path) {
                 try visit(folder.path + "/" + name, viaLink: folder.viaLink)
             }
         }
@@ -322,7 +321,7 @@ enum HuggingFaceSharedBlobStore {
 
         init(hubURL: URL) {
             self.hubURL = hubURL
-            let hasStore = FileManager.default.fileExists(atPath: hubURL.appendingPathComponent("blobs").path)
+            let hasStore = PathHelpers.itemExists(at: hubURL.appendingPathComponent("blobs").path)
             let links = hasStore ? try? Self.links(inHub: hubURL) : (entriesByFile: [:], toOtherNames: [:])
             entriesByFile = links?.entriesByFile
             linksToOtherNames = links?.toOtherNames ?? [:]
@@ -412,7 +411,7 @@ enum HuggingFaceSharedBlobStore {
             let hub = FileIdentity(try fileStatus(hubURL.path, followLinks: true))
             var entriesByFile: [FileIdentity: Set<HubEntry>] = [:]
             var toOtherNames: [FileIdentity: [FileIdentity: Set<FileIdentity>]] = [:]
-            for name in try FileManager.default.contentsOfDirectory(atPath: hubURL.path) where name != "blobs" {
+            for name in try PathHelpers.namesInFolder(at: hubURL.path) where name != "blobs" {
                 let path = hubURL.appendingPathComponent(name).path
                 guard let item = try reachableFileStatus(path, followLinks: false),
                       let folder = try reachableFileStatus(path) else { continue }
@@ -420,11 +419,11 @@ enum HuggingFaceSharedBlobStore {
                 try followLinks(from: [path], linkTargets: []) { path, file in
                     // A link to another name of a stored file, such as a hard link in a repo, needs only that name. Those are
                     // counted by themselves.
-                    let url = URL(fileURLWithPath: path)
+                    let url = PathHelpers.url(ofItemAt: path)
                     if file.st_nlink == 1 || storeBlob(linkedFrom: url, hubURL: hubURL) != nil {
                         entriesByFile[FileIdentity(file), default: []].insert(entry)
                     } else if let folder = user(
-                        ofLinkAt: url.resolvingSymlinksInPath().path, FileIdentity(file), hub: hub, knownFolders: [entry.folder]
+                        ofLinkAt: (PathHelpers.followingLinks(url) ?? url).path, FileIdentity(file), hub: hub, knownFolders: [entry.folder]
                     ) {
                         toOtherNames[FileIdentity(file), default: [:]][folder, default: []].insert(entry.item)
                     }
@@ -437,12 +436,12 @@ enum HuggingFaceSharedBlobStore {
     /// The `<hub>/blobs/<xx>/<xet-hash>` file that `linkURL` resolves to, or nil if it leads anywhere else.
     private static func storeBlob(linkedFrom linkURL: URL, hubURL: URL) -> URL? {
         let storeURL = hubURL.appendingPathComponent("blobs", isDirectory: true)
-        guard let entry = storeEntry(
-            linkURL.resolvingSymlinksInPath().pathComponents,
-            in: storeURL.resolvingSymlinksInPath().pathComponents
-        ) else { return nil }
+        guard let target = PathHelpers.followingLinks(linkURL), let store = PathHelpers.followingLinks(storeURL),
+              let entry = storeEntry(target.pathComponents, in: store.pathComponents) else { return nil }
         let blobURL = storeURL.appendingPathComponent(entry)
-        guard let file = try? fileStatus(blobURL.path, followLinks: false), isRegularFile(file) else { return nil }
+        guard let file = try? fileStatus(blobURL.path, followLinks: false), isRegularFile(file),
+              // The link may lead to a hub whose path only encodes an accent in another way.
+              PathHelpers.place(ofItemAt: target.path) == PathHelpers.place(ofItemAt: blobURL.path) else { return nil }
         return blobURL
     }
 
@@ -469,10 +468,10 @@ enum HuggingFaceSharedBlobStore {
     /// Returns the shared files the repo no longer needs. A file that can't be hard-linked, such as one on another
     /// volume, keeps its link and isn't returned.
     static func replaceStoreLinks(inRepoAt repoURL: URL, targetURL explicitTargetURL: URL? = nil, files: [ModelFileRecord]) -> Set<URL> {
-        let targetURL = explicitTargetURL ?? PathHelpers.listableFolder(repoURL)
+        let targetURL = explicitTargetURL ?? PathHelpers.scannableFolder(repoURL)
         var replaced = storeBlobs(in: files, ofRepoAt: repoURL)
         for file in files {
-            guard let blobURL = file.absolutePath.map({ URL(fileURLWithPath: $0) }), replaced.contains(blobURL) else { continue }
+            guard let blobURL = file.absolutePath.map({ PathHelpers.url(ofItemAt: $0) }), replaced.contains(blobURL) else { continue }
             if !replaceLink(at: targetURL.appendingPathComponent(file.relativePath), withHardLinkTo: blobURL) {
                 replaced.remove(blobURL)
             }
@@ -530,8 +529,8 @@ enum HuggingFaceSharedBlobStore {
         let storeURL = blobURL.deletingLastPathComponent().deletingLastPathComponent()
         let hubURL = storeURL.deletingLastPathComponent()
         let markerURL = storeURL.appendingPathComponent(".huggingface-shared-blobs")
-        guard (try? String(contentsOf: markerURL, encoding: .utf8)) == "1\n",
-              let manifest = try? String(contentsOf: manifestURL(for: blobURL), encoding: .utf8),
+        guard (try? String(contentsOf: PathHelpers.openableURL(markerURL), encoding: .utf8)) == "1\n",
+              let manifest = try? String(contentsOf: PathHelpers.openableURL(manifestURL(for: blobURL)), encoding: .utf8),
               let store = try? fileStatus(storeURL.path, followLinks: true),
               let blob = try? fileStatus(blobURL.path, followLinks: false) else {
             return nil
