@@ -393,6 +393,20 @@ public struct LocalModel: Encodable, Sendable, Hashable, Identifiable {
         file.isSharedBlob || file.hardLinkID != nil || providerId == .ollama
     }
 
+    /// The keys that an archive of this model can have besides its ID: see `CatalogEntry.entries`. Only the encodings that
+    /// `ignoresAccentEncoding` is about, because a mixed one could still lead to something else.
+    fileprivate var otherArchiveKeys: [String] {
+        ignoresAccentEncoding ? [id.precomposedStringWithCanonicalMapping, id.decomposedStringWithCanonicalMapping] : []
+    }
+
+    /// The archives that archiving this model replaces: the one that `CatalogEntry.entries` lists with it, and any others with
+    /// the same key. `archivesByKey` is from `ArchiveManifest.byKey`.
+    func archives(in archivesByKey: [Data: [ArchiveManifest]]) -> [ArchiveManifest] {
+        if let withID = archivesByKey[Data(id.utf8)] { return withID }
+        func newest(_ archives: [ArchiveManifest]) -> Date { archives.map(\.archivedAt).max() ?? .distantPast }
+        return otherArchiveKeys.compactMap { archivesByKey[Data($0.utf8)] }.max { newest($0) < newest($1) } ?? []
+    }
+
     /// For a Hugging Face model, the hub folder spelled as `FileManager` spelled it in the scan. Looks only at the path, not
     /// at the disk.
     var huggingFaceHubURL: URL {
@@ -492,10 +506,15 @@ public struct ArchiveManifest: Codable, Sendable, Hashable, Identifiable {
         LocalModel.makeID(providerId: providerId, abbreviatedRoot: originalRoot, relativePath: originalRelativePath)
     }
 
-    /// Whether archiving the model with this ID replaces this archive. Compares bytes, because `==` ignores how an accent is
-    /// encoded, and some volumes can hold two models whose paths differ only in that.
+    /// Whether this archive has this ID as its key, so that archiving the model with the ID replaces it. Compares bytes, because
+    /// `==` ignores how an accent is encoded, and some volumes can hold two models whose paths differ only in that.
     func isReplaced(byModelWithID id: String) -> Bool {
         modelKey.utf8.elementsEqual(id.utf8)
+    }
+
+    /// For `LocalModel.archives(in:)`. The keys are in UTF-8, as in `isReplaced`.
+    static func byKey(_ archives: [ArchiveManifest]) -> [Data: [ArchiveManifest]] {
+        Dictionary(grouping: archives) { Data($0.modelKey.utf8) }
     }
 
     /// Older versions take an archive with this key for one of the model that has the key as its ID, and delete it when they
@@ -909,11 +928,8 @@ public struct CatalogEntry: Sendable, Hashable, Identifiable {
         var archiveOfModel: [ID: ArchiveManifest] = [:]
         for id in modelIDs { archiveOfModel[id] = newestArchives.removeValue(forKey: id) }
         for id in modelIDs where archiveOfModel[id] == nil {
-            // Only the encodings that `ignoresAccentEncoding` is about, because a mixed one could still lead to something else.
-            guard let model = localModels[id], model.ignoresAccentEncoding,
-                  let archive = [model.id.precomposedStringWithCanonicalMapping, model.id.decomposedStringWithCanonicalMapping]
-                      .compactMap({ newestArchives[ID(modelID: $0)] }).max(by: { $0.archivedAt < $1.archivedAt })
-            else { continue }
+            guard let archive = localModels[id]?.otherArchiveKeys.compactMap({ newestArchives[ID(modelID: $0)] })
+                .max(by: { $0.archivedAt < $1.archivedAt }) else { continue }
             archiveOfModel[id] = newestArchives.removeValue(forKey: ID(modelID: archive.modelKey))
         }
 

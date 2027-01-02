@@ -190,18 +190,7 @@ public actor TransferEngine {
 
         // Load existing vault manifests for duplicate detection (F4)
         let index = Result { try vault.loadManifestIndex() }
-        let existingArchiveByKey: [Data: ArchiveManifest] = { // In UTF-8, as in `isReplaced`.
-            var map: [Data: ArchiveManifest] = [:]
-            for m in (try? index.get())?.manifests ?? [] {
-                let key = Data(m.modelKey.utf8)
-                if let prev = map[key] {
-                    if m.archivedAt > prev.archivedAt { map[key] = m }
-                } else {
-                    map[key] = m
-                }
-            }
-            return map
-        }()
+        let existingArchives = ArchiveManifest.byKey((try? index.get())?.manifests ?? [])
 
         // Compute transfer bytes (accounting for Ollama blobs already in NAS pool and resumed checkpoints), for each folder in
         // the vault that gets new files, because they can be on different disks.
@@ -215,7 +204,7 @@ public actor TransferEngine {
                 dryRun = []
             }
             let name = MessageText.singleLine(model.displayName)
-            if let existing = existingArchiveByKey[Data(model.id.utf8)] {
+            if let existing = model.archives(in: existingArchives).max(by: { $0.archivedAt < $1.archivedAt }) {
                 let advice = existing.isIncomplete
                     ? "It's missing some of the model's files. Re-archiving will replace it after the new copy is verified."
                     : "Re-archiving will replace the previous archive after the new copy is verified; if local files are unchanged, use \"Free Mac\" instead."
@@ -592,7 +581,7 @@ public actor TransferEngine {
         var totalTransferBytes: Int64 = 0
         var bytesRequiredByVolume: [String: (probePath: String, bytes: Int64)] = [:]
         var seenRestoreOllamaBlobs = Set<String>()
-        var destinations = Set<Data>() // In UTF-8, because `==` also ignores the difference between a K and the sign for kelvin.
+        var destinations = Set<RestorePlace>()
 
         for manifest in manifests {
             let name = MessageText.singleLine(manifest.displayName)
@@ -614,8 +603,7 @@ public actor TransferEngine {
                     continue
                 }
             }
-            // Such as of two archives whose paths differ only in how an accent is encoded, because restoring ignores that.
-            if !destinations.insert(Data(resolvedDestURL.path.utf8)).inserted {
+            if !destinations.insert(RestorePlace(resolvedDestURL)).inserted {
                 warnings.append(SafetyWarning(
                     severity: .blocking,
                     title: "Another selected archive would be restored to the same place as \(name)",
@@ -778,7 +766,39 @@ public actor TransferEngine {
         )
     }
 
-    private enum RestoreDestination {
+    /// Where a restored model goes, to tell whether one would replace another. Two paths can lead to the same place: a Mac's own
+    /// disks ignore case and how accents are encoded, and there can be a link on the way to an Ollama folder.
+    private struct RestorePlace: Hashable {
+        /// The nearest folder above it that is there already.
+        private let folder: FileIdentity?
+        /// From that folder on, and the same for names that are the same on its volume.
+        private let names: [Data]
+
+        init(_ url: URL) {
+            var folderURL = url.deletingLastPathComponent()
+            var names = [url.lastPathComponent]
+            var info = try? fileStatus(folderURL.path, followLinks: true)
+            while info == nil, folderURL.path != "/" {
+                names.append(folderURL.lastPathComponent)
+                folderURL.deleteLastPathComponent()
+                info = try? fileStatus(folderURL.path, followLinks: true)
+            }
+            // Of a link, these would be the values of the volume with the link.
+            let volume = try? PathHelpers.canonicalFolder(folderURL)
+                .resourceValues(forKeys: [.volumeSupportsCaseSensitiveNamesKey, .volumeIsLocalKey])
+            let ignoresCase = volume?.volumeSupportsCaseSensitiveNames != true
+            // `URL` puts accents after their letters already, but leaves others such as the sign for kelvin, which is a K to a
+            // Mac's own disks. A network share may tell those apart.
+            let ignoresEncoding = volume?.volumeIsLocal != false
+            folder = info.map(FileIdentity.init)
+            self.names = names.map { name in
+                let name = ignoresCase ? VaultStore.ignoringCase(name) : name
+                return Data((ignoresEncoding ? name.precomposedStringWithCanonicalMapping : name).utf8)
+            }
+        }
+    }
+
+    enum RestoreDestination {
         /// The concrete path where the model will be placed, and whether the final path component itself was a symlink.
         case resolved(url: URL, throughLeafLink: Bool)
         /// A symlink along the path (or at the leaf) cannot be restored through.
@@ -806,9 +826,16 @@ public actor TransferEngine {
     /// Resolves symlinks along a non-Ollama restore destination so a model whose folder, parent folder, or file is a symlink
     /// (working or broken after cleanup) is restored where the link leads. Blocks if an intermediate link is broken, if a
     /// leaf link's target folder can't be found, if links loop or lead to an ancestor folder, or if a single-file model's link
-    /// requires a folder.
-    private static func resolveRestoreDestination(for url: URL, isSingleFile: Bool) -> RestoreDestination {
+    /// requires a folder. Also blocks if `FileManager` would open something else than what a link leads to, because restoring
+    /// could then replace another model: see `PathHelpers.isOpenedByFileManager`. `place` is there for tests.
+    static func resolveRestoreDestination(
+        for url: URL, isSingleFile: Bool, place: (String) -> PlaceIdentity? = PathHelpers.place(ofItemAt:)
+    ) -> RestoreDestination {
         let fm = FileManager.default
+        let notOpened = "its disk tells apart names that differ only in how an accent is encoded, and macOS can't open what it leads to by its name"
+        func folderLeadingToOpenedPath(_ url: URL) -> URL? {
+            PathHelpers.followingLinks(url, place: place).flatMap { PathHelpers.isOpenedByFileManager($0.path, place: place) ? $0 : nil }
+        }
         let allComponents = PathHelpers.components(url.path)
         guard !allComponents.isEmpty else {
             return .unusableLink(link: url.path, target: url.path, detail: "cannot restore to the root folder")
@@ -847,7 +874,10 @@ public actor TransferEngine {
             if entry.st_mode & S_IFMT == S_IFLNK {
                 let target = (try? fm.destinationOfSymbolicLink(atPath: next.path)) ?? ""
                 if let resolved = try? fileStatus(next.path, followLinks: true), resolved.st_mode & S_IFMT == S_IFDIR {
-                    location = PathHelpers.canonicalFolder(next)
+                    guard let folder = folderLeadingToOpenedPath(next) else {
+                        return .unusableLink(link: next.path, target: target, detail: notOpened)
+                    }
+                    location = folder
                 } else {
                     return .unusableLink(link: next.path, target: target, detail: "the folder it leads to can't be found")
                 }
@@ -916,7 +946,11 @@ public actor TransferEngine {
                   parentInfo.st_mode & S_IFMT == S_IFDIR else {
                 return .unusableLink(link: firstLinkPath, target: firstTarget, detail: "its folder can't be found")
             }
-            currentParent = PathHelpers.canonicalFolder(URL(fileURLWithPath: parentPath))
+            guard let folder = folderLeadingToOpenedPath(PathHelpers.url(ofItemAt: parentPath, place: place)),
+                  PathHelpers.isOpenedByFileManager(folder.path + "/" + targetLeaf, place: place) else {
+                return .unusableLink(link: firstLinkPath, target: firstTarget, detail: notOpened)
+            }
+            currentParent = folder
             current = currentParent.appendingPathComponent(String(targetLeaf))
         }
 
@@ -1608,9 +1642,10 @@ public actor TransferEngine {
             try await database.upsertManifest(manifest, of: vault, vaultId: vaultId)
 
             vault.retryUnfinishedDeletions()
-            // Safely supersede any older archive for the same modelKey now that the new archive is committed (F4)
+            // Safely supersede any older archive of the same model now that the new archive is committed (F4)
             if let existingManifests = try? vault.loadAllManifests() {
-                for older in existingManifests where older.isReplaced(byModelWithID: manifest.modelKey) && older.archiveId != manifest.archiveId {
+                let otherArchives = ArchiveManifest.byKey(existingManifests.filter { $0.archiveId != manifest.archiveId })
+                for older in model.archives(in: otherArchives) {
                     do {
                         try await deleteArchiveWithoutRetries(manifest: older, onWarning: onWarning)
                     } catch {
