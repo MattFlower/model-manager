@@ -145,6 +145,7 @@ struct ProviderTests {
     @Test("Counts the shards that the linked index files of a Hugging Face model name", arguments: [
         (indexes: ["r1/model.safetensors.index.json": 2], shards: 2),
         (indexes: ["r2/model.safetensors.index.json": 2], shards: 2), // Only in another revision than the first one.
+        (indexes: ["r1/model.safetensors.index.json": 2, "r2/model.safetensors.index.json": 2], shards: 2), // Links to one file.
         (indexes: ["r1/text_encoder/model.safetensors.index.json": 2, "r1/transformer/model.safetensors.index.json": 3], shards: 3),
     ])
     func countsHuggingFaceShardsFromIndex(indexes: [String: Int], shards: Int) async throws {
@@ -165,7 +166,7 @@ struct ProviderTests {
         for (path, count) in indexes {
             let names = (0..<count).map { "part-\($0).safetensors" }
             let weightMap = Dictionary(uniqueKeysWithValues: names.map { ("layer.\($0)", $0) })
-            try link(path, to: JSONSerialization.data(withJSONObject: ["weight_map": weightMap]))
+            try link(path, to: JSONSerialization.data(withJSONObject: ["weight_map": weightMap], options: .sortedKeys))
             for name in names {
                 try link("\((path as NSString).deletingLastPathComponent)/\(name)", to: Data("\(path) \(name)".utf8))
             }

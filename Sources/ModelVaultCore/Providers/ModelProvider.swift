@@ -149,12 +149,18 @@ public enum MetadataSniffer {
         // Shard count: read exact referenced shards from *.index.json weight_map if present,
         // or group split-named files (<prefix>-00001-of-0000N.<ext>) by base prefix so unrelated weights are never summed (F7).
         // A repo can have several indexes, such as one per component or revision. As with the names, the largest count is used.
+        // Revisions can link to the same file, which is read only once.
+        var readIndexes: Set<FileIdentity> = []
         meta.shardCount = files.compactMap { file -> Int? in
             let lower = file.relativePath.lowercased()
             guard lower.hasSuffix(".safetensors.index.json") || lower.hasSuffix(".bin.index.json"),
                   let indexURL = file.absolutePath.map({ PathHelpers.url(ofItemAt: $0) })
                     ?? (filesURL ?? directoryURL).map({ PathHelpers.openableURL($0.appendingPathComponent(file.relativePath)) }),
+                  let status = try? fileStatus(indexURL.path, followLinks: true),
+                  !readIndexes.contains(FileIdentity(status)),
                   let data = try? Data(contentsOf: indexURL),
+                  // Only now, because another link may still work if this one is removed meanwhile.
+                  readIndexes.insert(FileIdentity(status)).inserted,
                   let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let weightMap = json["weight_map"] as? [String: String] else { return nil }
             let shards = Set(weightMap.values).count
