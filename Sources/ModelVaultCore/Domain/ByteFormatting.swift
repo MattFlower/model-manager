@@ -39,12 +39,21 @@ public enum PathHelpers {
     }
 
     public static func abbreviateHome(_ path: String, home: String = homeDirectory) -> String {
+        abbreviateHome(path, home: home, place: place(ofItemAt:))
+    }
+
+    /// `place` is a parameter so that tests don't need a network share.
+    static func abbreviateHome(_ path: String, home: String, place: (String) -> PlaceIdentity?) -> String {
         let normalizedHome = home.hasSuffix("/") ? String(home.dropLast()) : home
-        if path == normalizedHome { return "~" }
-        if path.hasPrefix(normalizedHome + "/") {
-            return "~" + String(path.dropFirst(normalizedHome.count))
+        guard path == normalizedHome || path.hasPrefix(normalizedHome + "/") else { return path }
+        // On some network shares, this can be another folder whose path only encodes an accent in another way. On a Mac's own
+        // disks it is the home folder, and has to be shortened: the IDs of models and archives have the `~`. If the disk can't
+        // tell, such as when the share was just disconnected, the full path is right for both.
+        let start = String(path.prefix(normalizedHome.count))
+        if !start.utf8.elementsEqual(normalizedHome.utf8) {
+            guard let folder = place(start), folder == place(normalizedHome) else { return path }
         }
-        return path
+        return "~" + String(path.dropFirst(normalizedHome.count))
     }
 
     /// Produces an SMB/Windows/APFS-safe directory slug bounded by UTF-8 byte length (never exceeding filesystem limits).

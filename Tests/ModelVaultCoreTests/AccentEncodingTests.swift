@@ -277,6 +277,37 @@ struct AccentEncodingTests {
         }
     }
 
+    @Test("A path isn't shortened to ~ if it is in another folder than the home folder, whose path only encodes an accent in another way")
+    func otherHome() throws {
+        let (one, other) = try twoPlaces()
+        let (composed, decomposed) = ("/share/\(Self.composed)", "/share/\(Self.decomposed)")
+        for (home, sibling) in [(composed, decomposed), (decomposed, composed)] {
+            func shortened(_ path: String, _ siblingPlace: PlaceIdentity?, homePlace: PlaceIdentity? = one) -> Data {
+                Data(PathHelpers.abbreviateHome(path, home: home) { $0.utf8.elementsEqual(home.utf8) ? homePlace : siblingPlace }.utf8)
+            }
+            for rest in ["", "/models", "/models/\(Self.composed)"] {
+                for siblingPlace in [other, nil, one] { #expect(shortened(home + rest, siblingPlace) == Data("~\(rest)".utf8)) }
+                for siblingPlace in [other, nil] { #expect(shortened(sibling + rest, siblingPlace) == Data((sibling + rest).utf8)) }
+                #expect(shortened(sibling + rest, one) == Data("~\(rest)".utf8)) // As on a Mac's own disks.
+                // As on a share that was just disconnected.
+                #expect(shortened(home + rest, nil, homePlace: nil) == Data("~\(rest)".utf8))
+                #expect(shortened(sibling + rest, nil, homePlace: nil) == Data((sibling + rest).utf8))
+            }
+            #expect(shortened(sibling + "s/models", one) == Data((sibling + "s/models").utf8))
+        }
+    }
+
+    @Test("On a Mac's own disk, a path in the home folder is shortened to ~ however its accents are encoded")
+    func homeOnOwnDisk() throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        let homes = [Self.composed, Self.decomposed].map { sandbox.homeURL.path + "/" + $0 }
+        try #require(mkdir(homes[0], 0o755) == 0)
+        for home in homes {
+            for path in homes { #expect(PathHelpers.abbreviateHome(path + "/models", home: home) == "~/models") }
+        }
+    }
+
     @Test("A list of paths can have two that differ only in how an accent is encoded")
     func listOfPaths() {
         let (composed, decomposed) = ("/share/\(Self.composed)", "/share/\(Self.decomposed)")
