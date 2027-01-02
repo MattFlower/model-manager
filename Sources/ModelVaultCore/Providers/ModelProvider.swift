@@ -149,7 +149,7 @@ public enum MetadataSniffer {
             let lower = $0.relativePath.lowercased()
             return lower.hasSuffix(".safetensors.index.json") || lower.hasSuffix(".bin.index.json")
         }),
-           let indexURL = indexFile.absolutePath.map({ URL(fileURLWithPath: $0) })
+           let indexURL = indexFile.absolutePath.map({ PathHelpers.url(ofItemAt: $0) })
                 ?? directoryURL?.appendingPathComponent(indexFile.relativePath),
            let data = try? Data(contentsOf: indexURL),
            let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -205,13 +205,13 @@ public enum MetadataSniffer {
     }
 
     private static func findConfigJSON(in directory: URL, files: [ModelFileRecord]) -> URL? {
-        let direct = directory.appendingPathComponent("config.json")
-        if FileManager.default.fileExists(atPath: direct.path) {
+        let direct = PathHelpers.url(ofItemAt: directory.appendingPathComponent("config.json").path)
+        if (try? fileStatus(direct.path, followLinks: true)) != nil {
             return direct
         }
         if let match = files.first(where: { URL(fileURLWithPath: $0.relativePath).lastPathComponent == "config.json" }),
            let abs = match.absolutePath {
-            return URL(fileURLWithPath: abs)
+            return PathHelpers.url(ofItemAt: abs)
         }
         return nil
     }
@@ -359,15 +359,13 @@ public final class ProviderRegistry: Sendable {
             var seenPaths: Set<Data> = [] // In UTF-8, as in `holderCounts`.
             let claimedRoots = (claimedCanonicalPaths + providerPaths).filter { seenPaths.insert(Data($0.utf8)).inserted }
             let strayScanner = StrayModelScanner(claimedRoots: claimedRoots)
-            var failedPaths: Set<Data> = [] // In UTF-8 too.
-            for dir in includeStrayScanIn {
-                let expanded = env.expand(dir)
+            for location in PathHelpers.withoutRepeats(includeStrayScanIn.map(env.expand)) {
                 do {
-                    allModels.append(contentsOf: try await strayScanner.scan(directory: expanded, env: env))
-                } catch where failedPaths.insert(Data(expanded.utf8)).inserted {
-                    let name = URL(fileURLWithPath: expanded).lastPathComponent
-                    warnings.append(Self.couldNotScan("\(ProviderID.stray.displayName) (\(name))", at: expanded, error))
-                } catch {} // The same location was given twice.
+                    allModels.append(contentsOf: try await strayScanner.scan(directory: location, env: env))
+                } catch {
+                    let name = URL(fileURLWithPath: location).lastPathComponent
+                    warnings.append(Self.couldNotScan("\(ProviderID.stray.displayName) (\(name))", at: location, error))
+                }
                 if let warning = unopenedFolders.takeWarning() { warnings.append(warning) }
             }
         }

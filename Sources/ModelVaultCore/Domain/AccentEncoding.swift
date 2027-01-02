@@ -30,4 +30,39 @@ extension PathHelpers {
         let openedPath = pathOpenedByFileManager(path)
         return openedPath.utf8.elementsEqual(path.utf8) || place(openedPath) == place(path)
     }
+
+    /// The URL of what is at `path`. It is the one that `URL(fileURLWithPath:)` makes, with each accent after its letter, unless
+    /// that leads to something else. Then it keeps the path as it is, and so do the URLs that `FileManager` lists in it, but not
+    /// those made from it, such as with `appendingPathComponent`: of those, only `path` can be relied on.
+    static func url(ofItemAt path: String, place: (String) -> PlaceIdentity? = place(ofItemAt:)) -> URL {
+        let absolutePath = isAbsolute(path) ? path : FileManager.default.currentDirectoryPath + "/" + path
+        if isOpenedByFileManager(absolutePath, place: place) { return URL(fileURLWithPath: path) }
+        return URL(fileURLWithFileSystemRepresentation: absolutePath, isDirectory: false, relativeTo: nil)
+    }
+
+    /// `paths` without repeats, and without those that only encode an accent in another way than an earlier one and lead to the
+    /// same item, as on a Mac's own disks.
+    static func withoutRepeats(_ paths: [String], place: (String) -> PlaceIdentity? = place(ofItemAt:)) -> [String] {
+        paths.reduce(into: []) { distinct, path in
+            let isRepeat = distinct.contains {
+                if $0.utf8.elementsEqual(path.utf8) { return true }
+                guard $0 == path, let earlierPlace = place($0) else { return false }
+                return earlierPlace == place(path)
+            }
+            if !isRepeat { distinct.append(path) }
+        }
+    }
+}
+
+/// For lists of paths. These compare in UTF-8, because two folders can have paths that are equal as strings but not as bytes.
+extension [String] {
+    /// Adds `path` unless the list has it already.
+    public mutating func addPath(_ path: String) {
+        if !contains(where: { $0.utf8.elementsEqual(path.utf8) }) { append(path) }
+    }
+
+    public mutating func removePaths(_ paths: [String]) {
+        let removed = Set(paths.map { Data($0.utf8) })
+        removeAll { removed.contains(Data($0.utf8)) }
+    }
 }
