@@ -72,7 +72,7 @@ struct ModelVaultApp: App {
                 } else {
                     Text("Local Models: \(ByteFormatting.format(appState.totalLocalModelBytes))")
                         .font(.headline)
-                    Text(appState.isVaultConnected ? "Share Connected" : "Share Disconnected")
+                    Text(appState.isVaultConnected ? "Share Connected" : appState.isFindingVault ? "Checking Share…" : "Share Disconnected")
                         .font(.caption)
                         .foregroundStyle(appState.isVaultConnected ? .green : .orange)
                     Divider()
