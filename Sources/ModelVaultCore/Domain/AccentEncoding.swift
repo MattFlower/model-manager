@@ -67,6 +67,27 @@ extension PathHelpers {
         isSymlink(at: url) ? followingLinks(url, place: place) ?? url : url
     }
 
+    /// The path in the folder at `rootURL` of an item that was found by listing that folder or those in it.
+    /// `relativePath(of:under:)` always encodes accents in the same way, and archives have them like that. But where that path
+    /// leads to something else, such as another model or file, this is the path as it is on disk, to tell the two apart.
+    static func relativePath(
+        ofListed itemURL: URL, under rootURL: URL, place: (String) -> PlaceIdentity? = place(ofItemAt:)
+    ) -> String {
+        let path = relativePath(of: itemURL, under: rootURL)
+        if isOpenedByFileManager(itemURL.path, place: place) { return path }
+        let pathOnDisk = components(itemURL.path).suffix(components(path).count).joined(separator: "/")
+        return pathOnDisk == path ? pathOnDisk : path
+    }
+
+    /// Where the link at `path` says that it leads, or nil if it can't be read. As `destinationOfSymbolicLink`, which can read
+    /// another link whose path only encodes an accent in another way.
+    static func linkTarget(at path: String) -> String? {
+        var target = [CChar](repeating: 0, count: Int(PATH_MAX))
+        let length = readlink(path, &target, target.count)
+        guard length >= 0 else { return nil }
+        return String(decoding: target.prefix(length).map(UInt8.init(bitPattern:)), as: UTF8.self)
+    }
+
     /// `paths` without repeats, and without those that only encode an accent in another way than an earlier one and lead to the
     /// same item, as on a Mac's own disks.
     static func withoutRepeats(_ paths: [String], place: (String) -> PlaceIdentity? = place(ofItemAt:)) -> [String] {

@@ -270,6 +270,15 @@ public enum PathHelpers {
         rootURL: URL,
         onUnopened: ((URL, any Error) -> Void)? = nil
     ) throws -> (files: [ModelFileRecord], symlinks: [SymlinkRecord], totalBytes: Int64, allocatedBytes: Int64, latestModified: Date?, latestAccessed: Date?, hasIncomplete: Bool) {
+        try walkDirectory(rootURL: rootURL, onUnopened: onUnopened, place: place(ofItemAt:))
+    }
+
+    /// `place` is a parameter so that tests don't need a network share.
+    static func walkDirectory(
+        rootURL: URL,
+        onUnopened: ((URL, any Error) -> Void)?,
+        place: (String) -> PlaceIdentity?
+    ) throws -> (files: [ModelFileRecord], symlinks: [SymlinkRecord], totalBytes: Int64, allocatedBytes: Int64, latestModified: Date?, latestAccessed: Date?, hasIncomplete: Bool) {
         let rootURL = listableFolder(rootURL)
         let fm = FileManager.default
         var files: [ModelFileRecord] = []
@@ -312,7 +321,7 @@ public enum PathHelpers {
             }
             if isIncompleteFile(name: name) { hasIncomplete = true }
 
-            let rel = relativePath(of: itemURL, under: rootURL)
+            let rel = relativePath(ofListed: itemURL, under: rootURL, place: place)
             let values = try? itemURL.resourceValues(forKeys: [
                 .isSymbolicLinkKey,
                 .isRegularFileKey,
@@ -325,7 +334,7 @@ public enum PathHelpers {
             ])
 
             if values?.isSymbolicLink == true {
-                if let target = try? fm.destinationOfSymbolicLink(atPath: itemURL.path) {
+                if let target = linkTarget(at: itemURL.path) {
                     symlinks.append(SymlinkRecord(linkPath: rel, target: target))
                 }
                 continue
