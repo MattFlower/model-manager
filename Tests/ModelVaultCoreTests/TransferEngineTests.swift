@@ -2718,6 +2718,26 @@ struct TransferEngineTests {
         #expect(warnings.contains { $0.severity == .blockingModel && $0.detail.contains("rev1/model.safetensors") })
     }
 
+    @Test("A model can be freed if a link's target only encodes an accent in another way than in the archive (MM-97)")
+    func linkTargetInOtherAccentEncoding() async throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        try sandbox.writeFile("my-models/A/caf\u{E9}.safetensors", data: Data(repeating: 0x35, count: 4096))
+        let links = ["there": ".safetensors", "gone": ".gguf"]
+        let folder = sandbox.homeURL.path + "/my-models/A/"
+        for (link, suffix) in links { try #require(symlink("caf\u{E9}" + suffix, folder + link) == 0) }
+        let model = try #require(await ProviderRegistry().scanAll(env: sandbox.environment(), customFolders: ["~/my-models"]).models.first)
+        let engine = TransferEngine(vault: VaultStore(rootURL: sandbox.vaultURL), database: try CatalogDatabase(path: sandbox.dbURL.path))
+        var options = testOptions(home: sandbox.homeURL)
+        options.keepLocalCopyOnArchive = true
+        let archive = try await engine.archive(model: model, options: options)
+        for (link, suffix) in links {
+            try #require(unlink(folder + link) == 0 && symlink("cafe\u{301}" + suffix, folder + link) == 0)
+        }
+        _ = try await engine.freeLocalSpaceIfArchived(model: model, manifest: archive)
+        #expect(!FileManager.default.fileExists(atPath: model.fullPath))
+    }
+
     private struct LinkAddedWhileStaging: TransferFaultHook {
         let link: String
         func beforeCopyFile(relativePath: String, destinationURL: URL) async throws {
@@ -2750,11 +2770,12 @@ struct TransferEngineTests {
         func beforeLastCheck(ofLocalCopyAt url: URL) async throws { try change(url) }
     }
 
-    @Test("A local copy stays if it changes while its files are compared with the archive (MM-97)", arguments: 0..<6)
+    @Test("A local copy stays if it changes while its files are compared with the archive (MM-97)", arguments: 0..<7)
     func changedWhileComparing(change: Int) async throws {
         let sandbox = try SyntheticSandbox()
         defer { sandbox.cleanup() }
         let weights = try sandbox.writeFile("my-models/A/model.safetensors", data: Data(repeating: 0x35, count: 4096))
+        try sandbox.writeFile("my-models/A/sub/config.json", data: Data("{}".utf8))
         let link = sandbox.homeURL.path + "/my-models/A/link"
         try #require(symlink("/gone/caf\u{E9}", link) == 0)
         let model = try #require(await ProviderRegistry().scanAll(env: sandbox.environment(), customFolders: ["~/my-models"]).models.first)
@@ -2771,13 +2792,17 @@ struct TransferEngineTests {
                 try FileManager.default.setAttributes([.modificationDate: date], ofItemAtPath: file.path)
             case 4: // Equal to the other target as a string.
                 try #require(unlink(link) == 0 && symlink("/gone/cafe\u{301}", link) == 0)
+            case 5: // Moved away and back.
+                let moved = folder.deletingLastPathComponent().appendingPathComponent("moved")
+                try FileManager.default.moveItem(at: folder.appendingPathComponent("sub"), to: moved)
+                try FileManager.default.moveItem(at: moved, to: folder.appendingPathComponent("sub"))
             default: break
             }
         }
         let engine = TransferEngine(
             vault: VaultStore(rootURL: sandbox.vaultURL), database: try CatalogDatabase(path: sandbox.dbURL.path), faultHook: hook
         )
-        if change == 5 { // Nothing changes.
+        if change == 6 { // Nothing changes.
             _ = try await engine.archive(model: model, options: testOptions(home: sandbox.homeURL))
             #expect(!FileManager.default.fileExists(atPath: model.fullPath))
             return

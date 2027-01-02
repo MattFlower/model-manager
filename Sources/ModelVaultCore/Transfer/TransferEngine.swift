@@ -2965,6 +2965,19 @@ public actor TransferEngine {
         if Set(liveWalk.symlinks) != Set(expectedSymlinks) {
             throw TransferError.localContentChanged(model: model.displayName, detail: "symlinks changed on disk")
         }
+        // Targets that only encode an accent in another way are equal as strings. A restore can change that, which is fine unless
+        // they lead to different items, as they can on some network shares.
+        let expectedTargets = Dictionary(expectedSymlinks.map { ($0.linkPath, $0.target) }, uniquingKeysWith: { first, _ in first })
+        for link in liveWalk.symlinks {
+            guard let expected = expectedTargets[link.linkPath], !expected.utf8.elementsEqual(link.target.utf8) else { continue }
+            let folder = (model.fullPath + "/" + link.linkPath as NSString).deletingLastPathComponent
+            func place(_ target: String) -> PlaceIdentity? {
+                PathHelpers.place(ofItemAt: PathHelpers.isAbsolute(target) ? target : folder + "/" + target)
+            }
+            if place(expected) != place(link.target) {
+                throw TransferError.localContentChanged(model: model.displayName, detail: "\(link.linkPath) links to another file")
+            }
+        }
 
         let expectedByPath = Dictionary(uniqueKeysWithValues: expectedFiles.map { ($0.relativePath, $0) })
         for liveFile in liveWalk.files {
@@ -3119,7 +3132,7 @@ public actor TransferEngine {
             let path: Data
             /// Of a link.
             var target: Data?
-            /// Of a file: its device, number, size, and when its contents and attributes changed. The last can't be set by a
+            /// Of a file or folder: its device, number, size, and when its contents and attributes changed. The last can't be set by a
             /// program that keeps the date of what it copies.
             var status: [Int] = []
         }
@@ -3130,7 +3143,7 @@ public actor TransferEngine {
         /// in between.
         init(of model: LocalModel) throws {
             let folder = URL(fileURLWithPath: model.fullPath)
-            var filePaths = HuggingFaceSharedBlobStore.storeBlobs(of: model).map(\.path)
+            var paths = HuggingFaceSharedBlobStore.storeBlobs(of: model).map(\.path)
             if PathHelpers.isDirectory(at: folder) {
                 var problem: TransferError?
                 let walk = try PathHelpers.walkDirectory(
@@ -3142,11 +3155,19 @@ public actor TransferEngine {
                 )
                 if let problem { throw problem }
                 items = Set(walk.symlinks.map { Item(path: Data($0.linkPath.utf8), target: Data($0.target.utf8)) })
-                filePaths += walk.files.compactMap(\.absolutePath)
+                paths += walk.files.compactMap(\.absolutePath)
+                // After the files, because the date of a folder tells if something was added since it was listed. It also tells
+                // if something was moved away and back.
+                var folders: Set<String> = [""]
+                for item in walk.files.map(\.relativePath) + walk.symlinks.map(\.linkPath) {
+                    var parent = (item as NSString).deletingLastPathComponent
+                    while folders.insert(parent).inserted { parent = (parent as NSString).deletingLastPathComponent }
+                }
+                paths += folders.map { model.fullPath + "/" + $0 }
             } else {
-                filePaths.append(folder.path)
+                paths.append(folder.path)
             }
-            for path in filePaths {
+            for path in paths {
                 // Nil if it's gone.
                 let status = (try? fileStatus(path, followLinks: false)).map { info in
                     [
