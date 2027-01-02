@@ -10,12 +10,12 @@ struct VolumeRefreshTests {
     func showsAnswersAsTheyCome() async {
         let disk = HeldAnswers<MountedVolumeInfo?>(), external = HeldAnswers<[MountedVolumeInfo]>()
         let connection = HeldAnswers<Bool>(), vault = HeldAnswers<MountedVolumeInfo?>()
-        let state = await idleState(VolumeQueries(
-            localDisk: { disk.ask() },
-            externalVolumes: { external.ask() },
-            isAccessible: { _ in connection.ask() },
-            vaultVolume: { _ in vault.ask() }
-        ))
+        var volumes = VolumeQueries.nothing
+        volumes.localDisk = { disk.ask() }
+        volumes.externalVolumes = { external.ask() }
+        volumes.isAccessible = { _ in connection.ask() }
+        volumes.vaultVolume = { _ in vault.ask() }
+        let state = await idleState(volumes)
         state.config.vaultPath = "/vault"
         state.refreshVolumes()
         await connection.waitUntilAsked(1)
@@ -115,9 +115,9 @@ struct VolumeRefreshTests {
         #expect(state.useVault(at: "/old"))
         state.refreshVolumes()
         #expect(state.useVault(at: "/new"))
-        await old.waitUntilAsked(1)
-        old.answer(0, true)
+        old.answerRest(true)
         for _ in 0..<20 { try? await Task.sleep(for: .milliseconds(1)) }
+        #expect(old.askedCount == 0)
         #expect(!state.isVaultConnected)
         #expect(state.isFindingVault)
     }
@@ -151,15 +151,6 @@ struct VolumeRefreshTests {
         #expect(state.vaultVolume?.name == "Second")
     }
 
-    /// After the refresh that `AppState` starts by itself, without a vault.
-    private func idleState(_ volumes: VolumeQueries) async -> AppState {
-        let state = AppState(config: AppConfig(), database: nil, volumes: volumes, watchesVolumes: false) { _, _ in
-            ScanResult(models: [], roots: [], installStatuses: [:], sharedBlobRefCounts: [:])
-        }
-        await wait { state.scanResult != nil && !state.isScanning }
-        return state
-    }
-
     private func volume(_ name: String) -> MountedVolumeInfo {
         MountedVolumeInfo(
             name: name, mountPath: "/\(name)", totalBytes: 2, availableBytes: 1,
@@ -171,18 +162,29 @@ struct VolumeRefreshTests {
 extension VolumeQueries {
     /// Finds no volumes, without asking macOS, which can take seconds to answer while other tests mount disks.
     static let nothing = VolumeQueries(
-        localDisk: { nil }, externalVolumes: { [] }, isAccessible: { _ in false }, vaultVolume: { _ in nil }
+        localDisk: { nil }, externalVolumes: { [] }, isAccessible: { _ in false }, vaultVolume: { _ in nil },
+        vaultPath: { $0.path }, setUpVault: { _ in }
     )
+}
+
+/// After the refresh that `AppState` starts by itself, without a vault.
+@MainActor
+func idleState(_ volumes: VolumeQueries, configURL: URL? = nil, database: CatalogDatabase? = nil) async -> AppState {
+    let state = AppState(config: AppConfig(), configURL: configURL, database: database, volumes: volumes, watchesVolumes: false) { _, _ in
+        ScanResult(models: [], roots: [], installStatuses: [:], sharedBlobRefCounts: [:])
+    }
+    await wait { state.scanResult != nil && !state.isScanning }
+    return state
 }
 
 /// Until the time limit of the test.
 @MainActor
-private func wait(until condition: () -> Bool) async {
+func wait(until condition: () -> Bool) async {
     while !condition(), !Task.isCancelled { try? await Task.sleep(for: .milliseconds(1)) }
 }
 
 /// Answers that block the thread that asks until they are given, numbered from 0 in the order in which they are asked for.
-private final class HeldAnswers<Value: Sendable>: @unchecked Sendable {
+final class HeldAnswers<Value: Sendable>: @unchecked Sendable {
     private let condition = NSCondition()
     private var asked = 0
     private var askedOnMainThread = false

@@ -58,8 +58,7 @@ struct OnboardingSheet: View {
                         .buttonStyle(.borderedProminent)
                 } else {
                     Button("Finish Setup") {
-                        state.config.hasCompletedOnboarding = true
-                        state.saveConfig()
+                        state.completeOnboarding()
                         dismiss()
                     }
                     .buttonStyle(.borderedProminent)
@@ -133,7 +132,8 @@ struct OnboardingSheet: View {
                 VStack(alignment: .leading, spacing: 6) {
                     ForEach(state.mountedExternalVolumes) { vol in
                         Button {
-                            state.setVaultFolder(url: URL(fileURLWithPath: vol.mountPath))
+                            // Without `isDirectory`, this would ask the volume, and block while that is slow to answer.
+                            state.setVaultFolder(url: URL(fileURLWithPath: vol.mountPath, isDirectory: true))
                         } label: {
                             HStack {
                                 Image(systemName: vol.isLocal ? "externaldrive" : "externaldrive.connected.to.line.below")
@@ -160,6 +160,7 @@ struct OnboardingSheet: View {
                     .lineLimit(1)
                     .truncationMode(.middle)
                 Spacer()
+                if state.isSettingUpVault { ProgressView().controlSize(.small) }
                 Button("Browse…") {
                     if let url = state.pickFolder(title: "Select Network Share or Vault Folder", startingAt: URL(fileURLWithPath: "/Volumes")) {
                         state.setVaultFolder(url: url)

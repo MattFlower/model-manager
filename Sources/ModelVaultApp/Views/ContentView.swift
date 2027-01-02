@@ -256,7 +256,7 @@ struct ContentView: View {
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .monospacedDigit()
-                    } else if state.isVaultConnected || state.isFindingVault {
+                    } else if state.isVaultConnected || state.isFindingVault || state.isSettingUpVault {
                         Text(state.isVaultConnected ? "Connected" : "Checking…")
                             .font(.caption)
                             .foregroundStyle(.secondary)

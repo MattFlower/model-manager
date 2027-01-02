@@ -1,14 +1,18 @@
 import Foundation
 import ModelVaultCore
 
-/// What the app asks macOS about volumes. Each of these can take seconds, such as if a network share is slow to answer or if
-/// macOS is still working out how much space it can free up, so none may be called on the main thread.
+/// What the app asks macOS about volumes, and how it sets up a vault on one. Each of these can take seconds, such as if a
+/// network share is slow to answer or if macOS is still working out how much space it can free up, so none may be called on the
+/// main thread.
 struct VolumeQueries: Sendable {
     var localDisk: @Sendable () -> MountedVolumeInfo?
     var externalVolumes: @Sendable () -> [MountedVolumeInfo]
     var isAccessible: @Sendable (VaultStore) -> Bool
     /// The volume that the vault is on, or will be on once its folder is created.
     var vaultVolume: @Sendable (VaultStore) -> MountedVolumeInfo?
+    /// The path of the vault to use if the user chooses this folder.
+    var vaultPath: @Sendable (URL) -> String
+    var setUpVault: @Sendable (VaultStore) throws -> Void
 
     static let live = VolumeQueries(
         localDisk: { VolumeInspector.inspect(path: PathHelpers.homeDirectory) },
@@ -19,7 +23,13 @@ struct VolumeQueries: Sendable {
             // Not its parent if the folder is there but can't be read, because that can be on another volume.
             let exists = FileManager.default.fileExists(atPath: folder.path)
             return VolumeInspector.inspect(path: exists ? folder.path : folder.deletingLastPathComponent().path)
-        }
+        },
+        vaultPath: { folder in
+            // If the user selected a volume root like /Volumes/NAS, automatically place the vault in /Volumes/NAS/ModelVault.
+            let isVault = folder.lastPathComponent == "ModelVault" || VaultStore(rootURL: folder).isInitialized
+            return (isVault ? folder : folder.appendingPathComponent("ModelVault", isDirectory: true)).path
+        },
+        setUpVault: { try $0.ensureInitialized() }
     )
 }
 
