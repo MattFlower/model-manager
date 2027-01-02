@@ -525,14 +525,15 @@ public actor TransferEngine {
     /// keep because that can't be established, by path.
     private static func ollamaBlobUse(
         of models: [LocalModel]
-    ) -> (refCounts: [String: [String: Int]], keptPaths: Set<String>, warnings: [SafetyWarning]) {
-        var refCounts: [String: [String: Int]] = [:]
+    ) -> (refCounts: [Data: [String: Int]], keptPaths: Set<String>, warnings: [SafetyWarning]) {
+        var refCounts: [Data: [String: Int]] = [:]
         var keptPaths: Set<String> = []
         var warnings: [SafetyWarning] = []
-        let modelsByRoot = Dictionary(grouping: models.filter { $0.providerId == .ollama }, by: \.rootPath)
-        for (rootPath, models) in modelsByRoot.sorted(by: { $0.key < $1.key }) {
+        let modelsByRoot = Dictionary(grouping: models.filter { $0.providerId == .ollama }) { Data($0.rootPath.utf8) }
+        for (root, models) in modelsByRoot.sorted(by: { $0.key.lexicographicallyPrecedes($1.key) }) {
+            let rootPath = models[0].rootPath
             do {
-                refCounts[rootPath] = try OllamaProvider.liveLocalBlobRefCounts(
+                refCounts[root] = try OllamaProvider.liveLocalBlobRefCounts(
                     in: rootPath, otherFolders: models[0].otherOllamaFolders
                 )
             } catch {
@@ -2990,6 +2991,14 @@ public actor TransferEngine {
         }
     }
 
+    /// Throws if moving the folder of `model` to the Trash could move another one instead. What is in it goes along, whatever its
+    /// name.
+    public static func checkCanBeTrashed(_ model: LocalModel) throws {
+        guard PathHelpers.isOpenedByFileManager(model.fullPath) else {
+            throw TransferError.accentEncodingNotSupported(model: model.displayName, path: model.fullPath)
+        }
+    }
+
     /// Throws if reading, removing or restoring the files of `model` would open others instead (see `pathNotOpened`), or if
     /// an archive can't hold all that is in its folder (see `unarchivableItem`).
     private static func checkPaths(of model: LocalModel, in walk: ModelFolderWalk? = nil) throws {
@@ -3036,12 +3045,22 @@ public actor TransferEngine {
         let folder = model.providerId == .ollama ? model.rootPath : model.fullPath
         let links = (walk?.symlinks ?? model.symlinks).map { (name: $0.linkPath, path: "\(folder)/\($0.linkPath)") }
         let items = (walk?.files ?? model.files).map { (name: $0.relativePath, path: $0.absolutePath) } + links
-        let paths = [model.fullPath] + items.compactMap(\.path)
+        let paths = [model.fullPath] + items.compactMap(\.path) + pathsUsedByCleanup(of: model)
         if let path = paths.first(where: { !PathHelpers.isOpenedByFileManager($0, place: place) }) { return path }
         // Two manifests of an Ollama model can name one file, and its names have no accents.
         guard model.providerId != .ollama else { return nil }
         var names: Set<String> = [] // Equal however their accents are encoded.
         return items.first { !names.insert($0.name).inserted }?.path
+    }
+
+    /// Where cleanup looks for what it removes, if that isn't where the scan found the files. Links can lead from there to those,
+    /// so one path can be a problem and the other not.
+    private static func pathsUsedByCleanup(of model: LocalModel) -> [String] {
+        switch model.providerId {
+        case .ollama: model.files.map { model.rootPath + "/" + $0.relativePath }
+        case .huggingFace: [model.huggingFaceRepoEntryURL.path]
+        default: []
+        }
     }
 
     /// Throws if an Ollama model isn't as in the scan that `model` is from: see `ollamaScanMismatch`.

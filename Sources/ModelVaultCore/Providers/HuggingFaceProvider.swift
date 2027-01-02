@@ -5,7 +5,16 @@ public struct HuggingFaceProvider: ModelProvider {
     public let displayName = "Hugging Face"
     public let runningProcessNames = ["python", "python3", "mlx_lm.server", "vllm", "text-generation-launcher"]
 
-    public init() {}
+    private let place: @Sendable (String) -> PlaceIdentity?
+
+    public init() {
+        self.init(place: { PathHelpers.place(ofItemAt: $0) })
+    }
+
+    /// `place` is a parameter so that tests don't need a network share.
+    init(place: @escaping @Sendable (String) -> PlaceIdentity?) {
+        self.place = place
+    }
 
     public func discoverRoots(env: ProviderEnvironment) async -> [DiscoveredRoot] {
         var candidates: [(path: String, label: String, source: String)] = []
@@ -14,13 +23,13 @@ public struct HuggingFaceProvider: ModelProvider {
             candidates.append((env.expand(hubCache), "Hugging Face Hub (env)", "env:HUGGINGFACE_HUB_CACHE"))
         }
         if let hfHome = env.envVars["HF_HOME"], !hfHome.isEmpty {
-            let hub = URL(fileURLWithPath: env.expand(hfHome)).appendingPathComponent("hub").path
+            let hub = PathHelpers.url(ofItemAt: env.expand(hfHome), place: place).appendingPathComponent("hub").path
             candidates.append((hub, "Hugging Face Hub (HF_HOME)", "env:HF_HOME"))
         }
         candidates.append((env.expand("~/.cache/huggingface/hub"), "Hugging Face Hub", "default"))
-        for candidate in candidates { env.unopenedFolders?.addIfUnreachable(URL(fileURLWithPath: candidate.path)) }
+        for candidate in candidates { env.unopenedFolders?.addIfUnreachable(PathHelpers.url(ofItemAt: candidate.path, place: place)) }
 
-        return dedupeExistingDirectories(candidates, providerId: id, usesFileManagerPath: true)
+        return dedupeExistingDirectories(candidates, providerId: id, place: place)
     }
 
     public func detectInstallStatus(env: ProviderEnvironment) async -> AppInstallStatus {
@@ -32,7 +41,7 @@ public struct HuggingFaceProvider: ModelProvider {
     }
 
     public func scan(root: DiscoveredRoot, env: ProviderEnvironment, installStatus: AppInstallStatus) async throws -> [LocalModel] {
-        let holders = HuggingFaceSharedBlobStore.StoreHolders(hubURL: URL(fileURLWithPath: root.path))
+        let holders = HuggingFaceSharedBlobStore.StoreHolders(hubURL: PathHelpers.url(ofItemAt: root.path, place: place))
         return try scan(root: root, env: env, installStatus: installStatus, holders: holders)
     }
 
@@ -42,7 +51,7 @@ public struct HuggingFaceProvider: ModelProvider {
         holders: HuggingFaceSharedBlobStore.StoreHolders
     ) throws -> [LocalModel] {
         let fm = FileManager.default
-        let rootURL = PathHelpers.listableFolder(URL(fileURLWithPath: root.path))
+        let rootURL = PathHelpers.scannableFolder(PathHelpers.url(ofItemAt: root.path, place: place), place: place)
         let entries = try fm.contentsOfDirectory(
             at: rootURL,
             includingPropertiesForKeys: [.isDirectoryKey],
@@ -58,12 +67,14 @@ public struct HuggingFaceProvider: ModelProvider {
                 env.unopenedFolders?.addIfUnreachable(entryURL)
                 continue
             }
-            let targetURL = PathHelpers.listableFolder(entryURL)
+            let targetURL = PathHelpers.scannableFolder(entryURL, place: place)
             if let rootIdentity, (try? fileStatus(targetURL.path, followLinks: true)).map(FileIdentity.init) == rootIdentity {
                 continue
             }
 
-            let walk = try HuggingFaceSharedBlobStore.walkRepo(at: entryURL, holders: holders, unopenedFolders: env.unopenedFolders)
+            let walk = try HuggingFaceSharedBlobStore.walkRepo(
+                at: entryURL, targetURL: targetURL, holders: holders, unopenedFolders: env.unopenedFolders
+            )
             if walk.files.isEmpty && walk.symlinks.isEmpty {
                 // List a repo with only links that can't be recorded, so that archiving it says what is wrong.
                 var hasUnrecordedLink = false
@@ -141,7 +152,6 @@ public struct HuggingFaceProvider: ModelProvider {
             return false
         }
 
-        let fm = FileManager.default
         let minRealWeightBytes: Int64 = 1024
 
         // Check regular weight files (excluding .no_exist/ negative-cache markers)
@@ -158,13 +168,9 @@ public struct HuggingFaceProvider: ModelProvider {
             if sym.linkPath.hasPrefix(".no_exist/") { continue }
             let linkName = URL(fileURLWithPath: sym.linkPath).lastPathComponent
             guard isModelWeightOrIncompleteWeightFile(linkName) else { continue }
-            let linkURL = modelURL.appendingPathComponent(sym.linkPath)
-            let resolvedURL = linkURL.resolvingSymlinksInPath()
-            if fm.fileExists(atPath: resolvedURL.path) {
-                let attrs = PathHelpers.fileAttributes(at: resolvedURL)
-                if attrs.size >= minRealWeightBytes {
-                    return false
-                }
+            if let fileURL = PathHelpers.regularFile(modelURL.appendingPathComponent(sym.linkPath)),
+               PathHelpers.fileAttributes(at: fileURL).size >= minRealWeightBytes {
+                return false
             }
         }
 
@@ -183,7 +189,7 @@ public struct HuggingFaceProvider: ModelProvider {
     }
 
     private static func firstSnapshotDirectory(in modelURL: URL) -> URL? {
-        let snapshots = PathHelpers.listableFolder(modelURL.appendingPathComponent("snapshots"))
+        let snapshots = PathHelpers.scannableFolder(PathHelpers.url(ofItemAt: modelURL.appendingPathComponent("snapshots").path))
         guard let entries = try? FileManager.default.contentsOfDirectory(
             at: snapshots,
             includingPropertiesForKeys: [.isDirectoryKey],
@@ -209,25 +215,20 @@ struct LocationFolder: Hashable {
 }
 
 /// The folders that `candidates` lead to, each once. The first path to a folder is its root's `path`, and the rest are its
-/// `otherPaths`.
-///
-/// On some network shares, `FileManager` opens another folder than the one at a path with an accent: see
-/// `PathHelpers.isOpenedByFileManager`. Providers whose scan then reads that other folder set `usesFileManagerPath`, so that the
-/// root stands for the folder that is scanned. A scan with `scanDirectoryPerModel` reads the one at the path.
+/// `otherPaths`. `place` is a parameter so that tests don't need a network share.
 func dedupeExistingDirectories(
     _ candidates: [(path: String, label: String, source: String)],
     providerId: ProviderID,
     isCustom: Bool = false,
-    usesFileManagerPath: Bool = false,
     place: (String) -> PlaceIdentity? = PathHelpers.place(ofItemAt:)
 ) -> [DiscoveredRoot] {
     let existing = candidates.compactMap { item -> (item: (path: String, label: String, source: String), folder: LocationFolder)? in
-        let url = usesFileManagerPath ? URL(fileURLWithPath: item.path) : PathHelpers.url(ofItemAt: item.path, place: place)
+        let url = PathHelpers.url(ofItemAt: item.path, place: place)
         guard PathHelpers.isDirectory(at: url) else { return nil }
         var canonicalPath = url.resolvingSymlinksInPath().path
-        // That puts each accent after its letter too.
-        if !usesFileManagerPath, let folder = PathHelpers.followingLinks(url, place: place)?.path,
-           !PathHelpers.isOpenedByFileManager(folder, place: place) {
+        // That puts each accent after its letter, so it can end up in another folder.
+        if let folder = PathHelpers.followingLinks(url, place: place)?.path,
+           ![url.path, folder].allSatisfy({ PathHelpers.isOpenedByFileManager($0, place: place) }) {
             canonicalPath = folder
         }
         return (item, LocationFolder(canonicalPath: canonicalPath))

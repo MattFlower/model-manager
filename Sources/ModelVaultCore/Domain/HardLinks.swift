@@ -88,7 +88,7 @@ extension PathHelpers {
     static func walkModelFolder(
         rootURL: URL, onUnopened: ((URL, any Error) -> Void)? = nil, place: (String) -> PlaceIdentity? = place(ofItemAt:)
     ) throws -> ModelFolderWalk {
-        let rootURL = listableFolder(rootURL)
+        let rootURL = scannableFolder(rootURL, place: place)
         let walk = try walkDirectory(rootURL: rootURL, onUnopened: onUnopened, place: place)
         var files = walk.files
         var allocatedBytes = walk.allocatedBytes
@@ -122,7 +122,7 @@ extension PathHelpers {
     /// The names that each file with several hard links has in `folder`, relative to it, including names that a walk leaves
     /// out. Doesn't use `FileManager`, which leaves out `._` files.
     static func hardLinkNames(in folder: URL) -> [FileIdentity: [String]] {
-        let folder = listableFolder(folder)
+        let folder = scannableFolder(folder)
         var names: [FileIdentity: [String]] = [:]
         folder.path.withCString { path in
             var roots: [UnsafeMutablePointer<CChar>?] = [UnsafeMutablePointer(mutating: path), nil]

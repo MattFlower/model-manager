@@ -363,6 +363,77 @@ struct AccentEncodingTests {
         #expect(PathHelpers.linkTarget(at: "\(folder)/missing") == nil)
     }
 
+    @Test("The same blob in two Ollama locations is counted for each, unless another model might need it")
+    func blobsOfBothLocations() {
+        let models = [Self.composed, Self.decomposed].map { name in
+            let root = "/share/\(name)", manifest = "manifests/registry.ollama.ai/library/m/latest"
+            return LocalModel(
+                providerId: .ollama, displayName: "m", rootPath: root, relativePath: manifest, fullPath: "\(root)/\(manifest)",
+                totalBytes: 8192, allocatedBytes: 8192, fileCount: 1,
+                files: [ModelFileRecord(relativePath: "blobs/b", absolutePath: "\(root)/blobs/b", sizeBytes: 8192)]
+            )
+        }
+        // The two paths are equal as strings, so they have one count.
+        for (count, expected) in [(nil, (16384, 0)), (1, (16384, 0)), (2, (0, 16384))] as [(Int?, (Int64, Int64))] {
+            let counts = count.map { ["/share/\(Self.composed)/blobs/b": $0] } ?? [:]
+            #expect(ProviderRegistry.computeBatchReclaimableBytes(selected: models, sharedBlobRefCounts: counts) == expected)
+        }
+        #expect(ScanResult(models: models, roots: [], installStatuses: [:], sharedBlobRefCounts: [:]).totalLocalAllocatedBytes == 16384)
+    }
+
+    @Test("The preview knows who uses the blobs of both Ollama locations if they lead to the same folders")
+    func previewOfBothLocations() async throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        _ = try sandbox.createOllamaSharedBlobFixtures()
+        let locations = [Self.composed, Self.decomposed].map { sandbox.homeURL.path + "/" + $0 }
+        try #require(mkdir(locations[0], 0o755) == 0) // Not with `FileManager`, which would put the accent after the letter.
+        for name in ["manifests", "blobs"] {
+            try #require(symlink("../.ollama/models/\(name)", "\(locations[0])/\(name)") == 0)
+        }
+        var models: [LocalModel] = []
+        for (location, name) in zip(locations, ["llama3:8b", "llama3-coder:8b"]) {
+            let scan = await ProviderRegistry(providers: [OllamaProvider()])
+                .scanAll(env: sandbox.environment(extraEnv: ["OLLAMA_MODELS": location]))
+            models.append(try #require(scan.models.first { $0.displayName == name && $0.rootPath.utf8.elementsEqual(location.utf8) }))
+        }
+        let engine = TransferEngine(vault: VaultStore(rootURL: sandbox.vaultURL), database: try CatalogDatabase(path: sandbox.dbURL.path))
+        let report = await engine.preflightArchive(
+            models: models, options: TransferOptions(nasSafetyBufferBytes: 1024 * 1024), checkProcesses: false
+        )
+        // Nothing else uses their files. They share the weights, so those count once.
+        let sizes = Dictionary(models.flatMap(\.files).map { ($0.relativePath, $0.allocatedBytes) }) { size, _ in size }
+        #expect(sizes.count == 5)
+        #expect(report.reclaimableLocalBytes == sizes.values.reduce(0, +))
+    }
+
+    @Test("A model in plain folders is also recognised if the link that cleanup finds it by has such a name")
+    func notOpenedByCleanup() throws {
+        let (one, other) = try twoPlaces()
+        func model(_ providerId: ProviderID, root: String, _ path: String, files: [String], hubPath: String? = nil) -> LocalModel {
+            LocalModel(
+                providerId: providerId, displayName: "M", rootPath: root, relativePath: path, fullPath: "/plain/\(path)",
+                totalBytes: 1, allocatedBytes: 1, fileCount: 1,
+                files: files.map { ModelFileRecord(relativePath: $0, absolutePath: "/plain/\($0)", sizeBytes: 1) },
+                huggingFaceHubPath: hubPath
+            )
+        }
+        let manifest = "manifests/registry.ollama.ai/library/m/latest"
+        for (name, isOpened) in [(Self.composed, false), (Self.decomposed, true)] {
+            let share = "/share/\(name)"
+            let cases = [
+                (model(.ollama, root: share, manifest, files: [manifest, "blobs/b"]), "\(share)/\(manifest)"),
+                (model(.huggingFace, root: "/link", "models--o--m", files: ["blobs/b"], hubPath: share), "\(share)/models--o--m"),
+                (model(.comfyUI, root: share, "llm/m", files: ["a.gguf"]), nil) // Cleanup doesn't use its location.
+            ]
+            for (model, path) in cases {
+                let found = TransferEngine.pathNotOpened(of: model) { $0.unicodeScalars.contains("\u{e9}") ? one : other }
+                #expect(found.map { Data($0.utf8) } == (isOpened ? nil : path.map { Data($0.utf8) }), "\(model.providerId)")
+                #expect(TransferEngine.pathNotOpened(of: model) { _ in one } == nil) // Both lead to the same item.
+            }
+        }
+    }
+
     @Test("A stray model's ID has its path as on disk only if the usual encoding leads to something else")
     func strayPath() throws {
         let (one, other) = try twoPlaces()
@@ -452,6 +523,55 @@ struct AccentEncodingTests {
                     if tellsApart || location == links { #expect(isInFolder(model.fullPath + "/", encodedAs: name), "\(location)") }
                     let file = try #require(model.files.first?.absolutePath)
                     if tellsApart { #expect(isInFolder(file, encodedAs: name), "\(location)") }
+                }
+            }
+        }
+    }
+
+    @Test("A scan of a Hugging Face, Ollama or ComfyUI location keeps its path if the usual encoding leads to something else")
+    func appLocations() async throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        let home = sandbox.homeURL.path
+        // Not with `FileManager`, which would put the accent after the letter.
+        let (folder, link) = ("\(home)/\(Self.composed)", "\(home)/link")
+        try #require(mkdir(folder, 0o755) == 0 && symlink(folder, link) == 0)
+        try sandbox.createHuggingFaceModel()
+        _ = try sandbox.createOllamaSharedBlobFixtures()
+        try sandbox.writeFile("models/checkpoints/a.safetensors", data: Data(count: 10))
+        try sandbox.writeFile("models/llm/b/b.gguf", data: Data(count: 10))
+        for (source, name) in [(".cache/huggingface/hub", "hub"), (".ollama/models", "ollama"), ("models", "models")] {
+            try #require(rename("\(home)/\(source)", "\(folder)/\(name)") == 0)
+        }
+
+        let (one, other) = try twoPlaces()
+        for (tellsApart, name) in [(true, Self.composed), (false, Self.decomposed)] {
+            func isInFolder(_ path: String) -> Bool { Data(path.utf8).range(of: Data("/\(name)/".utf8)) != nil }
+            let place: @Sendable (String) -> PlaceIdentity? = {
+                tellsApart && $0.unicodeScalars.contains("\u{e9}") ? one : other
+            }
+            for location in [folder, link] {
+                let config = "Library/Application Support/ComfyUI/extra_models_config.yaml"
+                try sandbox.writeFile(config, data: Data("base_path: \(location)\n".utf8))
+                let env = sandbox.environment(extraEnv: ["HF_HOME": location, "OLLAMA_MODELS": location + "/ollama"])
+                let providers: [(provider: any ModelProvider, models: Int)] = [
+                    (HuggingFaceProvider(place: place), 1), (OllamaProvider(place: place), 2), (ComfyUIProvider(place: place), 2)
+                ]
+                for (provider, count) in providers {
+                    let comment = Comment(rawValue: "\(provider.displayName), \(location), \(tellsApart)")
+                    let root = try #require(await provider.discoverRoots(env: env).first, comment)
+                    let models = try await provider.scan(root: root, env: env, installStatus: .unknown)
+                    #expect(models.count == count, comment)
+                    // IDs have to stay as they were on a Mac's own disks. Ollama's location is used as it is given.
+                    if location == folder, tellsApart || provider.id != .ollama { #expect(isInFolder(root.path), comment) }
+                    for model in models {
+                        #expect(model.rootPath.utf8.elementsEqual(root.path.utf8), comment)
+                        #expect(model.symlinks.count == (provider.id == .huggingFace ? 2 : 0), comment)
+                        #expect(!model.hasIncompleteFiles && !model.isMetadataStub && !model.files.isEmpty, comment)
+                        #expect(isInFolder(root.canonicalPath), comment)
+                        // On a Mac's own disk, what is found by listing a folder is spelled as on disk, and only links are not.
+                        if tellsApart { #expect(([model.fullPath] + model.files.compactMap(\.absolutePath)).allSatisfy(isInFolder), comment) }
+                    }
                 }
             }
         }

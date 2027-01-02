@@ -153,7 +153,7 @@ struct OllamaSharedBlobsFolderTests {
         #expect(result.models.count == 1)
         let shared = model.files.filter(\.isSharedBlob).map(\.relativePath)
         #expect(shared == ["blobs/\(fixture.sharedBlob)"])
-        let counts = ProviderRegistry.holderCounts(for: [model], ollamaRefCounts: [root.path: try result.blobRefCounts.get()])
+        let counts = ProviderRegistry.holderCounts(for: [model], ollamaRefCounts: [Data(root.path.utf8): try result.blobRefCounts.get()])
         let batch = ProviderRegistry.computeBatchReclaimableBytes(selected: [model], sharedBlobRefCounts: counts)
         #expect(batch == (model.reclaimableBytes, fixture.bytes(fixture.sharedBlob)))
     }

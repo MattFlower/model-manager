@@ -104,7 +104,8 @@ public struct PyTorchProvider: ModelProvider {
     public func discoverRoots(env: ProviderEnvironment) async -> [DiscoveredRoot] {
         var candidates: [(String, String, String)] = []
         if let torchHome = env.envVars["TORCH_HOME"], !torchHome.isEmpty {
-            candidates.append((URL(fileURLWithPath: env.expand(torchHome)).appendingPathComponent("hub/checkpoints").path, "PyTorch Checkpoints (TORCH_HOME)", "env:TORCH_HOME"))
+            let checkpoints = PathHelpers.url(ofItemAt: env.expand(torchHome)).appendingPathComponent("hub/checkpoints").path
+            candidates.append((checkpoints, "PyTorch Checkpoints (TORCH_HOME)", "env:TORCH_HOME"))
         }
         candidates.append((env.expand("~/.cache/torch/hub/checkpoints"), "PyTorch Checkpoints", "default"))
         return dedupeExistingDirectories(candidates, providerId: id)
