@@ -62,6 +62,7 @@ public struct StrayModelScanner: Sendable {
     private let foldersNeededByClaimed: [[Substring]]
     private let networkIdentities: @Sendable (String) -> Set<NetworkFolderIdentity>
     private let networkMounts: @Sendable () -> [NetworkMount]
+    private let place: @Sendable (String) -> PlaceIdentity?
 
     /// Claimed roots on network shares, which can be mounted a second time at another path. Looked up for each scan, because
     /// folders can be replaced and shares mounted between scans.
@@ -89,13 +90,14 @@ public struct StrayModelScanner: Sendable {
         )
     }
 
-    /// `networkIdentities` and `networkMounts` are parameters so that tests don't need a network share.
+    /// `networkIdentities`, `networkMounts` and `place` are parameters so that tests don't need a network share.
     init(
         claimedRoots: [String],
         minimumSingleFileBytes: Int64,
         maxDepth: Int = 4,
         networkIdentities: @escaping @Sendable (String) -> Set<NetworkFolderIdentity>,
-        networkMounts: @escaping @Sendable () -> [NetworkMount]
+        networkMounts: @escaping @Sendable () -> [NetworkMount],
+        place: @escaping @Sendable (String) -> PlaceIdentity? = { PathHelpers.place(ofItemAt: $0) }
     ) {
         self.claimedRoots = claimedRoots
         self.minimumSingleFileBytes = minimumSingleFileBytes
@@ -104,6 +106,7 @@ public struct StrayModelScanner: Sendable {
         self.foldersNeededByClaimed = claimedRoots.flatMap(PathHelpers.foldersNeeded).map(Self.canonicalComponents)
         self.networkIdentities = networkIdentities
         self.networkMounts = networkMounts
+        self.place = place
     }
 
     /// Those of `locations` that go when the local copy of `model` is removed, because they are that copy or are inside it. Call
@@ -115,26 +118,27 @@ public struct StrayModelScanner: Sendable {
     /// Recognises a location on a second mount of a network share too.
     func locationsInsideClaimedRoots(_ locations: [String], env: ProviderEnvironment) -> [String] {
         let claimedOnNetwork = claimedNetworkFolders()
-        return locations.filter { isInsideClaimedRoot(URL(fileURLWithPath: env.expand($0)), claimedOnNetwork) }
+        return locations.filter { isInsideClaimedRoot(url(ofItemAt: env.expand($0)), claimedOnNetwork) }
     }
 
     /// Throws if there is nothing at `directory`, or if it can't be opened. Folders in it that can't be are added to
     /// `env.unopenedFolders`.
     public func scan(directory: String, env: ProviderEnvironment) async throws -> [LocalModel] {
         let fm = FileManager.default
-        let rootURL = URL(fileURLWithPath: directory)
-        guard fm.fileExists(atPath: rootURL.path) else { throw ScanLocationError(at: rootURL.path) }
+        let rootURL = url(ofItemAt: directory)
+        // Not with `FileManager`, which can open something else for the same path.
+        guard let rootInfo = try? fileStatus(rootURL.path, followLinks: true) else { throw ScanLocationError(at: rootURL.path) }
 
         let claimedOnNetwork = claimedNetworkFolders()
         if isInsideClaimedRoot(rootURL, claimedOnNetwork) { return [] }
 
         // Support scanning a specific restored single-file stray target directly without scanning its parent directory (F2)
-        if !PathHelpers.isDirectory(at: rootURL) {
+        if rootInfo.st_mode & S_IFMT != S_IFDIR {
             let name = rootURL.lastPathComponent
             guard isModelWeightFile(name) else { return [] }
             // Spelled as a scan of its folder would list it, so that totals recognise the file if both are scanned.
             let path = (try? rootURL.resourceValues(forKeys: [.canonicalPathKey]))?.canonicalPath ?? rootURL.path
-            let rec = PathHelpers.fileRecord(at: URL(fileURLWithPath: path), relativePath: name)
+            let rec = PathHelpers.fileRecord(at: url(ofItemAt: path), relativePath: name)
             guard rec.sizeBytes >= minimumSingleFileBytes else { return [] }
             let meta = MetadataSniffer.sniff(
                 name: name,
@@ -159,7 +163,9 @@ public struct StrayModelScanner: Sendable {
             )]
         }
 
-        let listedRootURL = PathHelpers.listableFolder(rootURL)
+        // As with `PathHelpers.listableFolder`, but a link can lead to a folder that `FileManager` can't open by its path.
+        let listedRootURL = PathHelpers.isSymlink(at: rootURL)
+            ? url(ofItemAt: Self.path(Self.canonicalComponents(rootURL.path))) : rootURL
         var found: [LocalModel] = []
 
         func walk(_ dirURL: URL, depth: Int) throws {
@@ -195,7 +201,7 @@ public struct StrayModelScanner: Sendable {
                     // If the scanned folder is itself the model, and is a link, the model has the path that the link leads to.
                     // With the link's own path it couldn't be restored, because removing it leaves a broken link there.
                     let effectiveRoot = depth == 0 ? dirURL.deletingLastPathComponent().path : rootURL.path
-                    let rel = depth == 0 ? dirURL.lastPathComponent : Self.relativePath(of: dirURL, under: listedRootURL)
+                    let rel = depth == 0 ? dirURL.lastPathComponent : Self.relativePath(of: dirURL, under: listedRootURL, place: place)
                     let meta = MetadataSniffer.sniff(
                         name: dirURL.lastPathComponent,
                         files: walkResult.files,
@@ -230,14 +236,15 @@ public struct StrayModelScanner: Sendable {
                 let name = item.lastPathComponent
                 if PathHelpers.isIgnoredSystemFile(name: name) || PathHelpers.isSymlink(at: item) { continue }
 
-                if PathHelpers.isDirectory(at: item) {
+                // Not with `PathHelpers.isDirectory`, which looks at the path, where `FileManager` can open something else.
+                if (try? item.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true {
                     // Skip macOS app bundles, git repos, node_modules, build dirs
                     let skipDirs: Set<String> = ["node_modules", ".git", ".build", "DerivedData", "Library"]
                     if name.hasSuffix(".app") || skipDirs.contains(name) { continue }
                     if name.hasSuffix(".mlmodelc") && !containsClaimedRoot(item, claimedOnNetwork) {
                         let walkResult = try PathHelpers.walkModelFolder(rootURL: item, onUnopened: env.unopenedFolders?.add)
                         if walkResult.totalBytes >= minimumSingleFileBytes {
-                            let rel = Self.relativePath(of: item, under: listedRootURL)
+                            let rel = Self.relativePath(of: item, under: listedRootURL, place: place)
                             let meta = ModelMetadata(format: "CoreML", category: "Stray Model", sourceHost: env.hostName)
                             found.append(LocalModel(
                                 providerId: .stray,
@@ -263,7 +270,7 @@ public struct StrayModelScanner: Sendable {
                 } else if isModelWeightFile(name) {
                     let rec = PathHelpers.fileRecord(at: item, relativePath: name)
                     guard rec.sizeBytes >= minimumSingleFileBytes else { continue }
-                    let rel = Self.relativePath(of: item, under: listedRootURL)
+                    let rel = Self.relativePath(of: item, under: listedRootURL, place: place)
                     let meta = MetadataSniffer.sniff(
                         name: name,
                         files: [rec],
@@ -304,6 +311,8 @@ public struct StrayModelScanner: Sendable {
         let pathOnDisk = PathHelpers.components(itemURL.path).suffix(PathHelpers.components(path).count).joined(separator: "/")
         return pathOnDisk == path ? pathOnDisk : path
     }
+
+    private func url(ofItemAt path: String) -> URL { PathHelpers.url(ofItemAt: path, place: place) }
 
     private func claimedNetworkFolders() -> ClaimedNetworkFolders {
         // In UTF-8, because two folders can have names that are equal as strings but not as bytes.

@@ -30,4 +30,34 @@ extension PathHelpers {
         let openedPath = pathOpenedByFileManager(path)
         return openedPath.utf8.elementsEqual(path.utf8) || place(openedPath) == place(path)
     }
+
+    /// The URL of what is at `path`. It is the one that `URL(fileURLWithPath:)` makes, with each accent after its letter, unless
+    /// that leads to something else. Then it keeps the path as it is, and so do the URLs that `FileManager` lists in it, but not
+    /// those made from it, such as with `appendingPathComponent`: of those, only `path` can be relied on.
+    static func url(ofItemAt path: String, place: (String) -> PlaceIdentity? = place(ofItemAt:)) -> URL {
+        let absolutePath = isAbsolute(path) ? path : FileManager.default.currentDirectoryPath + "/" + path
+        if isOpenedByFileManager(absolutePath, place: place) { return URL(fileURLWithPath: path) }
+        return URL(fileURLWithFileSystemRepresentation: absolutePath, isDirectory: false, relativeTo: nil)
+    }
+}
+
+/// For lists of paths. These compare in UTF-8, because two folders can have paths that are equal as strings but not as bytes.
+extension [String] {
+    /// Adds `path` unless the list has it already, or has it with accents encoded in another way and both lead to one item, as
+    /// on a Mac's own disks.
+    public mutating func addPath(_ path: String) { addPath(path, place: PathHelpers.place(ofItemAt:)) }
+
+    mutating func addPath(_ path: String, place: (String) -> PlaceIdentity?) {
+        let isListed = contains {
+            if $0.utf8.elementsEqual(path.utf8) { return true }
+            guard $0 == path, let listedPlace = place($0) else { return false }
+            return listedPlace == place(path)
+        }
+        if !isListed { append(path) }
+    }
+
+    public mutating func removePaths(_ paths: [String]) {
+        let removed = Set(paths.map { Data($0.utf8) })
+        removeAll { removed.contains(Data($0.utf8)) }
+    }
 }

@@ -390,18 +390,17 @@ public final class AppState {
     private func forgetStrayFolders(_ removed: [String]) async {
         let gone = await Task.detached(priority: .userInitiated) {
             let env = ProviderEnvironment()
-            return removed.filter { !FileManager.default.fileExists(atPath: env.expand($0)) }
+            // Not with `FileManager`, which can find another folder whose path only encodes an accent in another way.
+            return removed.filter { Darwin.access(env.expand($0), F_OK) != 0 }
         }.value
-        scannedStrayFolders.removeAll { gone.contains($0) }
+        scannedStrayFolders.removePaths(gone)
     }
 
     public func refreshAll(includeStrayScanIn: [String] = []) async {
         isScanning = true
         defer { isScanning = false }
 
-        for dir in includeStrayScanIn where !scannedStrayFolders.contains(dir) {
-            scannedStrayFolders.append(dir)
-        }
+        for dir in includeStrayScanIn { scannedStrayFolders.addPath(dir) }
 
         refreshVolumes()
         let customFolders = config.customFolders
@@ -658,9 +657,7 @@ public final class AppState {
                         })
                         if manifest.providerId == .stray {
                             // Track the restored stray target path itself — never its parent directory like `~` (F2)
-                            if !scannedStrayFolders.contains(restoredPath) {
-                                scannedStrayFolders.append(restoredPath)
-                            }
+                            scannedStrayFolders.addPath(restoredPath)
                         }
                         succeeded += 1
                     default:

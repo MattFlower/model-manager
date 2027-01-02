@@ -200,6 +200,55 @@ struct AccentEncodingTests {
         #expect(path { _ in nil } == decomposed)
     }
 
+    @Test("A stray scan keeps the path it is given if the usual encoding leads to something else, and only then")
+    func strayLocation() async throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        // Not with `FileManager`, which would put the accent after the letter.
+        let folder = sandbox.homeURL.path + "/" + Self.composed
+        try #require(mkdir(folder, 0o755) == 0)
+        try sandbox.writeFile("\(Self.composed)/sub/a.gguf", data: Data(count: 10))
+        let link = sandbox.homeURL.path + "/link"
+        try #require(symlink(folder, link) == 0)
+
+        let (one, other) = try twoPlaces()
+        func scan(_ location: String, tellsApart: Bool) async throws -> [LocalModel] {
+            try await StrayModelScanner(
+                claimedRoots: [], minimumSingleFileBytes: 1, networkIdentities: { _ in [] }, networkMounts: { [] },
+                place: { tellsApart && $0.unicodeScalars.contains("\u{e9}") ? one : other }
+            ).scan(directory: location, env: sandbox.environment())
+        }
+        for location in [folder, "\(folder)/sub", "\(folder)/sub/a.gguf", link] {
+            let model = try #require(await scan(location, tellsApart: true).first)
+            for path in [model.fullPath, try #require(model.files.first?.absolutePath)] {
+                #expect(Data(path.utf8).suffix(17) == Data("/\(Self.composed)/sub/a.gguf".utf8), "\(location)")
+            }
+        }
+        // As in the IDs of archives.
+        for location in [folder, "\(folder)/sub", "\(folder)/sub/a.gguf"] {
+            let model = try #require(await scan(location, tellsApart: false).first)
+            #expect(model.rootPath.utf8.elementsEqual(URL(fileURLWithPath: model.rootPath).path.utf8), "\(location)")
+        }
+    }
+
+    @Test("A list of paths can have two that differ only in how an accent is encoded, unless both lead to one item")
+    func listOfPaths() throws {
+        let (composed, decomposed) = ("/share/\(Self.composed)", "/share/\(Self.decomposed)")
+        let (one, other) = try twoPlaces()
+        func list(_ place: (String) -> PlaceIdentity?) -> [String] {
+            var paths: [String] = []
+            for path in [composed, decomposed, composed, decomposed] { paths.addPath(path, place: place) }
+            return paths
+        }
+        #expect(list { _ in one }.map { Data($0.utf8) } == [Data(composed.utf8)])
+        for place: (String) -> PlaceIdentity? in [{ $0.utf8.elementsEqual(composed.utf8) ? one : other }, { _ in nil }] {
+            #expect(list(place).map { Data($0.utf8) } == [composed, decomposed].map { Data($0.utf8) })
+        }
+        var paths = [composed, decomposed]
+        paths.removePaths([composed, "/share/other"])
+        #expect(paths.map { Data($0.utf8) } == [Data(decomposed.utf8)])
+    }
+
     @Test("A restored model is listed with its archive, although restoring encodes the accent in another way")
     func restoredModel() async throws {
         let sandbox = try SyntheticSandbox()
