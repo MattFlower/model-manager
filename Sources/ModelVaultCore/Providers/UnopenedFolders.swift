@@ -7,6 +7,7 @@ final class UnopenedFolders: Sendable {
         /// By path in UTF-8, because some volumes can hold two folders whose names are equal as strings but not as bytes.
         var seen: Set<Data> = []
         var new: [(key: Data, path: String, message: String)] = []
+        var settingsWarnings: [SafetyWarning] = []
     }
 
     private static let maxListed = 5
@@ -14,12 +15,35 @@ final class UnopenedFolders: Sendable {
 
     /// Ignores a folder that is gone, because files and folders can come and go during a scan, such as in a download.
     func add(_ url: URL, _ error: any Error) {
-        let code = (error as? CocoaError)?.code
-        guard code != .fileReadNoSuchFile, code != .fileNoSuchFile, (error as? POSIXError)?.code != .ENOENT else { return }
+        guard !Self.isMissing(error) else { return }
         let key = Self.key(url)
         state.withLock {
             guard $0.seen.insert(key).inserted else { return }
             $0.new.append((key, url.path, MessageText.message(of: error)))
+        }
+    }
+
+    /// For an app's settings file that lists model folders, if it can't be read. Ignores a file that doesn't exist.
+    func addSettingsFile(_ url: URL, of app: String, _ error: any Error) {
+        guard !Self.isMissing(error) else { return }
+        let warning = SafetyWarning(
+            severity: .warning,
+            title: "Could not read the settings of \(app)",
+            detail: "\(MessageText.singleLine(url.path)): \(MessageText.message(of: error)) Models in folders that are listed only there may be missing from the list."
+        )
+        state.withLock { $0.settingsWarnings.append(warning) }
+    }
+
+    private static func isMissing(_ error: any Error) -> Bool {
+        let code = (error as? CocoaError)?.code
+        return code == .fileReadNoSuchFile || code == .fileNoSuchFile || (error as? POSIXError)?.code == .ENOENT
+    }
+
+    /// The warnings about settings files added since the last call.
+    func takeSettingsWarnings() -> [SafetyWarning] {
+        state.withLock { state in
+            defer { state.settingsWarnings = [] }
+            return state.settingsWarnings
         }
     }
 

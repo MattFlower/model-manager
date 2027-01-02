@@ -373,6 +373,7 @@ public final class ProviderRegistry: Sendable {
 
         // Only now, because a folder in one location can be another location, which has a warning of its own.
         if let warning = unopenedFolders.takeWarning() { warnings.append(warning) }
+        warnings += unopenedFolders.takeSettingsWarnings()
 
         for idx in allModels.indices {
             let path = "\(allModels[idx].rootPath)/\(allModels[idx].relativePath)"

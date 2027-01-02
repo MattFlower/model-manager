@@ -269,6 +269,22 @@ struct UnopenedFolderTests {
         #expect(result.warnings.first?.detail.contains("/\(folder)/models: ") == true)
     }
 
+    @Test("ComfyUI's settings are named if they can't be read", arguments: ["", "/extra_models_config.yaml"], [0o000, 0o755])
+    func lockedComfySettings(locked: String, permissions: Int) async throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        let folder = "Library/Application Support/ComfyUI"
+        try sandbox.writeFile("elsewhere/models/loras/a.safetensors", data: Data(count: 4096))
+        try sandbox.writeFile("\(folder)/extra_models_config.yaml", data: Data("comfy:\n  base_path: ~/elsewhere\n".utf8))
+        let item = sandbox.homeURL.appendingPathComponent(folder + locked)
+        try FileManager.default.setAttributes([.posixPermissions: permissions], ofItemAtPath: item.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: item.path) }
+        let result = await scanProviders(sandbox)
+        #expect(result.models.count == (permissions == 0 ? 0 : 1))
+        #expect(result.warnings.map(\.title) == (permissions == 0 ? ["Could not read the settings of ComfyUI"] : []))
+        #expect(result.warnings.allSatisfy { $0.detail.contains("/\(folder)/extra_models_config.yaml: ") })
+    }
+
     @Test("A folder of a provider that is also a custom folder is named once")
     func lockedCategoryIsCustomFolder() async throws {
         let sandbox = try SyntheticSandbox()

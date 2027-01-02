@@ -36,7 +36,8 @@ public struct ComfyUIProvider: ModelProvider {
 
         // 1. Parse ~/Library/Application Support/ComfyUI/extra_models_config.yaml for base_path entries
         let extraConfig = env.expand("~/Library/Application Support/ComfyUI/extra_models_config.yaml")
-        if let yamlText = try? String(contentsOfFile: extraConfig, encoding: .utf8) {
+        do {
+            let yamlText = try String(contentsOfFile: extraConfig, encoding: .utf8)
             for basePath in Self.parseBasePathsFromYAML(yamlText) {
                 let expanded = env.expand(basePath)
                 let modelsSub = URL(fileURLWithPath: expanded).appendingPathComponent("models").path
@@ -48,6 +49,8 @@ public struct ComfyUIProvider: ModelProvider {
                     env.unopenedFolders?.addIfUnreachable(URL(fileURLWithPath: expanded))
                 }
             }
+        } catch {
+            env.unopenedFolders?.addSettingsFile(URL(fileURLWithPath: extraConfig), of: displayName, error)
         }
 
         // 2. ComfyUI Desktop shared models folder
