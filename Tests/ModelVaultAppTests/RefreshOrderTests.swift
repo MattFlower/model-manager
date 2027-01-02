@@ -53,7 +53,9 @@ struct RefreshOrderTests {
 
     /// After the refresh that `AppState` starts by itself, which is scan 0.
     private func idleState(_ scans: HeldScans) async -> AppState {
-        let state = AppState(config: AppConfig(), database: nil, volumes: .nothing, watchesVolumes: false) { await scans.scan($1) }
+        let state = AppState(config: AppConfig(), configURL: nil, database: nil, volumes: .nothing, watchesVolumes: false) {
+            await scans.scan($1)
+        }
         await scans.waitUntilStarted(0)
         await scans.finish(0)
         while state.scanResult == nil || state.isScanning { await Task.yield() }

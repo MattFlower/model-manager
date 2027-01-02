@@ -15,6 +15,7 @@ struct SettingsView: View {
                         .lineLimit(1)
                         .truncationMode(.middle)
                     Spacer()
+                    if state.isSettingUpVault { ProgressView().controlSize(.small) }
                     Button("Choose…") {
                         if let url = state.pickFolder(title: "Choose Vault Location on Network Share", startingAt: URL(fileURLWithPath: "/Volumes")) {
                             state.setVaultFolder(url: url)

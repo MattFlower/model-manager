@@ -68,6 +68,7 @@ public struct PendingTransferRequest: Identifiable {
 public final class AppState {
     // Configuration & Infrastructure
     public var config: AppConfig
+    private let configURL: URL?
     private let scan: Scan
     private let volumes: VolumeQueries
     private var database: CatalogDatabase?
@@ -112,7 +113,18 @@ public final class AppState {
     public private(set) var isVaultConnected: Bool = false
     /// True until it's known for the first time if the configured vault can be reached.
     public private(set) var isFindingVault = false
-    /// How often another vault was chosen. What is found out about one that was configured before that doesn't matter any more.
+    /// True from when the user chooses a vault until it's set up, or that has failed.
+    public private(set) var isSettingUpVault = false
+    /// True while the folder that the user chose hasn't answered yet, so that the vault's path isn't known.
+    @ObservationIgnored private var isFindingVaultPath = false
+    /// Whether the user has completed onboarding while `isFindingVaultPath`.
+    @ObservationIgnored private var completesOnboardingWithVaultPath = false
+    /// How often the user chose a vault, also if it's the one that is configured.
+    @ObservationIgnored private var vaultChoiceCount = 0
+    /// The setups that are still running, by the vault's path in UTF-8.
+    @ObservationIgnored private var vaultSetups: [Data: Task<Result<Void, any Error>, Never>] = [:]
+    /// How often another vault was configured. What is found out about one that was configured before that doesn't matter any
+    /// more.
     @ObservationIgnored private var vaultChangeCount = 0
     /// The number of the last check that started of whether the vault can be reached.
     @ObservationIgnored private var vaultCheckCount = 0
@@ -155,14 +167,22 @@ public final class AppState {
 
     public convenience init() {
         let registry = ProviderRegistry()
-        self.init(config: .load(), database: try? CatalogDatabase(), volumes: .live, watchesVolumes: true) {
+        self.init(
+            config: .load(), configURL: AppConfig.defaultConfigURL, database: try? CatalogDatabase(), volumes: .live,
+            watchesVolumes: true
+        ) {
             await registry.scanAll(customFolders: $0, includeStrayScanIn: $1)
         }
     }
 
-    /// `watchesVolumes` is whether to refresh when a disk is mounted or unmounted.
-    init(config: AppConfig, database: CatalogDatabase?, volumes: VolumeQueries, watchesVolumes: Bool, scan: @escaping Scan) {
+    /// `configURL` is where to save changes of the settings, or nil to not save them. `watchesVolumes` is whether to refresh when
+    /// a disk is mounted or unmounted.
+    init(
+        config: AppConfig, configURL: URL?, database: CatalogDatabase?, volumes: VolumeQueries, watchesVolumes: Bool,
+        scan: @escaping Scan
+    ) {
         self.config = config
+        self.configURL = configURL
         self.database = database
         self.volumes = volumes
         self.scan = scan
@@ -355,12 +375,19 @@ public final class AppState {
     /// Finds out, and shows, if `vault` can be reached. False if another one was chosen in the meantime.
     private func checkConnection(to vault: VaultStore) async -> Bool {
         let change = vaultChangeCount
-        vaultCheckCount += 1
-        let thisCheck = vaultCheckCount
-        let isAccessible = volumes.isAccessible
-        let isConnected = await offMainThread { isAccessible(vault) }
         // Compares the paths too, because another vault may have been chosen before this check started.
-        guard change == vaultChangeCount, configuredVault?.hasSamePath(as: vault) == true else { return false }
+        func isStillChosen() -> Bool { change == vaultChangeCount && configuredVault?.hasSamePath(as: vault) == true }
+        let isAccessible = volumes.isAccessible
+        let key = setupKey(of: vault)
+        var thisCheck: Int, isConnected: Bool
+        repeat { // Again if a setup started meanwhile. Otherwise, a vault that is only partly set up could be read or used.
+            while let setup = vaultSetups[key] { _ = await setup.value }
+            guard isStillChosen() else { return false }
+            vaultCheckCount += 1
+            thisCheck = vaultCheckCount
+            isConnected = await offMainThread { isAccessible(vault) }
+            guard isStillChosen() else { return false }
+        } while vaultSetups[key] != nil
         if thisCheck > shownVaultCheck { showVault(isConnected: isConnected, asOfCheck: thisCheck) }
         return isVaultConnected
     }
@@ -560,37 +587,70 @@ public final class AppState {
 
     public func saveConfig() {
         do {
-            try config.save()
+            if let configURL { try config.save(to: configURL) }
             refreshVolumes()
         } catch {
             errorAlertMessage = "Failed to save settings: \(MessageText.message(of: error))"
         }
     }
 
-    public func setVaultFolder(url: URL) {
-        // If user selected a volume root like /Volumes/NAS, automatically place vault in /Volumes/NAS/ModelVault
-        let targetPath: String
-        if url.lastPathComponent == "ModelVault" || FileManager.default.fileExists(atPath: url.appendingPathComponent("vault.json").path) {
-            targetPath = url.path
-        } else {
-            targetPath = url.appendingPathComponent("ModelVault").path
-        }
-        let store = VaultStore(rootPath: targetPath)
-        let isOtherVault = useVault(at: targetPath)
+    /// If the vault's path isn't known yet, onboarding counts as completed only once it is. Otherwise, quitting before that would
+    /// lose the chosen vault, and onboarding wouldn't ask for it again.
+    public func completeOnboarding() {
+        if isFindingVaultPath { completesOnboardingWithVaultPath = true } else { config.hasCompletedOnboarding = true }
         saveConfig()
+    }
 
-        do {
-            try store.ensureInitialized()
-            showVault(isConnected: true, asOfCheck: vaultCheckCount)
-            bannerMessage = "Connected to vault at \(targetPath)"
-        } catch {
-            errorAlertMessage = MessageText.message(of: error)
-        }
+    /// Returns at once. Whether the vault is connected, or the error, is shown once it's set up, unless the user has chosen again
+    /// by then.
+    public func setVaultFolder(url: URL) {
+        vaultChoiceCount += 1
+        let choice = vaultChoiceCount
+        isSettingUpVault = true
+        isFindingVaultPath = true
+        let vaultPath = volumes.vaultPath
         Task {
+            let path = await offMainThread { vaultPath(url) }
+            guard choice == vaultChoiceCount else { return }
+            isFindingVaultPath = false
+            if completesOnboardingWithVaultPath { config.hasCompletedOnboarding = true }
+            let vault = VaultStore(rootPath: path)
+            let isOtherVault = useVault(at: path)
+            let change = vaultChangeCount
+            let setup = setUp(vault) // Before `saveConfig`, whose check of the vault then waits for it.
+            saveConfig()
+
+            let result = await setup.value
+            if choice == vaultChoiceCount {
+                isSettingUpVault = false
+                switch result {
+                case .success: bannerMessage = "Connected to vault at \(path)"
+                case .failure(let error): errorAlertMessage = MessageText.message(of: error)
+                }
+            }
+            guard change == vaultChangeCount else { return }
+            if case .success = result { showVault(isConnected: true, asOfCheck: vaultCheckCount) }
             if isOtherVault { await loadSavedArchives() }
             await syncVaultIndex()
         }
     }
+
+    /// Joins a setup of the same vault that is still running, because two at once could each give it an ID.
+    private func setUp(_ vault: VaultStore) -> Task<Result<Void, any Error>, Never> {
+        let key = setupKey(of: vault)
+        if let running = vaultSetups[key] { return running }
+        let setUpVault = volumes.setUpVault
+        let setup = Task {
+            let result = await offMainThread { Result { try setUpVault(vault) } }
+            vaultSetups[key] = nil
+            return result
+        }
+        vaultSetups[key] = setup
+        return setup
+    }
+
+    /// Not the path itself, for the reason given at `VaultStore.hasSamePath`.
+    private func setupKey(of vault: VaultStore) -> Data { Data(vault.rootURL.path.utf8) }
 
     /// Forgets what was known of the vault that was configured before, if it's another one. Returns whether it is, and then
     /// `loadSavedArchives` has to follow.
