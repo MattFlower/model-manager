@@ -599,6 +599,31 @@ struct OllamaManifestsV2Tests {
         #expect(try await fixture.model(displayName).files.map(\.relativePath) == model.files.map(\.relativePath))
     }
 
+    @Test("With an archive that has no checksums, an Ollama model is freed only if its manifest is the same as the archived one (MM-96)")
+    func freeWithoutChecksums() async throws {
+        let fixture = try Fixture()
+        defer { fixture.sandbox.cleanup() }
+        let saved = try await fixture.engine.archive(
+            model: fixture.model("all-minilm:latest"), options: fixture.options(keepLocalCopy: true)
+        )
+        let archive = changed(saved, files: saved.files.map { ModelFileRecord(relativePath: $0.relativePath, sizeBytes: $0.sizeBytes) })
+
+        // Names the same blobs and has the same size.
+        let url = fixture.store.entry(Fixture.pulled, in: .legacy)
+        let manifest = try Data(contentsOf: url)
+        let text = String(decoding: manifest, as: UTF8.self)
+        let edited = Data(text.replacingOccurrences(of: "schemaVersion", with: "schemaversion").utf8)
+        try #require(edited.count == manifest.count && edited != manifest)
+        try edited.write(to: url)
+        let model = try await fixture.model("all-minilm:latest")
+        await expectLocalContentChanged { _ = try await fixture.engine.freeLocalSpaceIfArchived(model: model, manifest: archive) }
+        #expect((try? Data(contentsOf: url)) == edited)
+
+        try manifest.write(to: url)
+        _ = try await fixture.engine.freeLocalSpaceIfArchived(model: fixture.model("all-minilm:latest"), manifest: archive)
+        #expect(!fixture.hasEntry(Fixture.pulled, in: .legacy) && !fixture.hasEntry(Fixture.pulled, in: .v2))
+    }
+
     @Test("An archive from an older version still matches the model, and restores it")
     func archiveFromOlderVersion() async throws {
         let fixture = try Fixture()

@@ -237,6 +237,8 @@ public struct VerificationReport: Sendable {
     /// True if every file that the archive lists is there and unchanged, and, for an Ollama model, it has a manifest and all of
     /// its manifests can be read. It may still lack files that the model needs, which `mismatches` then names.
     public let isIntact: Bool
+    /// The SHA-256 of each file as it was read from the archive, in the order of the manifest's `files`. Nil if it isn't verified.
+    var checksums: [String?] = []
 
     public var isHealthy: Bool { mismatches.isEmpty }
 }

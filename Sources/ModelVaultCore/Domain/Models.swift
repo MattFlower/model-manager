@@ -151,7 +151,7 @@ public struct ModelFileRecord: Codable, Sendable, Hashable {
     public let absolutePath: String?
     public let sizeBytes: Int64
     public let allocatedBytes: Int64
-    public let sha256: String?
+    public fileprivate(set) var sha256: String?
     public let modifiedAt: Date?
     public let accessedAt: Date?
     public let isSharedBlob: Bool
@@ -455,7 +455,7 @@ public struct ArchiveManifest: Codable, Sendable, Hashable, Identifiable {
     public private(set) var archiveFolderRelativePath: String
     public let archivedAt: Date
     public let totalBytes: Int64
-    public let files: [ModelFileRecord]
+    public private(set) var files: [ModelFileRecord]
     public let symlinks: [SymlinkRecord]
     public let ollamaBlobDigests: [String]
     /// Whether the archived payload represents a single file (e.g. ComfyUI .safetensors) vs a directory.
@@ -566,6 +566,16 @@ public struct ArchiveManifest: Codable, Sendable, Hashable, Identifiable {
     func withArchiveFolder(_ path: String) -> ArchiveManifest {
         var copy = self
         copy.archiveFolderRelativePath = path
+        return copy
+    }
+
+    /// This manifest with the SHA-256 from `checksums` for each file that it lists without one. They are in the order of `files`,
+    /// not by path, because two paths that differ only in how an accent is encoded are equal as strings.
+    func addingChecksums(_ checksums: [String?]) -> ArchiveManifest {
+        var copy = self
+        for (index, checksum) in zip(files.indices, checksums) where files[index].sha256 == nil {
+            copy.files[index].sha256 = checksum
+        }
         return copy
     }
 
