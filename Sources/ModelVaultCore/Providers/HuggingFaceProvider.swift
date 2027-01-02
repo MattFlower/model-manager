@@ -87,12 +87,13 @@ public struct HuggingFaceProvider: ModelProvider {
                 name: displayName,
                 files: walk.files,
                 directoryURL: targetURL,
-                shardFiles: walk.files + synthFiles, // Together, because a component can have some of each.
+                // Together, because a component can have some of each. Files in `.no_exist` only record that the repo lacks them.
+                shardFiles: (walk.files + synthFiles).filter { !$0.relativePath.hasPrefix(".no_exist/") },
                 defaultCategory: "Hub Model",
                 hostName: env.hostName
             )
             // Also check symlink filenames (HF stores real files in blobs/<hash>, human filenames in snapshots/<rev>/<name>)
-            if !walk.symlinks.isEmpty {
+            if !walk.symlinks.isEmpty, meta.format == nil || meta.quantization == nil || meta.architecture == nil {
                 let symlinkMeta = MetadataSniffer.sniff(
                     name: displayName,
                     files: synthFiles,

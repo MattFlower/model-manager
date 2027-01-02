@@ -176,7 +176,8 @@ public enum MetadataSniffer {
 
     /// The largest number of files that the weights of one component are split into, or nil if none are split. A repo can have
     /// several components and revisions, each with an index, with numbered names (`<prefix>-00001-of-0000N.<ext>`), or with both.
-    /// Files with different prefixes or in different folders are never added up. `folderURL` is where relative paths start.
+    /// Files with different prefixes or totals, or in different folders, are never added up. `folderURL` is where relative paths
+    /// start.
     private static func shardCount(of files: [ModelFileRecord], in folderURL: URL?) -> Int? {
         var counts: [Int] = []
 
@@ -185,7 +186,7 @@ public enum MetadataSniffer {
         for file in files {
             // Also with a variant, such as `model.safetensors.index.fp16.json`.
             guard file.relativePath.range(
-                    of: #"\.(safetensors|bin)\.index(\.[^./]+)?\.json$"#, options: [.regularExpression, .caseInsensitive]
+                    of: #"\.(safetensors|bin)\.index(\.[^./]+)?\.json\z"#, options: [.regularExpression, .caseInsensitive]
                   ) != nil,
                   let indexURL = file.absolutePath.map({ PathHelpers.url(ofItemAt: $0) })
                     ?? folderURL.map({ PathHelpers.openableURL($0.appendingPathComponent(file.relativePath)) }),
@@ -199,17 +200,20 @@ public enum MetadataSniffer {
             counts.append(fileCount(ofNames: weightMap.values, in: (indexURL.path as NSString).deletingLastPathComponent))
         }
 
-        if let splitRegex = try? NSRegularExpression(pattern: #"^(.+)-\d{5}-of-\d{5}\.(safetensors|gguf|bin)$"#, options: .caseInsensitive) {
-            var groups: [Data: Int] = [:] // By folder, prefix and extension, in UTF-8.
+        if let splitRegex = try? NSRegularExpression(pattern: #"^(.+)-([0-9]{5})-of-([0-9]{5})\.(safetensors|gguf|bin)$"#, options: .caseInsensitive) {
+            var groups: [Data: Int] = [:] // By folder, prefix, total and extension, in UTF-8.
             for file in files {
                 let baseName = URL(fileURLWithPath: file.relativePath).lastPathComponent
                 let ns = baseName as NSString
                 if let match = splitRegex.firstMatch(in: baseName, range: NSRange(location: 0, length: ns.length)),
-                   match.numberOfRanges >= 3 {
+                   match.numberOfRanges >= 5,
+                   // Not a leftover such as `-00003-of-00002`.
+                   let number = Int(ns.substring(with: match.range(at: 2))), let total = Int(ns.substring(with: match.range(at: 3))),
+                   number >= 1, number <= total {
                     let folder = (file.relativePath as NSString).deletingLastPathComponent
-                    let prefix = ns.substring(with: match.range(at: 1)).lowercased()
-                    let ext = ns.substring(with: match.range(at: 2)).lowercased()
-                    groups[Data("\(folder)/\(prefix).\(ext)".utf8), default: 0] += 1
+                    let prefix = ns.substring(with: match.range(at: 1))
+                    let ext = ns.substring(with: match.range(at: 4)).lowercased()
+                    groups[Data("\(folder)/\(prefix)-of-\(total).\(ext)".utf8), default: 0] += 1
                 }
             }
             counts += groups.values
@@ -223,7 +227,9 @@ public enum MetadataSniffer {
     static func fileCount(
         ofNames names: some Sequence<String>, in folder: String, place: (String) -> PlaceIdentity? = PathHelpers.place(ofItemAt:)
     ) -> Int {
-        let paths = Set(names.compactMap { name -> Data? in
+        // An index has a name for each tensor, so there are far fewer different ones. In UTF-8, to keep each encoding.
+        let differentNames = Set(names.lazy.map { Data($0.utf8) }).map { String(decoding: $0, as: UTF8.self) }
+        let paths = Set(differentNames.compactMap { name -> Data? in
             // Otherwise it is a folder.
             guard let last = PathHelpers.components(name).last, last != ".", last != ".." else { return nil }
             // With the folder, because a name can start with `..`.
