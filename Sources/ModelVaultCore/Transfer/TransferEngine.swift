@@ -175,11 +175,13 @@ public actor TransferEngine {
 
         var positions: [Int] = [] // In `selection`, of the models that can be archived.
         for (position, model) in selection.enumerated() {
-            if let path = Self.pathNotOpened(of: model) {
+            let problem = Self.pathNotOpened(of: model).map(TransferError.accentEncodingProblem)
+                ?? Self.unrecordableLink(in: model).map(TransferError.linkProblem)
+            if let problem {
                 warnings.append(SafetyWarning(
                     severity: .blockingModel,
                     title: "\(MessageText.singleLine(model.displayName)) can't be archived",
-                    detail: TransferError.accentEncodingProblem(at: path)
+                    detail: problem
                 ))
                 continue
             }
@@ -999,9 +1001,11 @@ public actor TransferEngine {
     /// and restoring one keeps files that the archive lacks.
     private static func localPathsLost(byReplacing url: URL, with archive: ArchiveManifest) throws -> [String] {
         guard archive.providerId != .ollama, PathHelpers.isDirectory(at: url) else { return [] }
-        let walk = try PathHelpers.walkDirectory(rootURL: url)
+        var unrecordedLinks: [String] = []
+        let walk = try PathHelpers.walkDirectory(rootURL: url, onUnrecordedLink: { unrecordedLinks.append($0) })
+        let linkPaths = walk.symlinks.map(\.linkPath) + unrecordedLinks
         let files = walk.files.filter { $0.sizeBytes > 0 }.map(\.relativePath)
-        let links = walk.symlinks.map(\.linkPath).filter { link in
+        let links = linkPaths.filter { link in
             // Not with `FileManager`, which can look at another link whose path only encodes an accent in another way.
             (try? fileStatus(url.path + "/" + link, followLinks: true)) != nil
         }
@@ -1020,7 +1024,7 @@ public actor TransferEngine {
         guard !unarchived.isEmpty else { return [] }
         // An archived path that differs only in case or in how it encodes an accent is the same file if the volume ignores that.
         // If the folder lists both paths, they are two names, even if those are hard links to one file.
-        let listedBytes = Set((walk.files.map(\.relativePath) + walk.symlinks.map(\.linkPath)).map { Array($0.utf8) })
+        let listedBytes = Set((walk.files.map(\.relativePath) + linkPaths).map { Array($0.utf8) })
         let volume = try? url.resourceValues(forKeys: [.volumeSupportsCaseSensitiveNamesKey])
         let comparable = volume?.volumeSupportsCaseSensitiveNames == true ? { $0 } : VaultStore.ignoringCase
         let spellings = Dictionary(grouping: archivedPaths.filter { !listedBytes.contains(Array($0.utf8)) }, by: comparable)
@@ -2968,11 +2972,27 @@ public actor TransferEngine {
         }
     }
 
-    /// Throws if reading, removing or restoring the files of `model` would open others instead: see `pathNotOpened`.
+    /// Throws if reading, removing or restoring the files of `model` would open others instead (see `pathNotOpened`), or if
+    /// an archive can't hold one of its links (see `unrecordableLink`).
     private static func checkPaths(of model: LocalModel, in walk: ModelFolderWalk? = nil) throws {
         if let path = pathNotOpened(of: model, in: walk) {
             throw TransferError.accentEncodingNotSupported(model: model.displayName, path: path)
         }
+        if let path = unrecordableLink(in: model) {
+            throw TransferError.linkNotRecordable(model: model.displayName, path: path)
+        }
+    }
+
+    /// The path of a link that is in the folder of `model` now but that a scan leaves out, because its target can't be recorded:
+    /// see `PathHelpers.linkTarget`. Removing the folder would lose it. Nil for an Ollama model, which isn't a folder:
+    /// `ollamaScanMismatch` finds manifests that a scan leaves out.
+    private static func unrecordableLink(in model: LocalModel) -> String? {
+        let folder = URL(fileURLWithPath: model.fullPath)
+        guard model.providerId != .ollama, PathHelpers.isDirectory(at: folder) else { return nil }
+        var links: [String] = []
+        // If the folder can't be listed, archiving or removing it fails anyway.
+        _ = try? PathHelpers.walkDirectory(rootURL: folder, onUnrecordedLink: { links.append($0) })
+        return links.min().map { model.fullPath + "/" + $0 }
     }
 
     /// The path of `model`, or of one of its files or links, if `FileManager` would open something else there, such as the file

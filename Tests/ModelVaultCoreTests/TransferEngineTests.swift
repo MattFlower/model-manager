@@ -2579,6 +2579,73 @@ struct TransferEngineTests {
         #expect(try Data(contentsOf: link) == weights)
     }
 
+    @Test("A model with a link whose target isn't valid UTF-8 isn't archived or freed, and a restore doesn't replace one that works (MM-97)")
+    func linkTargetNotUTF8() async throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        // Unlike APFS, HFS+ can hold what such a link leads to: it changes the name to `bad%FF`, also when looking for it.
+        let volume = try CaseSensitiveVolume(at: sandbox.homeURL.appendingPathComponent("my-models"))
+        defer { volume.cleanup() }
+        let weights = Data(repeating: 0x35, count: 4096)
+        try sandbox.writeFile("my-models/A/model.safetensors", data: weights)
+        try sandbox.writeFile("my-models/A/sub/config.json", data: Data("{}".utf8))
+        func scan() async throws -> LocalModel {
+            try #require(await ProviderRegistry().scanAll(env: sandbox.environment(), customFolders: ["~/my-models"]).models.first)
+        }
+        let clean = try await scan()
+        let link = clean.fullPath + "/sub/link"
+        func makeLink(_ target: [UInt8]) throws {
+            unlink(link)
+            let made = (target + [0]).withUnsafeBufferPointer { bytes in
+                bytes.withMemoryRebound(to: CChar.self) { symlink($0.baseAddress!, link) }
+            }
+            try #require(made == 0)
+        }
+        let engine = TransferEngine(vault: VaultStore(rootURL: sandbox.vaultURL), database: try CatalogDatabase(path: sandbox.dbURL.path))
+        func expectRefused(_ action: () async throws -> Void) async {
+            do {
+                try await action()
+                Issue.record("Not refused")
+            } catch TransferError.linkNotRecordable(_, let path) {
+                #expect(path == link)
+            } catch {
+                Issue.record(error)
+            }
+            #expect((try? fileStatus(link, followLinks: false)) != nil)
+            #expect((try? Data(contentsOf: URL(fileURLWithPath: clean.fullPath + "/model.safetensors"))) == weights)
+        }
+
+        let target = Array("../../bad".utf8) + [0xFF]
+        try makeLink(target)
+        #expect(PathHelpers.linkTarget(at: link) == nil)
+        let model = try await scan()
+        #expect(model.symlinks.isEmpty)
+        let options = testOptions(home: sandbox.homeURL)
+        // Also if the link was made after the scan.
+        for model in [model, clean] {
+            let warnings = await engine.preflightArchive(models: [model], options: options).warnings
+            #expect(warnings.contains { $0.severity == .blockingModel && $0.detail.contains(link) })
+            await expectRefused { _ = try await engine.archive(model: model, options: options) }
+        }
+        #expect(try VaultStore(rootURL: sandbox.vaultURL).loadAllManifests().isEmpty)
+
+        unlink(link)
+        var keepingCopy = options
+        keepingCopy.keepLocalCopyOnArchive = true
+        let archive = try await engine.archive(model: clean, options: keepingCopy)
+        try makeLink(target)
+        await expectRefused { _ = try await engine.freeLocalSpaceIfArchived(model: clean, manifest: archive) }
+
+        // A broken link doesn't block a restore, like any other link that the archive lacks.
+        #expect(await !engine.preflightRestore(manifests: [archive], options: options).hasBlockingIssues)
+        try sandbox.writeFile("my-models/bad%FF", data: Data("{}".utf8))
+        try #require(try fileStatus(link, followLinks: true).st_size == 2)
+        let blocking = await engine.preflightRestore(manifests: [archive], options: options).blockingWarnings
+        #expect(blocking.contains { $0.detail.contains("sub/link") })
+        await #expect(throws: (any Error).self) { try await engine.restore(manifest: archive, options: options) }
+        #expect((try? fileStatus(link, followLinks: false)) != nil)
+    }
+
     @Test("A local copy stays if its archive lacks the files in a package, as one from an older version does (MM-80)")
     func archiveWithoutFilesInPackage() async throws {
         let sandbox = try SyntheticSandbox()
