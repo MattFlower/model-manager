@@ -128,8 +128,10 @@ public enum PathHelpers {
 
     /// Whether there is a folder at `url`, or a link to one. Doesn't pass the path to `FileManager`, which can look at another
     /// item whose path only encodes an accent in another way.
-    public static func isDirectory(at url: URL) -> Bool {
-        guard let info = try? fileStatus(url.path, followLinks: true) else { return false }
+    public static func isDirectory(at url: URL) -> Bool { isDirectory(atPath: url.path) }
+
+    static func isDirectory(atPath path: String) -> Bool {
+        guard let info = try? fileStatus(path, followLinks: true) else { return false }
         return info.st_mode & S_IFMT == S_IFDIR
     }
 
