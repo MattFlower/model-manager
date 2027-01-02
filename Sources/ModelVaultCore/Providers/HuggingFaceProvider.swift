@@ -93,7 +93,7 @@ public struct HuggingFaceProvider: ModelProvider {
                 hostName: env.hostName
             )
             // Also check symlink filenames (HF stores real files in blobs/<hash>, human filenames in snapshots/<rev>/<name>)
-            if !walk.symlinks.isEmpty {
+            if meta.format == nil || meta.quantization == nil {
                 let symlinkMeta = MetadataSniffer.sniff(
                     name: displayName,
                     files: synthFiles,

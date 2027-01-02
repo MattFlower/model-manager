@@ -186,7 +186,7 @@ public enum MetadataSniffer {
         for file in files {
             // Also with a variant, such as `model.safetensors.index.fp16.json`.
             guard file.relativePath.range(
-                    of: #"\.(safetensors|bin)\.index(\.[^./]+)?\.json$"#, options: [.regularExpression, .caseInsensitive]
+                    of: #"\.(safetensors|bin)\.index(\.[^./]+)?\.json\z"#, options: [.regularExpression, .caseInsensitive]
                   ) != nil,
                   let indexURL = file.absolutePath.map({ PathHelpers.url(ofItemAt: $0) })
                     ?? folderURL.map({ PathHelpers.openableURL($0.appendingPathComponent(file.relativePath)) }),
@@ -200,7 +200,7 @@ public enum MetadataSniffer {
             counts.append(fileCount(ofNames: weightMap.values, in: (indexURL.path as NSString).deletingLastPathComponent))
         }
 
-        if let splitRegex = try? NSRegularExpression(pattern: #"^(.+)-\d{5}(-of-\d{5})\.(safetensors|gguf|bin)$"#, options: .caseInsensitive) {
+        if let splitRegex = try? NSRegularExpression(pattern: #"^(.+)-\d{5}-of-(\d{5})\.(safetensors|gguf|bin)$"#, options: .caseInsensitive) {
             var groups: [Data: Int] = [:] // By folder, prefix, total and extension, in UTF-8.
             for file in files {
                 let baseName = URL(fileURLWithPath: file.relativePath).lastPathComponent
@@ -209,9 +209,11 @@ public enum MetadataSniffer {
                    match.numberOfRanges >= 4 {
                     let folder = (file.relativePath as NSString).deletingLastPathComponent
                     let prefix = ns.substring(with: match.range(at: 1))
-                    let total = ns.substring(with: match.range(at: 2)).lowercased()
+                    let total = ns.substring(with: match.range(at: 2))
                     let ext = ns.substring(with: match.range(at: 3)).lowercased()
-                    groups[Data("\(folder)/\(prefix)\(total).\(ext)".utf8), default: 0] += 1
+                    let group = Data("\(folder)/\(prefix)-of-\(total).\(ext)".utf8)
+                    // Never more than the total, such as with a leftover `-00003-of-00002`.
+                    groups[group] = min(groups[group, default: 0] + 1, Int(total) ?? .max)
                 }
             }
             counts += groups.values
@@ -225,7 +227,9 @@ public enum MetadataSniffer {
     static func fileCount(
         ofNames names: some Sequence<String>, in folder: String, place: (String) -> PlaceIdentity? = PathHelpers.place(ofItemAt:)
     ) -> Int {
-        let paths = Set(names.compactMap { name -> Data? in
+        // An index has a name for each tensor, so there are far fewer different ones. In UTF-8, to keep each encoding.
+        let differentNames = Set(names.lazy.map { Data($0.utf8) }).map { String(decoding: $0, as: UTF8.self) }
+        let paths = Set(differentNames.compactMap { name -> Data? in
             // Otherwise it is a folder.
             guard let last = PathHelpers.components(name).last, last != ".", last != ".." else { return nil }
             // With the folder, because a name can start with `..`.

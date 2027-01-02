@@ -248,6 +248,23 @@ struct ProviderTests {
         #expect(MetadataSniffer.sniff(name: "example", files: files).shardCount == 2)
     }
 
+    @Test("Doesn't count more numbered files than their names say there are")
+    func limitsShardsToTotal() {
+        let files = (1...3).map { ModelFileRecord(relativePath: "model-0000\($0)-of-00002.bin", sizeBytes: 1) }
+        #expect(MetadataSniffer.sniff(name: "example", files: files).shardCount == 2)
+    }
+
+    @Test("Only reads files as an index whose whole name is that of one")
+    func ignoresIndexWithNewlineInName() throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        for (name, shards) in [("model.bin.index.json", 2), ("model.bin.index.json\n", nil)] as [(String, Int?)] {
+            let file = try sandbox.writeFile(name, data: Data(#"{"weight_map": {"a": "x.bin", "b": "y.bin"}}"#.utf8))
+            let record = ModelFileRecord(relativePath: name, absolutePath: file.path, sizeBytes: 1)
+            #expect(MetadataSniffer.sniff(name: "example", files: [record]).shardCount == shards)
+        }
+    }
+
     @Test("Counts a file once, however an index spells its name")
     func countsFilesOfIndexByName() throws {
         let sandbox = try SyntheticSandbox()
