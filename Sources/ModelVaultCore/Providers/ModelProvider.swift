@@ -200,20 +200,20 @@ public enum MetadataSniffer {
             counts.append(fileCount(ofNames: weightMap.values, in: (indexURL.path as NSString).deletingLastPathComponent))
         }
 
-        if let splitRegex = try? NSRegularExpression(pattern: #"^(.+)-\d{5}-of-(\d{5})\.(safetensors|gguf|bin)$"#, options: .caseInsensitive) {
+        if let splitRegex = try? NSRegularExpression(pattern: #"^(.+)-([0-9]{5})-of-([0-9]{5})\.(safetensors|gguf|bin)$"#, options: .caseInsensitive) {
             var groups: [Data: Int] = [:] // By folder, prefix, total and extension, in UTF-8.
             for file in files {
                 let baseName = URL(fileURLWithPath: file.relativePath).lastPathComponent
                 let ns = baseName as NSString
                 if let match = splitRegex.firstMatch(in: baseName, range: NSRange(location: 0, length: ns.length)),
-                   match.numberOfRanges >= 4 {
+                   match.numberOfRanges >= 5,
+                   // Not a leftover such as `-00003-of-00002`.
+                   let number = Int(ns.substring(with: match.range(at: 2))), let total = Int(ns.substring(with: match.range(at: 3))),
+                   number >= 1, number <= total {
                     let folder = (file.relativePath as NSString).deletingLastPathComponent
                     let prefix = ns.substring(with: match.range(at: 1))
-                    let total = ns.substring(with: match.range(at: 2))
-                    let ext = ns.substring(with: match.range(at: 3)).lowercased()
-                    let group = Data("\(folder)/\(prefix)-of-\(total).\(ext)".utf8)
-                    // Never more than the total, such as with a leftover `-00003-of-00002`.
-                    groups[group] = min(groups[group, default: 0] + 1, Int(total) ?? .max)
+                    let ext = ns.substring(with: match.range(at: 4)).lowercased()
+                    groups[Data("\(folder)/\(prefix)-of-\(total).\(ext)".utf8), default: 0] += 1
                 }
             }
             counts += groups.values

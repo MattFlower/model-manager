@@ -202,6 +202,7 @@ struct ProviderTests {
         // A regular file already tells the format and quantization.
         try sandbox.writeFile("\(hub)/models--org--Known/snapshots/r1/extra-Q8_0.gguf", data: weights)
         try link("models--org--Known/snapshots/r1/model.safetensors.index.json", to: index(3))
+        try link("models--org--Known/snapshots/r1/config.json", to: Data("{\"model_type\": \"llama\"}".utf8))
 
         try sandbox.writeFile("\(hub)/models--org--Regular/snapshots/r1/a/model.safetensors.index.json", data: index(2))
         try link("models--org--Regular/snapshots/r1/b/model.safetensors.index.json", to: index(4))
@@ -236,6 +237,7 @@ struct ProviderTests {
         }
 
         let models = await ProviderRegistry().scanAll(env: sandbox.environment()).models
+        #expect(models.first { $0.displayName == "org/Known" }?.metadata.architecture == "llama")
         let counts = Dictionary(uniqueKeysWithValues: models.map { ($0.displayName, $0.metadata.shardCount) })
         #expect(counts == ["org/Known": 3, "org/Regular": 4, "org/Mixed": 3, "org/Partly": 3, "org/Revisions": 2, "org/Markers": 2, "org/Leftover": 3])
     }
@@ -248,10 +250,12 @@ struct ProviderTests {
         #expect(MetadataSniffer.sniff(name: "example", files: files).shardCount == 2)
     }
 
-    @Test("Doesn't count more numbered files than their names say there are")
-    func limitsShardsToTotal() {
-        let files = (1...3).map { ModelFileRecord(relativePath: "model-0000\($0)-of-00002.bin", sizeBytes: 1) }
-        #expect(MetadataSniffer.sniff(name: "example", files: files).shardCount == 2)
+    @Test("Doesn't count numbered files beyond their total", arguments: [
+        (numbers: [1, 2, 3], shards: 2), (numbers: [1, 3], shards: nil), (numbers: [0, 1], shards: nil),
+    ] as [(numbers: [Int], shards: Int?)])
+    func ignoresShardsBeyondTotal(numbers: [Int], shards: Int?) {
+        let files = numbers.map { ModelFileRecord(relativePath: "model-0000\($0)-of-00002.bin", sizeBytes: 1) }
+        #expect(MetadataSniffer.sniff(name: "example", files: files).shardCount == shards)
     }
 
     @Test("Only reads files as an index whose whole name is that of one")
