@@ -72,7 +72,7 @@ struct SettingsView: View {
                     // Not by path, because two folders can have paths that are equal as strings but not as bytes.
                     ForEach(Array(state.config.customFolders.enumerated()), id: \.offset) { _, folder in
                         HStack {
-                            Text(folder)
+                            Text(MessageText.singleLine(folder))
                                 .font(.caption.monospaced())
                             Spacer()
                             Button("Remove", role: .destructive) {
