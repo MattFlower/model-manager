@@ -656,9 +656,10 @@ public actor TransferEngine {
                 destPath,
                 PathHelpers.canonicalFolder(destURL.deletingLastPathComponent()).appendingPathComponent(destURL.lastPathComponent).path
             ] : []
+            let linkTargets = RestoredLinkTargets(modelURL: resolvedDestURL, links: manifest.symlinks)
             let unarchived = throughLeafLink
-                ? manifest.unarchivedFiles(atRepoPath: resolvedDestURL.path, aliasPaths: aliasPaths)
-                : manifest.unarchivedFiles(inRoot: destRoot)
+                ? manifest.unarchivedFiles(atRepoPath: resolvedDestURL.path, aliasPaths: aliasPaths, restoredTargets: linkTargets)
+                : manifest.unarchivedFiles(inRoot: destRoot, restoredTargets: linkTargets)
             let missingCount = Self.missingFiles(
                 among: unarchived, of: manifest, afterReplacing: [destPath, resolvedDestURL.path]
             ).count
@@ -1066,59 +1067,47 @@ public actor TransferEngine {
     /// snapshot, if every entry in it leads to such a file.
     private static func willWork(_ link: SymlinkRecord, leadingTo path: String, afterReplacing repoPaths: [String]) -> Bool {
         guard let target = resolve(path, avoiding: repoPaths) else { return false }
-        guard PathHelpers.isDirectory(at: target) else { return true }
+        guard PathHelpers.isDirectory(atPath: target) else { return true }
         let isBlobLink = URL(fileURLWithPath: "/" + link.linkPath).standardizedFileURL.path.hasPrefix("/blobs/")
+        let folder = PathHelpers.url(ofItemAt: target)
         guard !isBlobLink,
-              let entries = FileManager.default.enumerator(at: target, includingPropertiesForKeys: nil)?.allObjects as? [URL] else {
+              let entries = FileManager.default.enumerator(at: folder, includingPropertiesForKeys: nil)?.allObjects as? [URL] else {
             return false
         }
         // Entries of real folders are listed too. A linked folder's are not, so that counts as not working.
         let leaves = entries.filter { PathHelpers.isSymlink(at: $0) || !PathHelpers.isDirectory(at: $0) }
         return !leaves.isEmpty && leaves.allSatisfy { leaf in
             guard let file = resolve(leaf.path, avoiding: repoPaths) else { return false }
-            return !PathHelpers.isDirectory(at: file)
+            return !PathHelpers.isDirectory(atPath: file)
         }
     }
 
     /// Where `path` leads after following every link, or nil if that's nowhere or the way there goes through any of `avoidedPaths`.
-    private static func resolve(_ path: String, avoiding avoidedPaths: [String]) -> URL? {
-        let fm = FileManager.default
-        func identity(_ url: URL) -> [Int]? {
-            guard let attributes = try? fm.attributesOfItem(atPath: url.path) else { return nil }
-            return [attributes[.systemNumber] as? Int ?? 0, attributes[.systemFileNumber] as? Int ?? 0]
-        }
+    /// Doesn't use `FileManager` or `URL`, which can look at another item whose path only encodes an accent in another way: a
+    /// restored link leads to the one that its archived target names.
+    private static func resolve(_ path: String, avoiding avoidedPaths: [String]) -> String? {
         // A link can have hard links elsewhere, which are the same item, so the folder it's in counts too.
-        let avoidedEntries: [(item: [Int], parent: [Int])] = avoidedPaths.compactMap { avoided in
-            let avoidedURL = URL(fileURLWithPath: avoided)
-            guard let item = identity(avoidedURL),
-                  let parent = identity(avoidedURL.deletingLastPathComponent().resolvingSymlinksInPath()) else { return nil }
-            return (item, parent)
-        }
+        let avoidedPlaces = Set(avoidedPaths.compactMap(PathHelpers.place(ofItemAt:)))
         // The parts of a path, last one first. A slash at the end means the same as "/.": only a folder can be there.
         func parts(_ path: String) -> [Substring] {
             PathHelpers.components(path.unicodeScalars.last == "/" ? path + "." : path).reversed()
         }
         var remaining = parts(path)
-        var location = URL(fileURLWithPath: "/")
+        var folders: [Substring] = []
+        var location: String { "/" + folders.joined(separator: "/") }
         var linksFollowed = 0
 
         while let part = remaining.popLast() {
-            guard PathHelpers.isDirectory(at: location) else { return nil }
+            guard PathHelpers.isDirectory(atPath: location) else { return nil }
             if part == "." { continue }
-            if part == ".." { location.deleteLastPathComponent(); continue }
-            let next = location.appendingPathComponent(String(part))
-            guard let item = identity(next),
-                  let locationId = identity(location),
-                  !avoidedEntries.contains(where: { $0.item == item && $0.parent == locationId }) else { return nil }
-            guard PathHelpers.isSymlink(at: next) else {
-                location = next
-                continue
-            }
+            if part == ".." { _ = folders.popLast(); continue }
+            folders.append(part)
+            guard let item = try? fileStatus(location, followLinks: false),
+                  let place = PathHelpers.place(ofItemAt: location), !avoidedPlaces.contains(place) else { return nil }
+            guard item.st_mode & S_IFMT == S_IFLNK else { continue }
             linksFollowed += 1
-            guard linksFollowed <= Int(MAXSYMLINKS), let target = try? fm.destinationOfSymbolicLink(atPath: next.path) else {
-                return nil
-            }
-            if PathHelpers.isAbsolute(target) { location = URL(fileURLWithPath: "/") }
+            guard linksFollowed <= Int(MAXSYMLINKS), let target = PathHelpers.linkTarget(at: location) else { return nil }
+            if PathHelpers.isAbsolute(target) { folders = [] } else { folders.removeLast() }
             remaining += parts(target)
         }
         return location
@@ -2026,13 +2015,21 @@ public actor TransferEngine {
                 }
 
                 // Reconstruct POSIX symlinks natively on local APFS (e.g. Hugging Face snapshots/* -> ../../blobs/*)
-                for symlink in manifest.symlinks {
-                    let linkURL = localStageDir.appendingPathComponent(symlink.linkPath)
+                let linkTargets = RestoredLinkTargets(modelURL: resolvedDestURL, links: manifest.symlinks)
+                for link in manifest.symlinks {
+                    let linkURL = localStageDir.appendingPathComponent(link.linkPath)
                     try fm.createDirectory(at: linkURL.deletingLastPathComponent(), withIntermediateDirectories: true)
                     if fm.fileExists(atPath: linkURL.path) || PathHelpers.isSymlink(at: linkURL) {
                         try fm.removeItem(at: linkURL)
                     }
-                    try fm.createSymbolicLink(atPath: linkURL.path, withDestinationPath: symlink.target)
+                    // `symlink` would use only what comes before a NUL.
+                    guard !(link.linkPath + link.target).utf8.contains(0) else {
+                        throw TransferError.ioFailure(path: linkURL.path, underlying: String(cString: strerror(EINVAL)))
+                    }
+                    // Not with `createSymbolicLink`, which puts each accent in the target after its letter.
+                    guard symlink(linkTargets.target(of: link), linkURL.path) == 0 else {
+                        throw TransferError.ioFailure(path: linkURL.path, underlying: String(cString: strerror(errno)))
+                    }
                 }
 
                 // Atomic move into final destination
@@ -2063,8 +2060,10 @@ public actor TransferEngine {
                             PathHelpers.canonicalFolder(finalDestURL.deletingLastPathComponent()).appendingPathComponent(finalDestURL.lastPathComponent).path
                         ] : []
                         let unarchived = throughLeafLink
-                            ? manifest.unarchivedFiles(atRepoPath: resolvedDestURL.path, aliasPaths: aliasPaths)
-                            : manifest.unarchivedFiles(inRoot: expandedRoot)
+                            ? manifest.unarchivedFiles(
+                                atRepoPath: resolvedDestURL.path, aliasPaths: aliasPaths, restoredTargets: linkTargets
+                            )
+                            : manifest.unarchivedFiles(inRoot: expandedRoot, restoredTargets: linkTargets)
                         if let missing = Self.missingFiles(
                             among: unarchived, of: manifest, afterReplacing: [finalDestURL.path, resolvedDestURL.path]
                         ).first {

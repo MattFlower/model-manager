@@ -812,7 +812,7 @@ struct AccentEncodingTests {
         #expect(!setup.exists(setup.model))
     }
 
-    @Test("On a Mac's own disk, a model can be freed if restoring it changed how an accent in a link's target is encoded", arguments: [false, true], [false, true])
+    @Test("On a Mac's own disk, a model can be freed if an older version restored it and changed how an accent in a link's target is encoded", arguments: [false, true], [false, true])
     func restoredLinkTarget(isAbsolute: Bool, leadsToNothing: Bool) async throws {
         let setup = try Setup(onOwnDisk: true)
         defer { setup.cleanup() }
@@ -820,7 +820,7 @@ struct AccentEncodingTests {
         if !leadsToNothing { try setup.write(3, to: Self.composed) }
         try setup.setLink(to: target(Self.composed))
         let archive = try await setup.engine.archive(model: try await setup.scan(), options: setup.options)
-        _ = try await setup.engine.restore(manifest: archive, options: setup.options)
+        try setup.setLink(to: target(Self.decomposed)) // As older versions restored it.
         let model = try await setup.scan()
         try #require(model.symlinks.first?.target.utf8.elementsEqual(archive.symlinks[0].target.utf8) == false)
 

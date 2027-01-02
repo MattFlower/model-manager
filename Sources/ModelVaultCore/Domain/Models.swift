@@ -590,15 +590,39 @@ public struct ArchiveManifest: Codable, Sendable, Hashable, Identifiable {
     /// `linksToUnarchivedFiles` with the path each link leads to when the repo folder is in `root`. The path leaves out a slash
     /// at the end of the link's target. A link to a file can't be opened with one, but cleanup must still find that file.
     func unarchivedFiles(inRoot root: String) -> [(link: SymlinkRecord, path: String)] {
+        unarchivedFiles(atRepoPath: root + "/" + originalRelativePath, target: \.target) { $0.starts(with: $1) }
+    }
+
+    /// As `unarchivedFiles(inRoot:)`, but for the targets that the links get when the repo is restored there. Another repo's path
+    /// can differ from this one's only in how an accent is encoded, so this looks at the disk to tell them apart.
+    func unarchivedFiles(inRoot root: String, restoredTargets: RestoredLinkTargets) -> [(link: SymlinkRecord, path: String)] {
+        let repoPath = PathHelpers.pathOpenedByFileManager(root + "/" + originalRelativePath)
+        return unarchivedFiles(atRepoPath: repoPath, target: restoredTargets.target, isPath: Self.isPath)
+    }
+
+    private func unarchivedFiles(
+        atRepoPath repoPath: String, target: (SymlinkRecord) -> String, isPath: ([Substring], _ inRepo: [Substring]) -> Bool
+    ) -> [(link: SymlinkRecord, path: String)] {
         guard providerId == .huggingFace else { return [] }
         // The repo folder may not exist here, so ".." can only be resolved by name.
-        let repoPath = root + "/" + originalRelativePath
         let repo = PathHelpers.componentsResolvedByName(repoPath)
         return symlinks.compactMap { link in
-            let target = PathHelpers.componentsResolvedByName(
-                PathHelpers.isAbsolute(link.target) ? link.target : "\(repoPath)/\(link.linkPath)/../\(link.target)"
+            let target = target(link)
+            let path = PathHelpers.componentsResolvedByName(
+                PathHelpers.isAbsolute(target) ? target : "\(repoPath)/\(link.linkPath)/../\(target)"
             )
-            return target.starts(with: repo) ? nil : (link, "/" + target.joined(separator: "/"))
+            return isPath(path, repo) ? nil : (link, "/" + path.joined(separator: "/"))
+        }
+    }
+
+    /// Whether the path with the names `target` is that of the folder `repo` or of something in it. A name in it can encode an
+    /// accent in another way than in `repo` if it leads to the same folder, as on a Mac's own disks.
+    private static func isPath(_ target: [Substring], in repo: [Substring]) -> Bool {
+        func place(_ names: ArraySlice<Substring>) -> PlaceIdentity? { PathHelpers.place(ofItemAt: "/" + names.joined(separator: "/")) }
+        return target.starts(with: repo) && repo.indices.allSatisfy { index in
+            if target[index].utf8.elementsEqual(repo[index].utf8) { return true }
+            guard let targetPlace = place(target[...index]) else { return false }
+            return targetPlace == place(repo[...index])
         }
     }
 
@@ -606,7 +630,9 @@ public struct ArchiveManifest: Codable, Sendable, Hashable, Identifiable {
     /// An absolute link (or a relative link that leaves `repoPath`) pointing into `repoPath` or any of `aliasPaths` counts as
     /// internal only if this archive actually recreates that path; otherwise it depends on what is currently on disk and must
     /// be checked before replacing the local copy.
-    func unarchivedFiles(atRepoPath repoPath: String, aliasPaths: [String]) -> [(link: SymlinkRecord, path: String)] {
+    func unarchivedFiles(
+        atRepoPath repoPath: String, aliasPaths: [String], restoredTargets: RestoredLinkTargets
+    ) -> [(link: SymlinkRecord, path: String)] {
         guard providerId == .huggingFace else { return [] }
         let repo = PathHelpers.componentsResolvedByName(repoPath)
         let repoPrefixes = [repo] + aliasPaths.map(PathHelpers.componentsResolvedByName)
@@ -615,14 +641,15 @@ public struct ArchiveManifest: Codable, Sendable, Hashable, Identifiable {
             (1..<parts.count).map { Array(parts.prefix($0)) }
         })
         return symlinks.compactMap { link in
-            let isAbsolute = PathHelpers.isAbsolute(link.target)
+            let restoredTarget = restoredTargets.target(of: link)
+            let isAbsolute = PathHelpers.isAbsolute(restoredTarget)
             let target = PathHelpers.componentsResolvedByName(
-                isAbsolute ? link.target : "\(repoPath)/\(link.linkPath)/../\(link.target)"
+                isAbsolute ? restoredTarget : "\(repoPath)/\(link.linkPath)/../\(restoredTarget)"
             )
-            if !isAbsolute && target.starts(with: repo) {
+            if !isAbsolute && Self.isPath(target, in: repo) {
                 return nil
             }
-            for prefix in repoPrefixes where target.count > prefix.count && target.starts(with: prefix) {
+            for prefix in repoPrefixes where target.count > prefix.count && Self.isPath(target, in: prefix) {
                 let rel = Array(target.dropFirst(prefix.count))
                 let isBlobLink = URL(fileURLWithPath: "/" + link.linkPath).standardizedFileURL.path.hasPrefix("/blobs/")
                 let endsLikeFolder = link.target.unicodeScalars.last == "/" || PathHelpers.components(link.target).last == "."
