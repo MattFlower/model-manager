@@ -17,10 +17,12 @@ enum HuggingFaceSharedBlobStore {
     /// Folders of the repo or the shared store that can't be opened are added to `unopenedFolders`.
     static func walkRepo(
         at repoURL: URL, targetURL explicitTargetURL: URL? = nil, holders: StoreHolders? = nil,
-        unopenedFolders: UnopenedFolders? = nil
+        unopenedFolders: UnopenedFolders? = nil, onUnrecordedLink: ((String) -> Void)? = nil
     ) throws -> ModelFolderWalk {
         let targetURL = explicitTargetURL ?? PathHelpers.scannableFolder(repoURL)
-        var walk = try PathHelpers.walkModelFolder(rootURL: targetURL, onUnopened: unopenedFolders?.add)
+        var walk = try PathHelpers.walkModelFolder(
+            rootURL: targetURL, onUnopened: unopenedFolders?.add, onUnrecordedLink: onUnrecordedLink
+        )
         let hubURL = repoURL.deletingLastPathComponent()
         var remainingLinks: [SymlinkRecord] = []
         var linksByBlob: [URL: [SymlinkRecord]] = [:]

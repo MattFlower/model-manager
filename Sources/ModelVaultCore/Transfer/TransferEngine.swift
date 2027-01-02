@@ -681,13 +681,11 @@ public actor TransferEngine {
             }
             let unarchivedLocalPaths = (try? Self.localPathsLost(byReplacing: resolvedDestURL, with: manifest)) ?? []
             if !unarchivedLocalPaths.isEmpty {
-                let hasUnrecordableLink = unarchivedLocalPaths.contains {
-                    let path = resolvedDestURL.path + "/" + $0
-                    return PathHelpers.isSymlink(at: URL(fileURLWithPath: path)) && PathHelpers.linkTarget(at: path) == nil
-                }
-                let advice = hasUnrecordableLink
-                    ? "The model can't be archived again as it is, because an archive can't record where one of its links leads."
-                    : "Archiving the model again would save them on the share, but replaces this archive, along with any files that only it has."
+                let item = Self.unarchivableItem(
+                    at: resolvedDestURL.path, providerId: manifest.providerId, displayName: manifest.displayName
+                )
+                let advice = item.map { "The model can't be archived again as it is. \($0.problem)" }
+                    ?? "Archiving the model again would save them on the share, but replaces this archive, along with any files that only it has."
                 let examples = unarchivedLocalPaths.prefix(3).map(MessageText.singleLine).joined(separator: ", ")
                 warnings.append(SafetyWarning(
                     severity: .blocking,
@@ -1605,6 +1603,8 @@ public actor TransferEngine {
             // it replaces an older archive.
             if model.providerId == .ollama {
                 try Self.checkOllamaBlobs(of: model, copiesFolder: stagingPayloadDir, files: verifiedRecords)
+            } else if let item = Self.unarchivableItem(in: model) {
+                throw item.error // It may have been added since the check above.
             }
 
             // PHASE 4: Atomic Commit on NAS
@@ -1702,12 +1702,12 @@ public actor TransferEngine {
             // PHASE 5: Provider-Aware Local Cleanup (ONLY after verified atomic commit + confirming local files did not change after scan/copy!)
             if !options.keepLocalCopyOnArchive {
                 emit(phase: .cleaningLocal, completedFiles: model.files.count, bytesProcessed: model.totalBytes, message: "Verifying local files unchanged before freeing space")
-                try await verifyLocalMatchesArchivedContent(
+                let checked = try await verifyLocalMatchesArchivedContent(
                     model: model,
                     expectedFiles: verifiedRecords,
                     expectedSymlinks: model.symlinks
                 )
-                let cleanup = try await performLocalCleanup(model: model, archivedFiles: verifiedRecords, mode: options.cleanupMode)
+                let cleanup = try await performLocalCleanup(model: model, archivedFiles: verifiedRecords, checked: checked, mode: options.cleanupMode)
                 totalReclaimed = cleanup.reclaimedBytes
                 cleanupResultNote = cleanup.note
                 auditId = cleanup.auditId
@@ -2440,12 +2440,12 @@ public actor TransferEngine {
         }
         let (archivedFiles, archivedSymlinks) = try await contents(of: manifest, whereOllamaMovedThemFor: model)
         // CRITICAL (F2): Confirm live local content still matches the archived manifest before deleting!
-        try await verifyLocalMatchesArchivedContent(
+        let checked = try await verifyLocalMatchesArchivedContent(
             model: model,
             expectedFiles: archivedFiles,
             expectedSymlinks: archivedSymlinks
         )
-        let cleanup = try await performLocalCleanup(model: model, archivedFiles: archivedFiles, mode: cleanupMode)
+        let cleanup = try await performLocalCleanup(model: model, archivedFiles: archivedFiles, checked: checked, mode: cleanupMode)
         let reclaimed = cleanup.reclaimedBytes
         let shortId = MessageText.singleLine(String(manifest.archiveId.prefix(8)))
         let detail = cleanupMode == .moveToTrash
@@ -2870,11 +2870,13 @@ public actor TransferEngine {
 
     /// Confirms that the live local files on disk still match the archived file list, symlinks, sizes, and SHA-256 hashes
     /// before removing local files. Prevents data loss if a model was updated or new files were downloaded after scan/archive.
+    /// Returns the state of the local copy from before the comparison, or nil for an Ollama model. Compare it again right before
+    /// removing the copy, because reading the files can take long enough for something to change.
     private func verifyLocalMatchesArchivedContent(
         model: LocalModel,
         expectedFiles: [ModelFileRecord],
         expectedSymlinks: [SymlinkRecord]
-    ) async throws {
+    ) async throws -> LocalCopyState? {
         let fm = FileManager.default
 
         if model.providerId == .ollama {
@@ -2908,7 +2910,7 @@ public actor TransferEngine {
                     throw TransferError.localContentChanged(model: model.displayName, detail: "\(link.linkPath) links to another file")
                 }
             }
-            return
+            return nil
         }
 
         let targetURL = URL(fileURLWithPath: model.fullPath)
@@ -2927,6 +2929,7 @@ public actor TransferEngine {
             }
         }
 
+        let state = try LocalCopyState(of: model)
         if !PathHelpers.isDirectory(at: targetURL) {
             guard expectedFiles.count == 1, let expected = expectedFiles.first else {
                 throw TransferError.localContentChanged(model: model.displayName, detail: "local single-file structure does not match archive")
@@ -2941,7 +2944,7 @@ public actor TransferEngine {
                     throw TransferError.localContentChanged(model: model.displayName, detail: "file contents changed on disk")
                 }
             }
-            return
+            return state
         }
 
         // Directory model: re-walk live directory to ensure no files/symlinks were added, removed, or modified
@@ -2978,17 +2981,7 @@ public actor TransferEngine {
                 }
             }
         }
-
-        // Reading the files can take long enough for something to be added or changed.
-        try await faultHook.afterComparingLocalFiles(in: targetURL)
-        let lastWalk = try Self.walkFolder(of: model)
-        try Self.checkPaths(of: model, in: lastWalk)
-        func state(_ walk: ModelFolderWalk) -> [String: [AnyHashable?]] {
-            Dictionary(walk.files.map { ($0.relativePath, [$0.sizeBytes, $0.modifiedAt]) }, uniquingKeysWith: { first, _ in first })
-        }
-        guard state(lastWalk) == state(liveWalk), Set(lastWalk.symlinks) == Set(liveWalk.symlinks) else {
-            throw TransferError.localContentChanged(model: model.displayName, detail: "files or links changed while they were checked")
-        }
+        return state
     }
 
     /// Throws if moving the folder of `model` to the Trash could move another one instead. What is in it goes along, whatever its
@@ -3012,8 +3005,14 @@ public actor TransferEngine {
     /// target can't be recorded (see `PathHelpers.linkTarget`). An archive would lack it, and removing the model would lose it.
     /// Nil for an Ollama model, which isn't a folder: `ollamaScanMismatch` finds manifests that a scan leaves out.
     private static func unarchivableItem(in model: LocalModel) -> (problem: String, error: TransferError)? {
-        let folder = URL(fileURLWithPath: model.fullPath)
-        guard model.providerId != .ollama, PathHelpers.isDirectory(at: folder) else { return nil }
+        unarchivableItem(at: model.fullPath, providerId: model.providerId, displayName: model.displayName)
+    }
+
+    private static func unarchivableItem(
+        at path: String, providerId: ProviderID, displayName: String
+    ) -> (problem: String, error: TransferError)? {
+        let folder = URL(fileURLWithPath: path)
+        guard providerId != .ollama, PathHelpers.isDirectory(at: folder) else { return nil }
         var closed: [(path: String, error: any Error)] = []
         var links: [String] = []
         // If this throws, so does the walk that compares the files before they are removed.
@@ -3026,12 +3025,12 @@ public actor TransferEngine {
             let reason = MessageText.message(of: error)
             return (
                 TransferError.folderProblem(at: path, reason: reason),
-                .folderNotReadable(model: model.displayName, path: path, reason: reason)
+                .folderNotReadable(model: displayName, path: path, reason: reason)
             )
         }
         return links.min().map {
-            let path = model.fullPath + "/" + $0
-            return (TransferError.linkProblem(at: path), .linkNotRecordable(model: model.displayName, path: path))
+            let link = path + "/" + $0
+            return (TransferError.linkProblem(at: link), .linkNotRecordable(model: displayName, path: link))
         }
     }
 
@@ -3113,6 +3112,53 @@ public actor TransferEngine {
         return resized.map { "\($0.relativePath) size changed on disk" }
     }
 
+    /// What tells whether anything in the local copy of a model was added, removed or changed, other than an Ollama model.
+    private struct LocalCopyState: Equatable {
+        /// Compared by their bytes, because strings are equal if they differ only in how an accent is encoded.
+        private struct Item: Hashable {
+            let path: Data
+            /// Of a link.
+            var target: Data?
+            /// Of a file: its device, number, size, and when its contents and attributes changed. The last can't be set by a
+            /// program that keeps the date of what it copies.
+            var status: [Int] = []
+        }
+
+        private var items: Set<Item> = []
+
+        /// Throws if something in the folder can't be read or recorded. Goes through it only once, so that nothing is missed
+        /// in between.
+        init(of model: LocalModel) throws {
+            let folder = URL(fileURLWithPath: model.fullPath)
+            var filePaths = HuggingFaceSharedBlobStore.storeBlobs(of: model).map(\.path)
+            if PathHelpers.isDirectory(at: folder) {
+                var problem: TransferError?
+                let walk = try PathHelpers.walkDirectory(
+                    rootURL: folder,
+                    onUnopened: {
+                        problem = .folderNotReadable(model: model.displayName, path: $0.path, reason: MessageText.message(of: $1))
+                    },
+                    onUnrecordedLink: { problem = .linkNotRecordable(model: model.displayName, path: model.fullPath + "/" + $0) }
+                )
+                if let problem { throw problem }
+                items = Set(walk.symlinks.map { Item(path: Data($0.linkPath.utf8), target: Data($0.target.utf8)) })
+                filePaths += walk.files.compactMap(\.absolutePath)
+            } else {
+                filePaths.append(folder.path)
+            }
+            for path in filePaths {
+                // Nil if it's gone.
+                let status = (try? fileStatus(path, followLinks: false)).map { info in
+                    [
+                        Int(info.st_dev), Int(truncatingIfNeeded: info.st_ino), Int(info.st_size),
+                        info.st_mtimespec.tv_sec, info.st_mtimespec.tv_nsec, info.st_ctimespec.tv_sec, info.st_ctimespec.tv_nsec,
+                    ]
+                }
+                items.insert(Item(path: Data(path.utf8), status: status ?? []))
+            }
+        }
+    }
+
     private struct LocalCleanupResult {
         /// 0 when moving to the Trash.
         var reclaimedBytes: Int64 = 0
@@ -3187,8 +3233,9 @@ public actor TransferEngine {
     }
 
     /// `archivedFiles` are the files that the archive has. `verifyLocalMatchesArchivedContent` must have compared them.
+    /// `checked` is what it returned.
     private func performLocalCleanup(
-        model: LocalModel, archivedFiles: [ModelFileRecord], mode: LocalCleanupMode
+        model: LocalModel, archivedFiles: [ModelFileRecord], checked: LocalCopyState?, mode: LocalCleanupMode
     ) async throws -> LocalCleanupResult {
         let fm = FileManager.default
         var reclaimed: Int64 = 0
@@ -3273,6 +3320,11 @@ public actor TransferEngine {
                 } else {
                     reclaimed = Self.bytesFreedByDeletingFile(at: targetURL)
                 }
+            }
+            // After everything above that can take long.
+            try await faultHook.beforeLastCheck(ofLocalCopyAt: targetURL)
+            guard try LocalCopyState(of: model) == checked else {
+                throw TransferError.localContentChanged(model: model.displayName, detail: "files or links changed while they were checked")
             }
             if mode == .moveToTrash, !storeBlobs.isEmpty {
                 // Make the repo folder complete first, so that it is one Trash item and "Put Back" restores a working

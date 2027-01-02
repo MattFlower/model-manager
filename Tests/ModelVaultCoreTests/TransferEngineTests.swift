@@ -2638,6 +2638,11 @@ struct TransferEngineTests {
 
         // A broken link doesn't block a restore, like any other link that the archive lacks.
         #expect(await !engine.preflightRestore(manifests: [archive], options: options).hasBlockingIssues)
+        // But with it, archiving again can't save what does.
+        let notes = try sandbox.writeFile("my-models/A/notes.txt", data: Data("x".utf8))
+        let blocked = await engine.preflightRestore(manifests: [archive], options: options).blockingWarnings
+        #expect(blocked.contains { $0.detail.contains("notes.txt") && $0.detail.contains("can't be archived again") })
+        try FileManager.default.removeItem(at: notes)
         try sandbox.writeFile("my-models/bad%FF", data: Data("{}".utf8))
         try #require(try fileStatus(link, followLinks: true).st_size == 2)
         let blocking = await engine.preflightRestore(manifests: [archive], options: options).blockingWarnings
@@ -2707,39 +2712,79 @@ struct TransferEngineTests {
         let target: [CChar] = [0x62, -1, 0]
         try #require(symlink(target, snapshot.path + "/model.safetensors") == 0)
         let model = try #require(try await scan().first)
+        #expect(!model.isMetadataStub)
         let engine = TransferEngine(vault: VaultStore(rootURL: sandbox.vaultURL), database: try CatalogDatabase(path: sandbox.dbURL.path))
         let warnings = await engine.preflightArchive(models: [model], options: testOptions(home: sandbox.homeURL)).warnings
         #expect(warnings.contains { $0.severity == .blockingModel && $0.detail.contains("rev1/model.safetensors") })
     }
 
-    private struct ChangeAfterComparing: TransferFaultHook {
+    private struct LinkAddedWhileStaging: TransferFaultHook {
+        let link: String
+        func beforeCopyFile(relativePath: String, destinationURL: URL) async throws {
+            try #require(symlink([0x62, -1, 0] as [CChar], link) == 0)
+        }
+        func afterCopyBeforeVerify(relativePath: String, destinationURL: URL) async throws {}
+    }
+
+    @Test("A model isn't archived if a link that can't be recorded was added while it was copied, even if the local copy is kept (MM-97)")
+    func unrecordableLinkAddedWhileStaging() async throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        try sandbox.writeFile("my-models/A/model.safetensors", data: Data(repeating: 0x35, count: 4096))
+        let model = try #require(await ProviderRegistry().scanAll(env: sandbox.environment(), customFolders: ["~/my-models"]).models.first)
+        let vault = VaultStore(rootURL: sandbox.vaultURL)
+        let engine = TransferEngine(
+            vault: vault, database: try CatalogDatabase(path: sandbox.dbURL.path),
+            faultHook: LinkAddedWhileStaging(link: model.fullPath + "/link")
+        )
+        var options = testOptions(home: sandbox.homeURL)
+        options.keepLocalCopyOnArchive = true
+        await #expect(throws: TransferError.self) { try await engine.archive(model: model, options: options) }
+        #expect(try vault.loadAllManifests().isEmpty)
+    }
+
+    private struct ChangeBeforeLastCheck: TransferFaultHook {
         let change: @Sendable (URL) throws -> Void
         func beforeCopyFile(relativePath: String, destinationURL: URL) async throws {}
         func afterCopyBeforeVerify(relativePath: String, destinationURL: URL) async throws {}
-        func afterComparingLocalFiles(in folder: URL) async throws { try change(folder) }
+        func beforeLastCheck(ofLocalCopyAt url: URL) async throws { try change(url) }
     }
 
-    @Test("A local copy stays if it changes while its files are compared with the archive (MM-97)", arguments: 0..<4)
+    @Test("A local copy stays if it changes while its files are compared with the archive (MM-97)", arguments: 0..<6)
     func changedWhileComparing(change: Int) async throws {
         let sandbox = try SyntheticSandbox()
         defer { sandbox.cleanup() }
         let weights = try sandbox.writeFile("my-models/A/model.safetensors", data: Data(repeating: 0x35, count: 4096))
+        let link = sandbox.homeURL.path + "/my-models/A/link"
+        try #require(symlink("/gone/caf\u{E9}", link) == 0)
         let model = try #require(await ProviderRegistry().scanAll(env: sandbox.environment(), customFolders: ["~/my-models"]).models.first)
-        let hook = ChangeAfterComparing { folder in
+        let hook = ChangeBeforeLastCheck { folder in
             let new = folder.appendingPathComponent("new")
             switch change {
             case 0: try FileManager.default.createSymbolicLink(atPath: new.path, withDestinationPath: "model.safetensors")
             case 1: try #require(symlink([0x62, -1, 0] as [CChar], new.path) == 0)
             case 2: try Data("x".utf8).write(to: new)
-            default: try Data(repeating: 0x36, count: 4096).write(to: folder.appendingPathComponent("model.safetensors"))
+            case 3: // Keeps the size and the date.
+                let file = folder.appendingPathComponent("model.safetensors")
+                let date = try #require(FileManager.default.attributesOfItem(atPath: file.path)[.modificationDate])
+                try Data(repeating: 0x36, count: 4096).write(to: file)
+                try FileManager.default.setAttributes([.modificationDate: date], ofItemAtPath: file.path)
+            case 4: // Equal to the other target as a string.
+                try #require(unlink(link) == 0 && symlink("/gone/cafe\u{301}", link) == 0)
+            default: break
             }
         }
         let engine = TransferEngine(
             vault: VaultStore(rootURL: sandbox.vaultURL), database: try CatalogDatabase(path: sandbox.dbURL.path), faultHook: hook
         )
+        if change == 5 { // Nothing changes.
+            _ = try await engine.archive(model: model, options: testOptions(home: sandbox.homeURL))
+            #expect(!FileManager.default.fileExists(atPath: model.fullPath))
+            return
+        }
         await #expect(throws: TransferError.self) { try await engine.archive(model: model, options: testOptions(home: sandbox.homeURL)) }
         #expect(FileManager.default.fileExists(atPath: weights.path))
-        #expect(change == 3 || (try? fileStatus(model.fullPath + "/new", followLinks: false)) != nil)
+        #expect(change >= 3 || (try? fileStatus(model.fullPath + "/new", followLinks: false)) != nil)
     }
 
     @Test("A local copy stays if its archive lacks the files in a package, as one from an older version does (MM-80)")

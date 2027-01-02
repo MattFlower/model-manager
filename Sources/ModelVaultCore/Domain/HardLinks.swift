@@ -86,10 +86,11 @@ extension PathHelpers {
     /// Walks the folder of a model like `walkDirectory`, but counts the disk space of each file in it once, however many
     /// names it has there, and marks files that also have a name outside the folder as shared.
     static func walkModelFolder(
-        rootURL: URL, onUnopened: ((URL, any Error) -> Void)? = nil, place: (String) -> PlaceIdentity? = place(ofItemAt:)
+        rootURL: URL, onUnopened: ((URL, any Error) -> Void)? = nil, onUnrecordedLink: ((String) -> Void)? = nil,
+        place: (String) -> PlaceIdentity? = place(ofItemAt:)
     ) throws -> ModelFolderWalk {
         let rootURL = scannableFolder(rootURL, place: place)
-        let walk = try walkDirectory(rootURL: rootURL, onUnopened: onUnopened, place: place)
+        let walk = try walkDirectory(rootURL: rootURL, onUnopened: onUnopened, onUnrecordedLink: onUnrecordedLink, place: place)
         var files = walk.files
         var allocatedBytes = walk.allocatedBytes
         var hardLinks: [FileIdentity: (names: Int, indices: [Int])] = [:]
