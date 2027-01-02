@@ -142,6 +142,44 @@ struct ProviderTests {
         #expect(byName["AtomicChat/FLUX-GGUF-Stub"]?.isMetadataStub == true)
     }
 
+    @Test("Counts the shards that the linked index files of a Hugging Face model name", arguments: [
+        (indexes: ["r1/model.safetensors.index.json": 2], shards: 2),
+        (indexes: ["r2/model.safetensors.index.json": 2], shards: 2), // Only in another revision than the first one.
+        (indexes: ["r1/model.safetensors.index.json": 2, "r2/model.safetensors.index.json": 2], shards: 2), // Links to one file.
+        (indexes: ["r1/text_encoder/model.safetensors.index.json": 2, "r1/transformer/model.safetensors.index.json": 3], shards: 3),
+    ])
+    func countsHuggingFaceShardsFromIndex(indexes: [String: Int], shards: Int) async throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        let repo = ".cache/huggingface/hub/models--org--Split"
+
+        func link(_ path: String, to data: Data) throws {
+            let blob = try sandbox.writeFile("\(repo)/blobs/\(SyntheticSandbox.sha256Hex(data))", data: data)
+            let link = sandbox.homeURL.appendingPathComponent("\(repo)/snapshots/\(path)")
+            try FileManager.default.createDirectory(at: link.deletingLastPathComponent(), withIntermediateDirectories: true)
+            let up = String(repeating: "../", count: path.split(separator: "/").count)
+            try FileManager.default.createSymbolicLink(
+                atPath: link.path, withDestinationPath: "\(up)blobs/\(blob.lastPathComponent)"
+            )
+        }
+        // In each revision, because the folders can be listed in any order.
+        for revision in ["r1", "r2"] {
+            try link("\(revision)/config.json", to: Data("{\"model_type\": \"llama\"}".utf8))
+        }
+        for (path, count) in indexes {
+            let names = (0..<count).map { "part-\($0).safetensors" }
+            let weightMap = Dictionary(uniqueKeysWithValues: names.map { ("layer.\($0)", $0) })
+            try link(path, to: JSONSerialization.data(withJSONObject: ["weight_map": weightMap], options: .sortedKeys))
+            for name in names {
+                try link("\((path as NSString).deletingLastPathComponent)/\(name)", to: Data("\(path) \(name)".utf8))
+            }
+        }
+
+        let models = await ProviderRegistry().scanAll(env: sandbox.environment()).models
+        #expect(models.map(\.metadata.shardCount) == [shards])
+        #expect(models.map(\.metadata.architecture) == ["llama"])
+    }
+
     @Test("Moving a scan location elsewhere and leaving a link in its place doesn't change its models")
     func linkedLocations() async throws {
         // Without links in the path of the home folder, as on a real Mac.
