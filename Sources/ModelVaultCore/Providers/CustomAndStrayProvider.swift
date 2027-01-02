@@ -140,7 +140,11 @@ public struct StrayModelScanner: Sendable {
         guard let rootInfo = try? fileStatus(rootURL.path, followLinks: true) else { throw ScanLocationError(at: rootURL.path) }
 
         let claimedOnNetwork = claimedNetworkFolders()
-        if isInsideClaimedRoot(rootURL, claimedOnNetwork) { return [] }
+        if isInsideClaimedRoot(rootURL, claimedOnNetwork) {
+            // The location's provider may ignore this folder, and then wouldn't say that it can't be opened.
+            if rootInfo.st_mode & S_IFMT == S_IFDIR { env.unopenedFolders?.addIfClosed(rootURL) }
+            return []
+        }
 
         // Support scanning a specific restored single-file stray target directly without scanning its parent directory (F2)
         if rootInfo.st_mode & S_IFMT != S_IFDIR {

@@ -36,7 +36,8 @@ public struct ComfyUIProvider: ModelProvider {
 
         // 1. Parse ~/Library/Application Support/ComfyUI/extra_models_config.yaml for base_path entries
         let extraConfig = env.expand("~/Library/Application Support/ComfyUI/extra_models_config.yaml")
-        if let yamlText = try? String(contentsOfFile: extraConfig, encoding: .utf8) {
+        do {
+            let yamlText = try String(contentsOfFile: extraConfig, encoding: .utf8)
             for basePath in Self.parseBasePathsFromYAML(yamlText) {
                 let expanded = env.expand(basePath)
                 let modelsSub = URL(fileURLWithPath: expanded).appendingPathComponent("models").path
@@ -44,8 +45,12 @@ public struct ComfyUIProvider: ModelProvider {
                     candidates.append((modelsSub, "ComfyUI Models (extra_models_config)", "config:extra_models_config.yaml"))
                 } else if PathHelpers.isDirectory(at: URL(fileURLWithPath: expanded)) {
                     candidates.append((expanded, "ComfyUI Models (extra_models_config)", "config:extra_models_config.yaml"))
+                } else {
+                    env.unopenedFolders?.addIfUnreachable(URL(fileURLWithPath: expanded))
                 }
             }
+        } catch {
+            env.unopenedFolders?.addSettingsFile(URL(fileURLWithPath: extraConfig), of: displayName, error)
         }
 
         // 2. ComfyUI Desktop shared models folder
@@ -53,25 +58,37 @@ public struct ComfyUIProvider: ModelProvider {
 
         // 3. Individual ComfyUI Desktop installs under ~/ComfyUI-Installs/*/models
         let installsDir = URL(fileURLWithPath: env.expand("~/ComfyUI-Installs"))
-        if let installs = try? fm.contentsOfDirectory(
-            at: PathHelpers.listableFolder(installsDir),
-            includingPropertiesForKeys: [.isDirectoryKey],
-            options: [.skipsHiddenFiles]
-        ) {
+        do {
+            let installs = try fm.contentsOfDirectory(
+                at: PathHelpers.listableFolder(installsDir),
+                includingPropertiesForKeys: [.isDirectoryKey],
+                options: [.skipsHiddenFiles]
+            )
             let isLinked = PathHelpers.isSymlink(at: installsDir)
-            for install in installs where PathHelpers.isDirectory(at: install) {
+            for install in installs {
+                guard PathHelpers.isDirectory(at: install) else {
+                    env.unopenedFolders?.addIfUnreachable(install)
+                    continue
+                }
                 // Named by the link, so that moving the folder elsewhere and linking to it doesn't change the models' IDs.
                 let installDir = isLinked ? installsDir.appendingPathComponent(install.lastPathComponent) : install
                 let modelsDir = installDir.appendingPathComponent("models")
                 if PathHelpers.isDirectory(at: modelsDir) {
                     candidates.append((modelsDir.path, "ComfyUI (\(install.lastPathComponent))", "default:desktop-install"))
+                } else {
+                    env.unopenedFolders?.addIfUnreachable(modelsDir)
                 }
             }
+        } catch {
+            env.unopenedFolders?.add(installsDir, error) // Ignored if the folder doesn't exist.
         }
 
         // 4. Legacy / default Desktop location: ~/Documents/ComfyUI/models
         candidates.append((env.expand("~/Documents/ComfyUI/models"), "ComfyUI Desktop Models", "default:documents"))
 
+        env.unopenedFolders?.addIfUnreachable(URL(fileURLWithPath: env.expand("~/ComfyUI-Shared/models")))
+        // Not if macOS keeps the app out of Documents (`EPERM`), because most people have nothing of ComfyUI there.
+        env.unopenedFolders?.addIfUnreachable(URL(fileURLWithPath: env.expand("~/Documents/ComfyUI/models")), codes: [.EACCES])
         return dedupeExistingDirectories(candidates, providerId: id, usesFileManagerPath: true)
     }
 
@@ -86,18 +103,20 @@ public struct ComfyUIProvider: ModelProvider {
         let fm = FileManager.default
         let rootURL = PathHelpers.listableFolder(URL(fileURLWithPath: root.path))
 
-        guard let categoryDirs = try? fm.contentsOfDirectory(
+        let categoryDirs = try fm.contentsOfDirectory(
             at: rootURL,
             includingPropertiesForKeys: [.isDirectoryKey],
             options: [.skipsHiddenFiles]
-        ) else {
-            return []
-        }
+        )
 
         let rootIdentity = (try? fileStatus(rootURL.path, followLinks: true)).map(FileIdentity.init)
         var models: [LocalModel] = []
 
-        for catDir in categoryDirs where PathHelpers.isDirectory(at: catDir) {
+        for catDir in categoryDirs {
+            guard PathHelpers.isDirectory(at: catDir) else {
+                env.unopenedFolders?.addIfUnreachable(catDir)
+                continue
+            }
             let catName = catDir.lastPathComponent
             let catKey = catName.lowercased()
             let categoryLabel = Self.knownCategories[catKey] ?? catName.capitalized
@@ -105,11 +124,15 @@ public struct ComfyUIProvider: ModelProvider {
             let catIdentity = (try? fileStatus(listedCatDir.path, followLinks: true)).map(FileIdentity.init)
             if let catIdentity, catIdentity == rootIdentity { continue }
 
-            guard let items = try? fm.contentsOfDirectory(
-                at: listedCatDir,
-                includingPropertiesForKeys: [.isDirectoryKey, .isRegularFileKey],
-                options: [.skipsHiddenFiles]
-            ) else {
+            let items: [URL]
+            do {
+                items = try fm.contentsOfDirectory(
+                    at: listedCatDir,
+                    includingPropertiesForKeys: [.isDirectoryKey, .isRegularFileKey],
+                    options: [.skipsHiddenFiles]
+                )
+            } catch {
+                env.unopenedFolders?.add(listedCatDir, error)
                 continue
             }
 
@@ -120,6 +143,7 @@ public struct ComfyUIProvider: ModelProvider {
                     continue
                 }
 
+                env.unopenedFolders?.addIfUnreachable(item)
                 let rel = "\(catName)/\(name)"
 
                 if PathHelpers.isDirectory(at: item) {
@@ -128,7 +152,7 @@ public struct ComfyUIProvider: ModelProvider {
                     if let itemIdentity, itemIdentity == rootIdentity || itemIdentity == catIdentity { continue }
 
                     // Multi-file model directory inside a ComfyUI category (e.g. Florence2, Diffusers)
-                    let walk = try PathHelpers.walkModelFolder(rootURL: listedItem)
+                    let walk = try PathHelpers.walkModelFolder(rootURL: listedItem, onUnopened: env.unopenedFolders?.add)
                     let hasWeights = walk.files.contains { file in
                         let fileName = URL(fileURLWithPath: file.relativePath).lastPathComponent
                         return isModelWeightOrIncompleteWeightFile(fileName)

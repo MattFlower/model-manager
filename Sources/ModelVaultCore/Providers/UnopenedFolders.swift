@@ -6,7 +6,8 @@ final class UnopenedFolders: Sendable {
     private struct State {
         /// By path in UTF-8, because some volumes can hold two folders whose names are equal as strings but not as bytes.
         var seen: Set<Data> = []
-        var new: [(path: String, message: String)] = []
+        var new: [(key: Data, path: String, message: String)] = []
+        var settingsWarnings: [SafetyWarning] = []
     }
 
     private static let maxListed = 5
@@ -14,24 +15,84 @@ final class UnopenedFolders: Sendable {
 
     /// Ignores a folder that is gone, because files and folders can come and go during a scan, such as in a download.
     func add(_ url: URL, _ error: any Error) {
-        let code = (error as? CocoaError)?.code
-        guard code != .fileReadNoSuchFile, code != .fileNoSuchFile, (error as? POSIXError)?.code != .ENOENT else { return }
-        // Locations can overlap, and can lead to one folder through different links.
-        let key = Data((PathHelpers.followingLinks(url) ?? url).path.utf8)
+        guard !Self.isMissing(error) else { return }
+        let key = Self.key(url)
         state.withLock {
             guard $0.seen.insert(key).inserted else { return }
-            $0.new.append((url.path, MessageText.message(of: error)))
+            $0.new.append((key, url.path, MessageText.message(of: error)))
         }
+    }
+
+    /// For an app's settings file that lists model folders, if it can't be read. Ignores a file that doesn't exist.
+    func addSettingsFile(_ url: URL, of app: String, _ error: any Error) {
+        guard !Self.isMissing(error) else { return }
+        let warning = SafetyWarning(
+            severity: .warning,
+            title: "Could not read the settings of \(app)",
+            detail: "\(MessageText.singleLine(url.path)): \(MessageText.message(of: error)) Models in folders that are listed only there may be missing from the list."
+        )
+        state.withLock { $0.settingsWarnings.append(warning) }
+    }
+
+    private static func isMissing(_ error: any Error) -> Bool {
+        let code = (error as? CocoaError)?.code
+        return code == .fileReadNoSuchFile || code == .fileNoSuchFile || (error as? POSIXError)?.code == .ENOENT
+    }
+
+    /// The warnings about settings files added since the last call.
+    func takeSettingsWarnings() -> [SafetyWarning] {
+        state.withLock { state in
+            defer { state.settingsWarnings = [] }
+            return state.settingsWarnings
+        }
+    }
+
+    /// For a folder that has a warning of its own, so that there isn't a second one about it.
+    func markReported(_ url: URL) {
+        let key = Self.key(url)
+        state.withLock { state in
+            state.seen.insert(key)
+            state.new.removeAll { $0.key == key }
+        }
+    }
+
+    /// Locations can overlap, and can lead to one folder through different links.
+    private static func key(_ url: URL) -> Data {
+        Data((PathHelpers.followingLinks(url) ?? url).path.utf8)
+    }
+
+    /// Adds the folder that can't be opened on the way to what the link at `url` leads to, if there is one. Many links can lead
+    /// through one folder.
+    func addFolderClosed(onTheWayTo url: URL) {
+        do {
+            _ = try fileStatus(url.path, followLinks: true)
+        } catch let error as POSIXError where [.EACCES, .EPERM].contains(error.code) {
+            // On failure, `realpath` leaves the path that it got to, which is the closed folder.
+            var failed = [CChar](repeating: 0, count: Int(PATH_MAX))
+            guard realpath(url.path, &failed) == nil else { return }
+            let path = failed.withUnsafeBufferPointer { String(cString: $0.baseAddress!) }
+            add(path.isEmpty ? url : URL(fileURLWithPath: path), error)
+        } catch {}
     }
 
     /// Adds `url` if it is a link that leads into a folder that can't be opened. It then looks like neither a file nor a
     /// folder. Links that lead nowhere don't count.
-    func addIfUnreachable(_ url: URL) {
+    func addIfUnreachable(_ url: URL, codes: Set<POSIXErrorCode> = [.EACCES, .EPERM]) {
         do {
             _ = try fileStatus(url.path, followLinks: true)
-        } catch let error as POSIXError where [.EACCES, .EPERM].contains(error.code) {
+        } catch let error as POSIXError where codes.contains(error.code) {
             add(url, error)
         } catch {}
+    }
+
+    /// Adds the folder at `url` if it can't be opened. Doesn't read what is in it, which can be a lot.
+    func addIfClosed(_ url: URL) {
+        let folder = open(url.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        // A folder can also allow reading the names in it, but nothing else.
+        let isClosed = folder < 0 || access(url.path, X_OK) != 0
+        let code = errno
+        if folder >= 0 { close(folder) }
+        if isClosed { add(url, POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO)) }
     }
 
     /// A warning about the folders added since the last call, or nil if there are none.

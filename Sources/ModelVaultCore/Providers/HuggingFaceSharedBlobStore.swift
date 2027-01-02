@@ -14,9 +14,13 @@ enum HuggingFaceSharedBlobStore {
     ///
     /// `holders` is for the hub folder that holds the repo. Pass it to walk several repos without reading the hub each time.
     /// Pass `targetURL` when the caller has already resolved a linked repo entry and must walk that exact folder.
-    static func walkRepo(at repoURL: URL, targetURL explicitTargetURL: URL? = nil, holders: StoreHolders? = nil) throws -> ModelFolderWalk {
+    /// Folders of the repo or the shared store that can't be opened are added to `unopenedFolders`.
+    static func walkRepo(
+        at repoURL: URL, targetURL explicitTargetURL: URL? = nil, holders: StoreHolders? = nil,
+        unopenedFolders: UnopenedFolders? = nil
+    ) throws -> ModelFolderWalk {
         let targetURL = explicitTargetURL ?? PathHelpers.listableFolder(repoURL)
-        var walk = try PathHelpers.walkModelFolder(rootURL: targetURL)
+        var walk = try PathHelpers.walkModelFolder(rootURL: targetURL, onUnopened: unopenedFolders?.add)
         let hubURL = repoURL.deletingLastPathComponent()
         var remainingLinks: [SymlinkRecord] = []
         var linksByBlob: [URL: [SymlinkRecord]] = [:]
@@ -29,6 +33,7 @@ enum HuggingFaceSharedBlobStore {
             }
             if link.linkPath.hasPrefix("blobs/"), !FileManager.default.fileExists(atPath: linkURL.path) {
                 walk.hasIncomplete = true // The stored file is gone, so this repo is missing one of its blobs.
+                unopenedFolders?.addFolderClosed(onTheWayTo: linkURL)
             }
             remainingLinks.append(link)
         }

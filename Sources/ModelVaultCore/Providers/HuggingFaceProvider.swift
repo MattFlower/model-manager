@@ -18,6 +18,7 @@ public struct HuggingFaceProvider: ModelProvider {
             candidates.append((hub, "Hugging Face Hub (HF_HOME)", "env:HF_HOME"))
         }
         candidates.append((env.expand("~/.cache/huggingface/hub"), "Hugging Face Hub", "default"))
+        for candidate in candidates { env.unopenedFolders?.addIfUnreachable(URL(fileURLWithPath: candidate.path)) }
 
         return dedupeExistingDirectories(candidates, providerId: id, usesFileManagerPath: true)
     }
@@ -35,26 +36,26 @@ public struct HuggingFaceProvider: ModelProvider {
         return try scan(root: root, env: env, installStatus: installStatus, holders: holders)
     }
 
-    /// `holders` is for the root.
+    /// `holders` is for the root. Throws if the root can't be opened.
     func scan(
         root: DiscoveredRoot, env: ProviderEnvironment, installStatus: AppInstallStatus,
         holders: HuggingFaceSharedBlobStore.StoreHolders
     ) throws -> [LocalModel] {
         let fm = FileManager.default
         let rootURL = PathHelpers.listableFolder(URL(fileURLWithPath: root.path))
-        guard let entries = try? fm.contentsOfDirectory(
+        let entries = try fm.contentsOfDirectory(
             at: rootURL,
             includingPropertiesForKeys: [.isDirectoryKey],
             options: [.skipsHiddenFiles]
-        ) else {
-            return []
-        }
+        )
 
         let rootIdentity = (try? fileStatus(rootURL.path, followLinks: true)).map(FileIdentity.init)
         var models: [LocalModel] = []
         for entryURL in entries {
             let folderName = entryURL.lastPathComponent
-            guard folderName.hasPrefix("models--"), PathHelpers.isDirectory(at: entryURL) else {
+            guard folderName.hasPrefix("models--") else { continue }
+            guard PathHelpers.isDirectory(at: entryURL) else {
+                env.unopenedFolders?.addIfUnreachable(entryURL)
                 continue
             }
             let targetURL = PathHelpers.listableFolder(entryURL)
@@ -62,7 +63,7 @@ public struct HuggingFaceProvider: ModelProvider {
                 continue
             }
 
-            let walk = try HuggingFaceSharedBlobStore.walkRepo(at: entryURL, holders: holders)
+            let walk = try HuggingFaceSharedBlobStore.walkRepo(at: entryURL, holders: holders, unopenedFolders: env.unopenedFolders)
             if walk.files.isEmpty && walk.symlinks.isEmpty { continue }
 
             let displayName = Self.parseRepoDisplayName(folderName)
