@@ -162,7 +162,10 @@ struct ProviderTests {
                 atPath: link.path, withDestinationPath: "\(up)blobs/\(blob.lastPathComponent)"
             )
         }
-        try link("r1/config.json", to: Data("{\"model_type\": \"llama\"}".utf8))
+        // In each revision, because the folders can be listed in any order.
+        for revision in ["r1", "r2"] {
+            try link("\(revision)/config.json", to: Data("{\"model_type\": \"llama\"}".utf8))
+        }
         for (path, count) in indexes {
             let names = (0..<count).map { "part-\($0).safetensors" }
             let weightMap = Dictionary(uniqueKeysWithValues: names.map { ("layer.\($0)", $0) })
