@@ -72,11 +72,11 @@ struct TransferQueueView: View {
                     .foregroundStyle(.secondary)
             }
 
-            if !state.queuedModelNames.isEmpty {
-                GroupBox("Queued (\(state.queuedModelNames.count))") {
+            if !state.queuedEntries.isEmpty {
+                GroupBox("Queued (\(state.queuedEntries.count))") {
                     VStack(alignment: .leading, spacing: 4) {
-                        ForEach(state.queuedModelNames, id: \.self) { name in
-                            Label(MessageText.singleLine(name), systemImage: "clock")
+                        ForEach(state.queuedEntries) { entry in
+                            Label(MessageText.singleLine(entry.displayName), systemImage: "clock")
                                 .font(.caption)
                         }
                     }

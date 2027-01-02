@@ -132,10 +132,83 @@ struct AccentEncodingTests {
         func blocking(_ archives: [ArchiveManifest]) async -> [String] {
             await engine.preflightRestore(manifests: archives, options: options).blockingWarnings.map(\.title)
         }
-        #expect(await blocking(archives) == ["Another selected archive would be restored to the same place as \(Self.decomposed)"])
+        func title(_ name: String) -> String { "Another selected archive would be restored to the same place as \(name)" }
+        #expect(await blocking(archives) == [title(Self.decomposed)])
         for archive in archives.prefix(2) { #expect(await blocking([archive, archives[2]]).isEmpty) }
-        // The sign for kelvin equals a K as a string, but `FileManager` keeps them apart.
-        #expect(await blocking(["K", "\u{212a}"].map { archive($0, id: $0, in: "~/models") }).isEmpty)
+
+        // `FileManager` keeps the sign for kelvin, but to the Mac's own disk it is a K.
+        #expect(await blocking(["K", "\u{212a}"].map { archive($0, id: $0, in: "~/models") }) == [title("\u{212a}")])
+        let volume = try sandbox.homeURL.resourceValues(forKeys: [.volumeSupportsCaseSensitiveNamesKey])
+        let blockedByCase = volume.volumeSupportsCaseSensitiveNames == true ? [] : [title("model")]
+        for folder in ["~/models", "~/new/folder"] { // Also if the folder isn't there yet.
+            #expect(await blocking(["Model", "model"].map { archive($0, id: $0, in: folder) }) == blockedByCase)
+        }
+    }
+
+    @Test("Two Ollama archives can't be restored together if their folders are the same one and so are their manifests")
+    func restoredToSameOllamaFolder() async throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        let vault = VaultStore(rootURL: sandbox.vaultURL)
+        try vault.ensureInitialized()
+        let engine = TransferEngine(vault: vault, database: try CatalogDatabase(path: sandbox.dbURL.path))
+        try sandbox.writeFile(".ollama/models/blobs/sha256-1", data: Data())
+        try sandbox.moveAndLink(".ollama/models")
+        func blocking(_ roots: [String], _ names: [String], folder: String = "manifests/registry.ollama.ai") async -> [String] {
+            let archives = zip(roots, names).map { root, name in
+                ArchiveManifest(
+                    archiveId: root, providerId: .ollama, displayName: root, metadata: ModelMetadata(), originalRoot: root,
+                    originalRelativePath: "\(root == roots[0] ? "manifests/registry.ollama.ai" : folder)/library/\(name)/latest",
+                    archiveFolderRelativePath: "archives/ollama/x", archivedAt: Date(), totalBytes: 0, files: []
+                )
+            }
+            let options = TransferOptions(restoreHomeDirectory: sandbox.homeURL.path)
+            return await engine.preflightRestore(manifests: archives, options: options).blockingWarnings.map(\.title)
+        }
+        let roots = ["~/.ollama/models", "~/elsewhere/.ollama/models"]
+        // To Ollama, a model with its manifest in one of the other places is the same one.
+        for folder in ["manifests/registry.ollama.ai", "manifests/ollama.com", "manifests-v2/ollama.com"] {
+            #expect(await blocking(roots, ["a", "a"], folder: folder)
+                == ["Another selected archive would be restored to the same place as \(roots[1])"])
+        }
+        #expect(await blocking(roots, ["a", "b"]).isEmpty)
+        #expect(await blocking([roots[0], "~/other"], ["a", "a"]).isEmpty)
+
+        // Two folders can also share only the one with the manifests.
+        try sandbox.writeFile("first/manifests/ollama.com/library/b/latest", data: Data())
+        try FileManager.default.createDirectory(at: sandbox.homeURL.appendingPathComponent("second"), withIntermediateDirectories: true)
+        try #require(symlink("../first/manifests", sandbox.homeURL.path + "/second/manifests") == 0)
+        #expect(await blocking(["~/first", "~/second"], ["a", "a"], folder: "manifests/ollama.com")
+            == ["Another selected archive would be restored to the same place as ~/second"])
+    }
+
+    @Test("An archive isn't restored through a link if macOS would open something else than where that leads")
+    func restoredThroughLink() throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        // Without links in it, because `place` gets the paths that links lead to.
+        let home = PathHelpers.canonicalFolder(sandbox.homeURL)
+        // Not with `FileManager`, which would put the accent after the letter.
+        for folder in ["/\(Self.composed)", "/\(Self.composed)/M", "/\(Self.composed)/\(Self.composed)", "/plain"] {
+            try #require(mkdir(home.path + folder, 0o755) == 0)
+        }
+        for (link, target) in [
+            ("link", Self.composed), ("plain/M", "../\(Self.composed)/M"), ("plain/gone", "../\(Self.composed)/gone"),
+            ("plain/name", "../\(Self.composed)"), ("good", "plain"),
+        ] { try #require(symlink(target, home.path + "/" + link) == 0) }
+
+        func isBlocked(_ path: String, place: (String) -> PlaceIdentity?) -> Bool {
+            switch TransferEngine.resolveRestoreDestination(for: home.appendingPathComponent(path), isSingleFile: false, place: place) {
+            case .resolved: false
+            case .unusableLink, .nonDirectoryParent: true
+            }
+        }
+        let (one, other) = try twoPlaces()
+        for path in ["link/M", "plain/M", "plain/gone", "plain/name"] {
+            #expect(isBlocked(path) { $0.utf8.elementsEqual(PathHelpers.pathOpenedByFileManager($0).utf8) ? one : other }, "\(path)")
+            #expect(!isBlocked(path, place: PathHelpers.place(ofItemAt:)), "\(path)") // The Mac's own disk.
+        }
+        #expect(!isBlocked("good/M") { _ in nil })
     }
 
     @Test("A model that was found by two scans is listed once")
@@ -159,6 +232,25 @@ struct AccentEncodingTests {
         #expect(!ignores("K.gguf", [Data("K.gguf".utf8): one]))
     }
 
+    @Test("Two models that are hard links in one folder each keep their own archive")
+    func hardLinksInOneFolder() throws {
+        let (one, _) = try twoPlaces()
+        func scanned(_ names: [String]) -> [LocalModel] {
+            // In a custom folder, IDs keep the name as on disk.
+            var models = names.map { model($0) }
+            ProviderRegistry.findWhatIgnoresAccentEncoding(in: &models) { _ in one }
+            return models
+        }
+        #expect(scanned([Self.decomposed, "other"]).map(\.ignoresAccentEncoding) == [true, false])
+        // Listed twice, as by a scan of the folder and of one inside it.
+        #expect(scanned([Self.decomposed, Self.decomposed]).map(\.ignoresAccentEncoding) == [true, true])
+        let models = scanned([Self.decomposed, Self.composed])
+        #expect(models.map(\.ignoresAccentEncoding) == [false, false])
+        let archives = [archive(Self.composed, id: "C")]
+        #expect(models[0].archives(in: ArchiveManifest.byKey(archives)).isEmpty)
+        #expect(listed(CatalogEntry.entries(models: models, archives: archives)) == [row(Self.decomposed, nil), row(Self.composed, "C")])
+    }
+
     @Test("A model that macOS can't open by its name is recognised, also if only one of its files has such a name")
     func notOpened() throws {
         let (one, other) = try twoPlaces()
@@ -174,6 +266,15 @@ struct AccentEncodingTests {
         // If it is gone since the scan, the other one is what would be removed.
         #expect(path(of: composed, [decomposed.fullPath: one]) == composed.fullPath)
         #expect(path(of: composed, [:]) == nil)
+        // If nothing is at either path, the folders above tell.
+        let inFolder = model(Self.composed + "/M")
+        #expect(path(of: inFolder, [composed.fullPath: one]) == inFolder.fullPath)
+        for (otherPlace, notOpened) in [(other, inFolder.fullPath), (one, nil)] {
+            #expect(TransferEngine.pathNotOpened(of: inFolder) {
+                $0.utf8.elementsEqual(composed.fullPath.utf8) ? one : $0.utf8.elementsEqual(decomposed.fullPath.utf8) ? otherPlace : nil
+            } == notOpened)
+        }
+        #expect(path(of: inFolder, ["/share": one]) == nil)
 
         let folder = LocalModel(
             providerId: .stray, displayName: "M", rootPath: "/share", relativePath: "M", fullPath: "/share/M",
@@ -340,6 +441,24 @@ struct AccentEncodingTests {
         #expect(models.count == 1)
     }
 
+    @Test("Archiving a model replaces the archive that is listed with it")
+    func replacedArchives() {
+        func replaced(_ model: LocalModel, _ archives: [ArchiveManifest]) -> [String] {
+            model.archives(in: ArchiveManifest.byKey(archives)).map(\.archiveId)
+        }
+        let (c, d) = (archive(Self.composed, id: "C", archivedAt: 1), archive(Self.decomposed, id: "D"))
+        for ignoresAccentEncoding in [false, true] {
+            #expect(replaced(model(Self.composed, ignoresAccentEncoding: ignoresAccentEncoding), [d, c]) == ["C"])
+            #expect(replaced(model(Self.decomposed, ignoresAccentEncoding: ignoresAccentEncoding), [d, c]) == ["D"])
+            #expect(replaced(model(Self.decomposed, ignoresAccentEncoding: ignoresAccentEncoding), [c]) == (ignoresAccentEncoding ? ["C"] : []))
+        }
+        // Both are of this model, but the older one is listed by itself.
+        let mixed = model("\(Self.composed)/\(Self.decomposed)", ignoresAccentEncoding: true)
+        let archives = [Self.decomposed, Self.composed].enumerated().map { archive("\($1)/\($1)", id: "\($0)", archivedAt: Double($0)) }
+        #expect(replaced(mixed, archives) == ["1"])
+        #expect(CatalogEntry.entries(models: [mixed], archives: archives).first { $0.local != nil }?.archive?.archiveId == "1")
+    }
+
     @Test("A restored model is listed with its archive, although restoring encodes the accent in another way")
     func restoredModel() async throws {
         let sandbox = try SyntheticSandbox()
@@ -364,5 +483,10 @@ struct AccentEncodingTests {
         try #require(restored.count == 1 && !restored[0].id.utf8.elementsEqual(archive.modelKey.utf8))
         let entries = CatalogEntry.entries(models: restored, archives: try vault.loadAllManifests())
         #expect(entries.map(\.state) == [.both])
+
+        let preflight = await engine.preflightArchive(models: restored, options: options, checkProcesses: false)
+        #expect(preflight.warnings.map(\.title) == ["Archive already exists for \(restored[0].displayName)"])
+        let newArchive = try await engine.archive(model: restored[0], options: options)
+        #expect(try vault.loadAllManifests().map(\.archiveId) == [newArchive.archiveId])
     }
 }

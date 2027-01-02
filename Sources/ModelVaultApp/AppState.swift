@@ -130,7 +130,7 @@ public final class AppState {
     // Activity & Transfers
     public var isScanning: Bool = false
     public var activeProgress: TransferProgress?
-    public var queuedModelNames: [String] = []
+    public var queuedEntries: [CatalogEntry] = []
     public var transferringEntryIDs: Set<CatalogEntry.ID> = []
     public var lastVerificationReport: VerificationReport?
 
@@ -641,7 +641,7 @@ public final class AppState {
         showTransferQueue = true
         let entries = request.plan(keepingLocalCopies: options.keepLocalCopyOnArchive).entries
         transferringEntryIDs = Set(entries.map(\.id))
-        queuedModelNames = entries.map(\.displayName)
+        queuedEntries = entries
 
         activeTransferTask?.cancel()
         activeTransferTask = Task {
@@ -651,7 +651,7 @@ public final class AppState {
 
             for (index, entry) in entries.enumerated() {
                 if Task.isCancelled { break }
-                queuedModelNames = Array(entries.dropFirst(index + 1).map(\.displayName))
+                queuedEntries = Array(entries.dropFirst(index + 1))
 
                 do {
                     switch request.direction {
@@ -692,7 +692,7 @@ public final class AppState {
             }
 
             activeProgress = nil
-            queuedModelNames = []
+            queuedEntries = []
             transferringEntryIDs.removeAll()
             await refreshAll()
 
@@ -774,7 +774,7 @@ public final class AppState {
                     warnings.append(warning)
                 })
                 await refreshAll()
-                bannerMessage = "Removed archive for \(entry.displayName) from network share."
+                bannerMessage = "Removed archive for \(MessageText.singleLine(entry.displayName)) from network share."
                 if !warnings.isEmpty {
                     errorAlertMessage = warnings.joined(separator: "\n\n")
                 }
@@ -846,6 +846,10 @@ public final class AppState {
     }
 
     public func revealInFinder(path: String) {
+        if let problem = PathHelpers.problemRevealingInFinder(path) {
+            errorAlertMessage = problem
+            return
+        }
         let url = URL(fileURLWithPath: path)
         NSWorkspace.shared.activateFileViewerSelecting([url])
     }

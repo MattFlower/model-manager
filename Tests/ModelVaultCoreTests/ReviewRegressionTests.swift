@@ -120,11 +120,15 @@ struct ReviewRegressionTests {
         let sandbox = try SyntheticSandbox()
         defer { sandbox.cleanup() }
         try sandbox.writeFile("caf\u{e9}/B/weights.gguf", data: Data(repeating: 1, count: 4096))
-        // The Mac's own volume has one folder by both names, but the IDs are those of two models on a volume that has two.
+        // The Mac's own volume has one folder by both names, but the IDs are those of two models on a volume that has two. The scan
+        // finds out which it is, so that has to be changed too.
         var models: [LocalModel] = []
         for name in ["caf\u{e9}", "cafe\u{301}"] {
             let scan = await ProviderRegistry().scanAll(env: sandbox.environment(), customFolders: ["~/" + name])
-            models.append(try #require(scan.models.first))
+            var model = try #require(scan.models.first)
+            try #require(model.ignoresAccentEncoding)
+            model.ignoresAccentEncoding = false
+            models.append(model)
         }
         try #require(models[0].id == models[1].id && !models[0].id.utf8.elementsEqual(models[1].id.utf8))
 

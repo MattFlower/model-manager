@@ -23,12 +23,25 @@ extension PathHelpers {
     }
 
     /// Whether `FileManager` opens what is at `path` if it gets that path. On a volume that tells the encodings of accents apart,
-    /// it may open another item or none. True if it finds nothing and nothing is there.
+    /// it may open another item or none. If nothing is at either path, the nearest folder above decides, because something new
+    /// would go there.
     static func isOpenedByFileManager(
         _ path: String, place: (String) -> PlaceIdentity? = place(ofItemAt:)
     ) -> Bool {
-        let openedPath = pathOpenedByFileManager(path)
-        return openedPath.utf8.elementsEqual(path.utf8) || place(openedPath) == place(path)
+        var path = path
+        while true {
+            let openedPath = pathOpenedByFileManager(path)
+            if openedPath.utf8.elementsEqual(path.utf8) { return true }
+            let (openedPlace, ownPlace) = (place(openedPath), place(path))
+            if openedPlace != nil || ownPlace != nil { return openedPlace == ownPlace }
+            path = (path as NSString).deletingLastPathComponent
+        }
+    }
+
+    /// What to tell the user instead of revealing the item at `path`, or nil if Finder shows that item. Like `FileManager`, it
+    /// can show another one, also if it gets a URL that keeps the path as it is.
+    public static func problemRevealingInFinder(_ path: String) -> String? {
+        isOpenedByFileManager(path) ? nil : "Finder can't show this model. \(TransferError.accentEncodingProblem(at: path))"
     }
 
     /// The URL of what is at `path`. It is the one that `URL(fileURLWithPath:)` makes, with each accent after its letter, unless

@@ -31,7 +31,7 @@ struct ModelInspectorView: View {
                 }
                 Button("Cancel", role: .cancel) {}
             } message: {
-                Text("This permanently deletes the archived copy of \(entry.displayName) from your network share. Shared Ollama blobs used by other archives are kept safely.")
+                Text("This permanently deletes the archived copy of \(MessageText.singleLine(entry.displayName)) from your network share. Shared Ollama blobs used by other archives are kept safely.")
             }
         } else {
             ContentUnavailableView(
