@@ -87,7 +87,8 @@ public struct HuggingFaceProvider: ModelProvider {
                 name: displayName,
                 files: walk.files,
                 directoryURL: targetURL,
-                shardFiles: walk.files + synthFiles, // Together, because a component can have some of each.
+                // Together, because a component can have some of each. Files in `.no_exist` only record that the repo lacks them.
+                shardFiles: (walk.files + synthFiles).filter { !$0.relativePath.hasPrefix(".no_exist/") },
                 defaultCategory: "Hub Model",
                 hostName: env.hostName
             )

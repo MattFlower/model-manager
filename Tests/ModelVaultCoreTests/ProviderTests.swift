@@ -216,6 +216,18 @@ struct ProviderTests {
             try link("models--org--Partly/snapshots/r1/model-0000\(shard)-of-00003.safetensors", to: weights)
         }
 
+        try link("models--org--Markers/snapshots/r1/model.safetensors.index.json", to: index(2))
+        for shard in 1...3 {
+            try sandbox.writeFile("\(hub)/models--org--Markers/.no_exist/r1/model-0000\(shard)-of-00003.bin", data: Data())
+        }
+
+        // Sets of two and three files with the same prefix.
+        for total in 2...3 {
+            for shard in 1...total {
+                try link("models--org--Leftover/snapshots/r1/model-0000\(shard)-of-0000\(total).safetensors", to: weights)
+            }
+        }
+
         // The same two files in two revisions.
         for revision in ["r1", "r2"] {
             for shard in 1...2 {
@@ -225,7 +237,15 @@ struct ProviderTests {
 
         let models = await ProviderRegistry().scanAll(env: sandbox.environment()).models
         let counts = Dictionary(uniqueKeysWithValues: models.map { ($0.displayName, $0.metadata.shardCount) })
-        #expect(counts == ["org/Known": 3, "org/Regular": 4, "org/Mixed": 3, "org/Partly": 3, "org/Revisions": 2])
+        #expect(counts == ["org/Known": 3, "org/Regular": 4, "org/Mixed": 3, "org/Partly": 3, "org/Revisions": 2, "org/Markers": 2, "org/Leftover": 3])
+    }
+
+    @Test("Doesn't add up numbered files whose prefixes differ only in case")
+    func countsShardsByCaseOfPrefix() {
+        let files = ["Encoder", "encoder"].flatMap { prefix in
+            (1...2).map { ModelFileRecord(relativePath: "\(prefix)-0000\($0)-of-00002.bin", sizeBytes: 1) }
+        }
+        #expect(MetadataSniffer.sniff(name: "example", files: files).shardCount == 2)
     }
 
     @Test("Counts a file once, however an index spells its name")

@@ -176,7 +176,8 @@ public enum MetadataSniffer {
 
     /// The largest number of files that the weights of one component are split into, or nil if none are split. A repo can have
     /// several components and revisions, each with an index, with numbered names (`<prefix>-00001-of-0000N.<ext>`), or with both.
-    /// Files with different prefixes or in different folders are never added up. `folderURL` is where relative paths start.
+    /// Files with different prefixes or totals, or in different folders, are never added up. `folderURL` is where relative paths
+    /// start.
     private static func shardCount(of files: [ModelFileRecord], in folderURL: URL?) -> Int? {
         var counts: [Int] = []
 
@@ -199,17 +200,18 @@ public enum MetadataSniffer {
             counts.append(fileCount(ofNames: weightMap.values, in: (indexURL.path as NSString).deletingLastPathComponent))
         }
 
-        if let splitRegex = try? NSRegularExpression(pattern: #"^(.+)-\d{5}-of-\d{5}\.(safetensors|gguf|bin)$"#, options: .caseInsensitive) {
-            var groups: [Data: Int] = [:] // By folder, prefix and extension, in UTF-8.
+        if let splitRegex = try? NSRegularExpression(pattern: #"^(.+)-\d{5}(-of-\d{5})\.(safetensors|gguf|bin)$"#, options: .caseInsensitive) {
+            var groups: [Data: Int] = [:] // By folder, prefix, total and extension, in UTF-8.
             for file in files {
                 let baseName = URL(fileURLWithPath: file.relativePath).lastPathComponent
                 let ns = baseName as NSString
                 if let match = splitRegex.firstMatch(in: baseName, range: NSRange(location: 0, length: ns.length)),
-                   match.numberOfRanges >= 3 {
+                   match.numberOfRanges >= 4 {
                     let folder = (file.relativePath as NSString).deletingLastPathComponent
-                    let prefix = ns.substring(with: match.range(at: 1)).lowercased()
-                    let ext = ns.substring(with: match.range(at: 2)).lowercased()
-                    groups[Data("\(folder)/\(prefix).\(ext)".utf8), default: 0] += 1
+                    let prefix = ns.substring(with: match.range(at: 1))
+                    let total = ns.substring(with: match.range(at: 2)).lowercased()
+                    let ext = ns.substring(with: match.range(at: 3)).lowercased()
+                    groups[Data("\(folder)/\(prefix)\(total).\(ext)".utf8), default: 0] += 1
                 }
             }
             counts += groups.values
