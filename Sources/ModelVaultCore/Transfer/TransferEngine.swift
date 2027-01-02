@@ -680,7 +680,8 @@ public actor TransferEngine {
                     detail: "It holds only links to \(unarchived.count) file(s). Those are still on this Mac, so the restored model will work.\(advice)"
                 ))
             }
-            let (unarchivedLocalPaths, secondNames) = (try? Self.localPathsLost(byReplacing: resolvedDestURL, with: manifest)) ?? ([], [])
+            let lost = (try? Self.localItemsLost(byReplacing: resolvedDestURL, with: manifest)) ?? LostLocalItems()
+            let unarchivedLocalPaths = lost.paths
             if !unarchivedLocalPaths.isEmpty {
                 let item = Self.unarchivableItem(
                     at: resolvedDestURL.path, providerId: manifest.providerId, displayName: manifest.displayName
@@ -689,7 +690,7 @@ public actor TransferEngine {
                 var problem = "aren't in the archive, such as \(examples)"
                 var advice = item.map { "The model can't be archived again as it is. \($0.problem)" }
                     ?? "Archiving the model again would save them on the share, but replaces this archive, along with any files that only it has."
-                if let name = secondNames.first.map(MessageText.singleLine) {
+                if let name = lost.secondNames.first.map(MessageText.singleLine) {
                     problem = "restoring wouldn't bring back, such as one of the two named \(name)"
                     advice = "Those two names differ only in how an accent is encoded. An archive can have only one of them, so the model can't be archived again with both."
                 }
@@ -697,6 +698,13 @@ public actor TransferEngine {
                     severity: .blocking,
                     title: "Restoring \(name) would delete local files that its archive lacks",
                     detail: "The local copy has \(unarchivedLocalPaths.count) file(s) or link(s) that \(problem). To restore this archive and keep them, first move the local copy somewhere else. \(advice)"
+                ))
+            }
+            if let closedFolder = lost.closedFolder {
+                warnings.append(SafetyWarning(
+                    severity: .blocking,
+                    title: "Restoring \(name) would delete a folder that can't be opened",
+                    detail: "\(MessageText.singleLine(closedFolder.path)) can't be opened, so it may hold files that the archive lacks: \(closedFolder.reason) To restore this archive, first move the local copy somewhere else. Or change the folder's permissions and check what is in it, because restoring replaces the whole local copy."
                 ))
             }
             let isFileInPlaceOfFolder = Self.isFileInPlaceOfFolder(at: resolvedDestURL, for: manifest)
@@ -707,7 +715,7 @@ public actor TransferEngine {
                     detail: "\(MessageText.singleLine(resolvedDestURL.path)) is a file, not the model's folder. To restore this archive, first move that file somewhere else."
                 ))
             }
-            if let localCopyPath, !wouldReplaceWithIncomplete, unarchivedLocalPaths.isEmpty, !isFileInPlaceOfFolder {
+            if let localCopyPath, !wouldReplaceWithIncomplete, unarchivedLocalPaths.isEmpty, lost.closedFolder == nil, !isFileInPlaceOfFolder {
                 warnings.append(SafetyWarning(
                     severity: .warning,
                     title: "Local copy already exists for \(name)",
@@ -1007,19 +1015,33 @@ public actor TransferEngine {
         }.map(\.path)
     }
 
+    /// What would be lost if an archive replaced the local copy of a model.
+    private struct LostLocalItems {
+        /// Files and working links, by their relative paths.
+        var paths: [String] = []
+        /// Those of `paths` that are a second hard link, whose name differs only in how an accent is encoded from that of another
+        /// one. Both have the same path here. Restoring brings back only one of them, whatever the archive has.
+        var secondNames: [String] = []
+        /// A folder that can't be opened, so what is in it isn't known. `reason` is escaped. It counts even if it is an unfinished
+        /// download: removing the local copy would fail there, after other files of it have been deleted.
+        var closedFolder: (path: String, reason: String)?
+    }
+
     /// The files and working links in the folder at `url`, the local copy of a model, that would be lost if `archive` replaced
     /// it, because the archive has nothing at their paths. Older versions left out files in packages such as `.mlpackage`.
     /// Leaves out empty files and unfinished downloads, so that a damaged copy can be replaced. An Ollama model isn't a folder,
     /// and restoring one keeps files that the archive lacks.
-    ///
-    /// Two hard links whose names differ only in how an accent is encoded have the same path here. Restoring brings back only one
-    /// of them, whatever the archive has, so the other is in `secondNames` too.
-    private static func localPathsLost(
-        byReplacing url: URL, with archive: ArchiveManifest
-    ) throws -> (all: [String], secondNames: [String]) {
-        guard archive.providerId != .ollama, PathHelpers.isDirectory(at: url) else { return ([], []) }
+    private static func localItemsLost(byReplacing url: URL, with archive: ArchiveManifest) throws -> LostLocalItems {
+        guard archive.providerId != .ollama, PathHelpers.isDirectory(at: url) else { return LostLocalItems() }
         var unrecordedLinks: [String] = []
-        let walk = try PathHelpers.walkDirectory(rootURL: url, onUnrecordedLink: { unrecordedLinks.append($0) })
+        var closedFolders: [(path: String, reason: String)] = []
+        // Removing the local copy also removes folders that a walk ignores, and would fail at one of those too.
+        let walk = try PathHelpers.walkDirectory(
+            rootURL: url, opensIgnoredFolders: true,
+            onUnopened: { if !UnopenedFolders.isMissing($1) { closedFolders.append(($0.path, MessageText.message(of: $1))) } },
+            onUnrecordedLink: { unrecordedLinks.append($0) }
+        )
+        let closedFolder = closedFolders.min { $0.path < $1.path }
         let linkPaths = walk.symlinks.map(\.linkPath) + unrecordedLinks
         let files = walk.files.filter { $0.sizeBytes > 0 }.map(\.relativePath)
         let links = linkPaths.filter { link in
@@ -1040,7 +1062,7 @@ public actor TransferEngine {
         var firstNames: Set<[UInt8]> = []
         let secondNames = localPaths.filter { !firstNames.insert(Array($0.utf8)).inserted }.sorted()
         let unarchived = firstNames.subtracting(archivedBytes).map { String(decoding: $0, as: UTF8.self) }
-        guard !unarchived.isEmpty else { return (secondNames, secondNames) }
+        guard !unarchived.isEmpty else { return LostLocalItems(paths: secondNames, secondNames: secondNames, closedFolder: closedFolder) }
         // An archived path that differs only in case or in how it encodes an accent is the same file if the volume ignores that.
         // If the folder lists both paths, they are two names, even if those are hard links to one file.
         let listedBytes = Set((walk.files.map(\.relativePath) + linkPaths).map { Array($0.utf8) })
@@ -1051,7 +1073,7 @@ public actor TransferEngine {
             itemIdentities(of: spellings[comparable(path)] ?? [], in: url)
                 .isDisjoint(with: itemIdentities(of: [path], in: url))
         }
-        return ((lost + secondNames).sorted(), secondNames)
+        return LostLocalItems(paths: (lost + secondNames).sorted(), secondNames: secondNames, closedFolder: closedFolder)
     }
 
     /// Whether there is a file at `url`, where the folder of the model in `archive` goes. It isn't the model's, so restoring
@@ -2069,10 +2091,15 @@ public actor TransferEngine {
                         ).first {
                             throw TransferError.linkedFileMissing(model: manifest.displayName, path: missing)
                         }
-                        let added = try Self.localPathsLost(byReplacing: resolvedDestURL, with: manifest).all
-                        guard added.isEmpty else {
+                        let lost = try Self.localItemsLost(byReplacing: resolvedDestURL, with: manifest)
+                        guard lost.paths.isEmpty else {
                             throw TransferError.localContentChanged(
-                                model: manifest.displayName, detail: "new local file(s): \(added.prefix(3).joined(separator: ", "))"
+                                model: manifest.displayName, detail: "new local file(s): \(lost.paths.prefix(3).joined(separator: ", "))"
+                            )
+                        }
+                        if let closedFolder = lost.closedFolder {
+                            throw TransferError.localContentChanged(
+                                model: manifest.displayName, detail: "the folder \(closedFolder.path) can't be opened"
                             )
                         }
                         guard !Self.isFileInPlaceOfFolder(at: resolvedDestURL, for: manifest) else {
@@ -2283,6 +2310,7 @@ public actor TransferEngine {
         var mismatches: [String] = []
         var totalBytes: Int64 = 0
         var verifiedPaths: Set<String> = []
+        var checksums: [String?] = Array(repeating: nil, count: manifest.files.count)
         var verifiedCount = 0
         var uncachedUsed = true
 
@@ -2335,6 +2363,7 @@ public actor TransferEngine {
             } else {
                 verifiedCount += 1
                 verifiedPaths.insert(file.relativePath)
+                checksums[idx] = res.sha256
             }
 
             let speed = throttler.currentSpeed
@@ -2388,7 +2417,8 @@ public actor TransferEngine {
             totalBytesVerified: totalBytes,
             uncachedReadBackUsed: uncachedUsed,
             mismatches: mismatches,
-            isIntact: isIntact
+            isIntact: isIntact,
+            checksums: checksums
         )
     }
 
@@ -2450,7 +2480,9 @@ public actor TransferEngine {
         guard report.isIntact else {
             throw TransferError.archiveNotHealthy(model: model.displayName, problems: report.mismatches)
         }
-        let (archivedFiles, archivedSymlinks) = try await contents(of: manifest, whereOllamaMovedThemFor: model)
+        // Without these, files that the archive lists without a checksum would be compared only by size.
+        let archive = manifest.addingChecksums(report.checksums)
+        let (archivedFiles, archivedSymlinks) = try await contents(of: archive, whereOllamaMovedThemFor: model)
         // CRITICAL (F2): Confirm live local content still matches the archived manifest before deleting!
         let checked = try await verifyLocalMatchesArchivedContent(
             model: model,

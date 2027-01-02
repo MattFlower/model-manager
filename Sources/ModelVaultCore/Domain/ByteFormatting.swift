@@ -269,17 +269,25 @@ public enum PathHelpers {
     ///
     /// Leaves out the contents of folders that can't be opened, and calls `onUnopened` for each. Also leaves out links
     /// that can't be recorded (see `linkTarget`), and calls `onUnrecordedLink` with the path of each in the folder.
+    ///
+    /// Folders such as `.Trashes` are ignored. With `opensIgnoredFolders`, what is in them is still left out, but `onUnopened` is
+    /// called for those that can't be opened too.
     public static func walkDirectory(
         rootURL: URL,
+        opensIgnoredFolders: Bool = false,
         onUnopened: ((URL, any Error) -> Void)? = nil,
         onUnrecordedLink: ((String) -> Void)? = nil
     ) throws -> (files: [ModelFileRecord], symlinks: [SymlinkRecord], totalBytes: Int64, allocatedBytes: Int64, latestModified: Date?, latestAccessed: Date?, hasIncomplete: Bool) {
-        try walkDirectory(rootURL: rootURL, onUnopened: onUnopened, onUnrecordedLink: onUnrecordedLink, place: place(ofItemAt:))
+        try walkDirectory(
+            rootURL: rootURL, opensIgnoredFolders: opensIgnoredFolders, onUnopened: onUnopened, onUnrecordedLink: onUnrecordedLink,
+            place: place(ofItemAt:)
+        )
     }
 
     /// `place` is a parameter so that tests don't need a network share.
     static func walkDirectory(
         rootURL: URL,
+        opensIgnoredFolders: Bool = false,
         onUnopened: ((URL, any Error) -> Void)?,
         onUnrecordedLink: ((String) -> Void)? = nil,
         place: (String) -> PlaceIdentity?
@@ -317,13 +325,18 @@ public enum PathHelpers {
             return ([], [], 0, 0, nil, nil, false)
         }
 
+        var ignoredFolderLevel: Int?
         for case let itemURL as URL in enumerator {
             lastListedURL = itemURL
+            if let level = ignoredFolderLevel, enumerator.level > level { continue }
+            ignoredFolderLevel = nil
             let name = itemURL.lastPathComponent
             // What macOS saves as `.DS_Store` or `._<name>` is always a file, so a folder or link with such a name is the user's.
             let isUsersItem = (name == ".DS_Store" || name.hasPrefix("._")) && (isSymlink(at: itemURL) || isDirectory(at: itemURL))
             if isIgnoredSystemFile(name: name), !isUsersItem {
-                if isDirectory(at: itemURL) {
+                if opensIgnoredFolders {
+                    ignoredFolderLevel = enumerator.level
+                } else if isDirectory(at: itemURL) {
                     enumerator.skipDescendants()
                 }
                 continue

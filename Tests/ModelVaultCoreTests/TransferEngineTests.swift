@@ -3083,6 +3083,106 @@ struct TransferEngineTests {
         #expect(isBlocked == prefix.contains(".."))
     }
 
+    @Test("Restoring is blocked if the local copy has a folder that can't be listed, because it may hold files that the archive lacks (MM-96)",
+          arguments: [0o000, 0o311, 0o444], ["private", "private.download", ".Trashes", ".Trashes/501"])
+    func restoreKeepsFolderThatCannotBeListed(permissions: Int, name: String) async throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        let fm = FileManager.default
+        let weights = Data(repeating: 0x35, count: 4096), extra = Data(repeating: 0x36, count: 4096)
+        let (engine, archive, folder) = try await archivedModelWithLocalCopy(in: sandbox, weights: weights)
+        let options = testOptions(home: sandbox.homeURL)
+        let added = try sandbox.writeFile("my-models/A/\(name)/extra.safetensors", data: extra)
+        let moved = sandbox.homeURL.appendingPathComponent("moved")
+        func setPermissions(_ permissions: Int, in folder: URL) throws {
+            try fm.setAttributes([.posixPermissions: permissions], ofItemAtPath: folder.appendingPathComponent(name).path)
+        }
+        try setPermissions(permissions, in: folder)
+        defer { for folder in [folder, moved] { try? setPermissions(0o755, in: folder) } }
+
+        let report = await engine.preflightRestore(manifests: [archive], options: options)
+        let warning = try #require(report.warnings.first)
+        #expect(report.warnings.count == 1)
+        #expect(warning.severity == .blocking)
+        #expect(warning.title == "Restoring A would delete a folder that can't be opened")
+        #expect(warning.detail.contains("/my-models/A/\(name) "))
+        // Once it can be opened, it may not block the restore any more, such as if it is an unfinished download.
+        #expect(warning.detail.contains("check what is in it"))
+        await #expect(throws: TransferError.self) { try await engine.restore(manifest: archive, options: options) }
+        #expect((try? Data(contentsOf: folder.appendingPathComponent("model.safetensors"))) == weights)
+
+        // The ways out that the warning names.
+        try setPermissions(0o755, in: folder)
+        #expect(try Data(contentsOf: added) == extra)
+        #expect(await engine.preflightRestore(manifests: [archive], options: options).hasBlockingIssues == (name == "private"))
+        try setPermissions(permissions, in: folder)
+        try fm.moveItem(at: folder, to: moved)
+        _ = try await engine.restore(manifest: archive, options: options)
+        #expect(try Data(contentsOf: folder.appendingPathComponent("model.safetensors")) == weights)
+    }
+
+    @Test("Restoring keeps the local copy if a folder that can't be listed appears in it meanwhile (MM-96)")
+    func restoreKeepsUnlistableFolderAddedMeanwhile() async throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        let weights = Data(repeating: 0x35, count: 4096)
+        let (engine, archive, folder) = try await archivedModelWithLocalCopy(in: sandbox, weights: weights)
+        let added = folder.appendingPathComponent("private")
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: added.path) }
+        do {
+            _ = try await engine.restore(manifest: archive, options: testOptions(home: sandbox.homeURL), onProgress: { progress in
+                guard progress.phase == .committing else { return }
+                try? FileManager.default.createDirectory(at: added, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o311])
+            })
+            Issue.record("Deleted a folder that may have held files that the archive lacks")
+        } catch TransferError.localContentChanged(_, let detail) {
+            #expect(detail.contains("/my-models/A/private can't be opened"))
+        }
+        #expect((try? Data(contentsOf: folder.appendingPathComponent("model.safetensors"))) == weights)
+        #expect(FileManager.default.fileExists(atPath: added.path))
+    }
+
+    @Test("Checksums are added only where an archive has none, and not to another file whose name differs only in how an accent is encoded (MM-96)")
+    func addingChecksums() {
+        let files = [("caf\u{e9}", nil), ("cafe\u{301}", nil), ("weights", "saved"), ("unverified", nil)].map {
+            ModelFileRecord(relativePath: $0.0, sizeBytes: 1, sha256: $0.1)
+        }
+        let archive = ArchiveManifest(
+            archiveId: "a", providerId: .custom, displayName: "A", metadata: ModelMetadata(), originalRoot: "/models",
+            originalRelativePath: "A", archiveFolderRelativePath: "archives/custom/a", archivedAt: Date(), totalBytes: 4, files: files
+        )
+        #expect(archive.addingChecksums(["1", "2", "3", nil]).files.map(\.sha256) == ["1", "2", "saved", nil])
+    }
+
+    @Test("With an archive that has no checksums, a model is freed only if its files are the same as the archived ones (MM-96)",
+          arguments: [false, true])
+    func freeWithoutChecksums(isSingleFile: Bool) async throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        let weights = Data(repeating: 0x35, count: 4096)
+        let file = try sandbox.writeFile(isSingleFile ? "my-models/A.gguf" : "my-models/A/model.safetensors", data: weights)
+        let engine = TransferEngine(vault: VaultStore(rootURL: sandbox.vaultURL), database: try CatalogDatabase(path: sandbox.dbURL.path))
+        var options = testOptions(home: sandbox.homeURL)
+        options.keepLocalCopyOnArchive = true
+        func scan() async throws -> LocalModel {
+            try #require(await ProviderRegistry().scanAll(env: sandbox.environment(), customFolders: ["~/my-models"]).models.first)
+        }
+        let saved = try await engine.archive(model: try await scan(), options: options)
+        try #require(saved.isSingleFile == isSingleFile)
+        let archive = saved.replacingFiles(saved.files.map { ModelFileRecord(relativePath: $0.relativePath, sizeBytes: $0.sizeBytes) })
+
+        let edited = Data(repeating: 0x36, count: weights.count)
+        try edited.write(to: file)
+        await #expect(throws: TransferError.self) {
+            try await engine.freeLocalSpaceIfArchived(model: try await scan(), manifest: archive)
+        }
+        #expect((try? Data(contentsOf: file)) == edited)
+
+        try weights.write(to: file)
+        _ = try await engine.freeLocalSpaceIfArchived(model: try await scan(), manifest: archive)
+        #expect(!FileManager.default.fileExists(atPath: file.path))
+    }
+
     @Test("Restoring keeps the local copy if a file that the archive lacks appears in it meanwhile (MM-80)")
     func restoreKeepsFileAddedMeanwhile() async throws {
         let sandbox = try SyntheticSandbox()
