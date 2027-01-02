@@ -147,6 +147,7 @@ struct ProviderTests {
         (indexes: ["r2/model.safetensors.index.json": 2], shards: 2), // Only in another revision than the first one.
         (indexes: ["r1/model.safetensors.index.json": 2, "r2/model.safetensors.index.json": 2], shards: 2), // Links to one file.
         (indexes: ["r1/text_encoder/model.safetensors.index.json": 2, "r1/transformer/model.safetensors.index.json": 3], shards: 3),
+        (indexes: ["r1/model.safetensors.index.fp16.json": 2], shards: 2),
     ])
     func countsHuggingFaceShardsFromIndex(indexes: [String: Int], shards: Int) async throws {
         let sandbox = try SyntheticSandbox()
@@ -178,6 +179,74 @@ struct ProviderTests {
         let models = await ProviderRegistry().scanAll(env: sandbox.environment()).models
         #expect(models.map(\.metadata.shardCount) == [shards])
         #expect(models.map(\.metadata.architecture) == ["llama"])
+    }
+
+    @Test("Uses the largest shard count of a Hugging Face model's regular files, links, indexes and numbered names")
+    func usesLargestHuggingFaceShardCount() async throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        let hub = ".cache/huggingface/hub"
+
+        func index(_ count: Int) throws -> Data {
+            let weightMap = Dictionary(uniqueKeysWithValues: (0..<count).map { ("layer.\($0)", "part-\($0).safetensors") })
+            return try JSONSerialization.data(withJSONObject: ["weight_map": weightMap])
+        }
+        func link(_ path: String, to data: Data) throws {
+            let elsewhere = try sandbox.writeFile("elsewhere/\(UUID().uuidString)", data: data)
+            let link = sandbox.homeURL.appendingPathComponent("\(hub)/\(path)")
+            try FileManager.default.createDirectory(at: link.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try FileManager.default.createSymbolicLink(at: link, withDestinationURL: elsewhere)
+        }
+        let weights = Data("weights".utf8)
+
+        // A regular file already tells the format and quantization.
+        try sandbox.writeFile("\(hub)/models--org--Known/snapshots/r1/extra-Q8_0.gguf", data: weights)
+        try link("models--org--Known/snapshots/r1/model.safetensors.index.json", to: index(3))
+
+        try sandbox.writeFile("\(hub)/models--org--Regular/snapshots/r1/a/model.safetensors.index.json", data: index(2))
+        try link("models--org--Regular/snapshots/r1/b/model.safetensors.index.json", to: index(4))
+
+        try link("models--org--Mixed/snapshots/r1/encoder/model.safetensors.index.json", to: index(2))
+        for shard in 1...3 {
+            try link("models--org--Mixed/snapshots/r1/transformer/model-0000\(shard)-of-00003.safetensors", to: weights)
+        }
+
+        try sandbox.writeFile("\(hub)/models--org--Partly/snapshots/r1/model-00001-of-00003.safetensors", data: weights)
+        for shard in 2...3 {
+            try link("models--org--Partly/snapshots/r1/model-0000\(shard)-of-00003.safetensors", to: weights)
+        }
+
+        // The same two files in two revisions.
+        for revision in ["r1", "r2"] {
+            for shard in 1...2 {
+                try link("models--org--Revisions/snapshots/\(revision)/model-0000\(shard)-of-00002.safetensors", to: weights)
+            }
+        }
+
+        let models = await ProviderRegistry().scanAll(env: sandbox.environment()).models
+        let counts = Dictionary(uniqueKeysWithValues: models.map { ($0.displayName, $0.metadata.shardCount) })
+        #expect(counts == ["org/Known": 3, "org/Regular": 4, "org/Mixed": 3, "org/Partly": 3, "org/Revisions": 2])
+    }
+
+    @Test("Counts a file once, however an index spells its name")
+    func countsFilesOfIndexByName() throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        func count(_ names: [String], place: (String) -> PlaceIdentity? = PathHelpers.place(ofItemAt:)) -> Int {
+            MetadataSniffer.fileCount(ofNames: names, in: sandbox.homeURL.path, place: place)
+        }
+        #expect(count(["a", "./a", "b/../a", ".//a"]) == 1)
+        #expect(count(["a", "", ".", "..", "b/.."]) == 1)
+        #expect(count(["a", "../a"]) == 2)
+        #expect(count(["a", "b", "c/a"]) == 3)
+
+        let accents = ["caf\u{e9}", "cafe\u{301}"]
+        #expect(count(accents) == 1) // Neither is there.
+        try sandbox.writeFile(accents[0], data: Data("weights".utf8))
+        #expect(count(accents) == 1) // The Mac's own disk.
+        let (one, other) = (PathHelpers.place(ofItemAt: sandbox.homeURL.path), PathHelpers.place(ofItemAt: sandbox.binURL.path))
+        try #require(one != nil && other != nil)
+        #expect(count(accents) { $0.unicodeScalars.contains("\u{e9}") ? one : other } == 2) // Some network shares.
     }
 
     @Test("Moving a scan location elsewhere and leaving a link in its place doesn't change its models")

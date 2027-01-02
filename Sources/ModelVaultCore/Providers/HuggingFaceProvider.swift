@@ -82,21 +82,22 @@ public struct HuggingFaceProvider: ModelProvider {
             if walk.files.isEmpty && walk.symlinks.isEmpty && !hasUnrecordedLink { continue }
 
             let displayName = Self.parseRepoDisplayName(folderName)
+            let synthFiles = walk.symlinks.map { ModelFileRecord(relativePath: $0.linkPath, sizeBytes: 0) }
             var meta = MetadataSniffer.sniff(
                 name: displayName,
                 files: walk.files,
                 directoryURL: targetURL,
+                shardFiles: walk.files + synthFiles, // Together, because a component can have some of each.
                 defaultCategory: "Hub Model",
                 hostName: env.hostName
             )
             // Also check symlink filenames (HF stores real files in blobs/<hash>, human filenames in snapshots/<rev>/<name>)
-            if meta.format == nil || meta.quantization == nil {
-                let synthFiles = walk.symlinks.map { ModelFileRecord(relativePath: $0.linkPath, sizeBytes: 0) }
+            if !walk.symlinks.isEmpty {
                 let symlinkMeta = MetadataSniffer.sniff(
                     name: displayName,
                     files: synthFiles,
                     directoryURL: Self.firstSnapshotDirectory(in: targetURL),
-                    filesURL: targetURL,
+                    shardFiles: [],
                     defaultCategory: "Hub Model",
                     hostName: env.hostName
                 )
@@ -104,7 +105,6 @@ public struct HuggingFaceProvider: ModelProvider {
                 meta.quantization = meta.quantization ?? symlinkMeta.quantization
                 meta.architecture = meta.architecture ?? symlinkMeta.architecture
                 meta.parameterCount = meta.parameterCount ?? symlinkMeta.parameterCount
-                meta.shardCount = meta.shardCount ?? symlinkMeta.shardCount
             }
 
             let isStub = !hasUnrecordedLink && Self.isMetadataOnlyStub(
