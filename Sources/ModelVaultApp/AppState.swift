@@ -68,13 +68,20 @@ public struct PendingTransferRequest: Identifiable {
 public final class AppState {
     // Configuration & Infrastructure
     public var config: AppConfig
-    private let registry = ProviderRegistry()
+    private let scan: Scan
+    /// False in tests, because macOS can take seconds to answer while other tests mount disks.
+    private let watchesVolumes: Bool
     private var database: CatalogDatabase?
     private var activeTransferTask: Task<Void, Never>?
     @ObservationIgnored private nonisolated(unsafe) var mountObservers: [NSObjectProtocol] = []
 
     // Discovered Data
     public var scanResult: ScanResult?
+    /// The number of the last refresh that started.
+    @ObservationIgnored private var refreshCount = 0
+    /// The refresh that found `scanResult`. What an earlier one finds after that is out of date, and may lack a folder that
+    /// was added since.
+    @ObservationIgnored private var shownRefresh = 0
     public var archivedManifests: [ArchiveManifest] = []
     /// The archives as they were when the vault was last read. Unlike `archivedManifests`, may have some that its index lacks.
     private var knownArchives = KnownArchives.none { didSet { knownArchivesVersion += 1 } }
@@ -127,14 +134,25 @@ public final class AppState {
     public var transferringEntryIDs: Set<CatalogEntry.ID> = []
     public var lastVerificationReport: VerificationReport?
 
-    public init() {
-        let loaded = AppConfig.load()
-        self.config = loaded
-        self.database = try? CatalogDatabase()
-        self.showOnboarding = !loaded.hasCompletedOnboarding
+    /// Lists the models on this Mac, including those in the given custom folders and folders for stray scans.
+    typealias Scan = @Sendable (_ customFolders: [String], _ strayFolders: [String]) async -> ScanResult
+
+    public convenience init() {
+        let registry = ProviderRegistry()
+        self.init(config: .load(), database: try? CatalogDatabase(), watchesVolumes: true) {
+            await registry.scanAll(customFolders: $0, includeStrayScanIn: $1)
+        }
+    }
+
+    init(config: AppConfig, database: CatalogDatabase?, watchesVolumes: Bool, scan: @escaping Scan) {
+        self.config = config
+        self.database = database
+        self.watchesVolumes = watchesVolumes
+        self.scan = scan
+        self.showOnboarding = !config.hasCompletedOnboarding
 
         refreshVolumes()
-        installVolumeObservers()
+        if watchesVolumes { installVolumeObservers() }
 
         Task {
             await loadOfflineCache()
@@ -301,6 +319,7 @@ public final class AppState {
     }
 
     public func refreshVolumes() {
+        guard watchesVolumes else { return }
         localDisk = VolumeInspector.inspect(path: PathHelpers.homeDirectory)
         mountedExternalVolumes = VolumeInspector.listNetworkAndExternalVolumes()
 
@@ -397,17 +416,19 @@ public final class AppState {
     }
 
     public func refreshAll(includeStrayScanIn: [String] = []) async {
+        refreshCount += 1
+        let thisRefresh = refreshCount
         isScanning = true
-        defer { isScanning = false }
+        defer { if thisRefresh == refreshCount { isScanning = false } } // Otherwise, a later refresh does that.
 
         for dir in includeStrayScanIn { scannedStrayFolders.addPath(dir) }
 
         refreshVolumes()
         let customFolders = config.customFolders
         let strayFolders = scannedStrayFolders
-        let registry = self.registry
+        let scan = self.scan
         let result = await Task.detached(priority: .userInitiated) {
-            await registry.scanAll(customFolders: customFolders, includeStrayScanIn: strayFolders)
+            await scan(customFolders, strayFolders)
         }.value
         // Set together, so that no total is shown for new models without what the known archives need of them.
         var needed: SharedFilesNeededByArchives
@@ -416,6 +437,8 @@ public final class AppState {
             version = knownArchivesVersion
             needed = await sharedFilesNeeded(of: result.models, by: knownArchives)
         } while version != knownArchivesVersion
+        guard thisRefresh > shownRefresh else { return } // The later refresh reads the vault and the audit log too.
+        shownRefresh = thisRefresh
         scanResult = result
         scanWarningMessage = result.warnings.isEmpty ? nil : result.warnings.map(\.text).joined(separator: "\n")
         neededByArchives = needed
