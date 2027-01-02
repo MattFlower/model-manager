@@ -1,9 +1,9 @@
 import Foundation
 import ModelVaultCore
 
-/// What the app asks macOS about volumes, and how it sets up a vault on one. Each of these can take seconds, such as if a
-/// network share is slow to answer or if macOS is still working out how much space it can free up, so none may be called on the
-/// main thread.
+/// What the app asks macOS about volumes, and what it does to a vault on one without a `TransferEngine`. Each of these can take
+/// seconds, such as if a network share is slow to answer or if macOS is still working out how much space it can free up, so
+/// none may be called on the main thread.
 struct VolumeQueries: Sendable {
     var localDisk: @Sendable () -> MountedVolumeInfo?
     var externalVolumes: @Sendable () -> [MountedVolumeInfo]
@@ -12,7 +12,10 @@ struct VolumeQueries: Sendable {
     var vaultVolume: @Sendable (VaultStore) -> MountedVolumeInfo?
     /// The path of the vault to use if the user chooses this folder.
     var vaultPath: @Sendable (URL) -> String
+    var mountPoint: @Sendable (VaultStore) -> String?
     var setUpVault: @Sendable (VaultStore) throws -> Void
+    var removeStagingEntry: @Sendable (VaultStore, StaleStagingEntry) throws -> Void
+    var problemRevealingInFinder: @Sendable (_ path: String) -> String?
 
     static let live = VolumeQueries(
         localDisk: { VolumeInspector.inspect(path: PathHelpers.homeDirectory) },
@@ -26,10 +29,13 @@ struct VolumeQueries: Sendable {
         },
         vaultPath: { folder in
             // If the user selected a volume root like /Volumes/NAS, automatically place the vault in /Volumes/NAS/ModelVault.
-            let isVault = folder.lastPathComponent == "ModelVault" || VaultStore(rootURL: folder).isInitialized
+            let isVault = folder.lastPathComponent == "ModelVault" || VaultStore(rootURL: folder).isExistingVault
             return (isVault ? folder : folder.appendingPathComponent("ModelVault", isDirectory: true)).path
         },
-        setUpVault: { try $0.ensureInitialized() }
+        mountPoint: { $0.mountPoint },
+        setUpVault: { try $0.ensureInitialized() },
+        removeStagingEntry: { try $0.removeStagingEntry($1) },
+        problemRevealingInFinder: { PathHelpers.problemRevealingInFinder($0) }
     )
 }
 

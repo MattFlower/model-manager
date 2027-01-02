@@ -108,6 +108,7 @@ struct TransferQueueView: View {
                                         state.cleanStaleStaging(entry)
                                     }
                                     .controlSize(.small)
+                                    .disabled(state.isDiscarding(entry))
                                 }
                             }
                         }
