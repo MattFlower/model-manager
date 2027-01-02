@@ -97,6 +97,7 @@ public struct HuggingFaceProvider: ModelProvider {
                     name: displayName,
                     files: synthFiles,
                     directoryURL: Self.firstSnapshotDirectory(in: targetURL),
+                    filesURL: targetURL,
                     defaultCategory: "Hub Model",
                     hostName: env.hostName
                 )

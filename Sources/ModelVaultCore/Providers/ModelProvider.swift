@@ -91,10 +91,13 @@ public enum MetadataSniffer {
         ("8-bit", "8-bit"), ("6-bit", "6-bit"), ("4-bit", "4-bit"), ("3-bit", "3-bit")
     ]
 
+    /// `directoryURL` is the folder to look for `config.json` in. `filesURL` is the one that the relative paths of `files` start
+    /// at, if that is another one.
     public static func sniff(
         name: String,
         files: [ModelFileRecord],
         directoryURL: URL? = nil,
+        filesURL: URL? = nil,
         defaultCategory: String? = nil,
         hostName: String? = nil
     ) -> ModelMetadata {
@@ -145,20 +148,18 @@ public enum MetadataSniffer {
 
         // Shard count: read exact referenced shards from *.index.json weight_map if present,
         // or group split-named files (<prefix>-00001-of-0000N.<ext>) by base prefix so unrelated weights are never summed (F7).
-        if let indexFile = files.first(where: {
-            let lower = $0.relativePath.lowercased()
-            return lower.hasSuffix(".safetensors.index.json") || lower.hasSuffix(".bin.index.json")
-        }),
-           let indexURL = indexFile.absolutePath.map({ PathHelpers.url(ofItemAt: $0) })
-                ?? directoryURL.map({ PathHelpers.openableURL($0.appendingPathComponent(indexFile.relativePath)) }),
-           let data = try? Data(contentsOf: indexURL),
-           let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-           let weightMap = json["weight_map"] as? [String: String] {
-            let uniqueShards = Set(weightMap.values)
-            if uniqueShards.count > 1 {
-                meta.shardCount = uniqueShards.count
-            }
-        }
+        // A repo can have several indexes, such as one per component or revision. As with the names, the largest count is used.
+        meta.shardCount = files.compactMap { file -> Int? in
+            let lower = file.relativePath.lowercased()
+            guard lower.hasSuffix(".safetensors.index.json") || lower.hasSuffix(".bin.index.json"),
+                  let indexURL = file.absolutePath.map({ PathHelpers.url(ofItemAt: $0) })
+                    ?? (filesURL ?? directoryURL).map({ PathHelpers.openableURL($0.appendingPathComponent(file.relativePath)) }),
+                  let data = try? Data(contentsOf: indexURL),
+                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let weightMap = json["weight_map"] as? [String: String] else { return nil }
+            let shards = Set(weightMap.values).count
+            return shards > 1 ? shards : nil
+        }.max()
 
         if meta.shardCount == nil,
            let splitRegex = try? NSRegularExpression(pattern: #"^(.+)-\d{5}-of-\d{5}\.(safetensors|gguf|bin)$"#, options: .caseInsensitive) {
