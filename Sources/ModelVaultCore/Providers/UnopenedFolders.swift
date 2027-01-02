@@ -34,7 +34,7 @@ final class UnopenedFolders: Sendable {
         state.withLock { $0.settingsWarnings.append(warning) }
     }
 
-    private static func isMissing(_ error: any Error) -> Bool {
+    static func isMissing(_ error: any Error) -> Bool {
         let code = (error as? CocoaError)?.code
         return code == .fileReadNoSuchFile || code == .fileNoSuchFile || (error as? POSIXError)?.code == .ENOENT
     }

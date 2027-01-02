@@ -97,13 +97,15 @@ extension PathHelpers {
         return pathOnDisk == path ? pathOnDisk : path
     }
 
-    /// Where the link at `path` says that it leads, or nil if it can't be read. As `destinationOfSymbolicLink`, which can read
-    /// another link whose path only encodes an accent in another way.
+    /// Where the link at `path` says that it leads, or nil if it can't be read whole or isn't valid UTF-8, because a string can't
+    /// hold it then. Unlike this, `destinationOfSymbolicLink` can read another link whose path only encodes an accent in another
+    /// way, and returns an empty string for a target that isn't valid UTF-8.
     static func linkTarget(at path: String) -> String? {
         var target = [CChar](repeating: 0, count: Int(PATH_MAX))
         let length = readlink(path, &target, target.count)
-        guard length >= 0 else { return nil }
-        return String(decoding: target.prefix(length).map(UInt8.init(bitPattern:)), as: UTF8.self)
+        // A full buffer may hold only the start, and macOS can't make a link with a target that fills it, so not restore it either.
+        guard length >= 0, length < target.count else { return nil }
+        return String(validating: target.prefix(length).map(UInt8.init(bitPattern:)), as: UTF8.self)
     }
 
     /// `paths` without repeats, and without those that only encode an accent in another way than an earlier one and lead to the

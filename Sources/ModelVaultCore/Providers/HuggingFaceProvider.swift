@@ -75,7 +75,12 @@ public struct HuggingFaceProvider: ModelProvider {
             let walk = try HuggingFaceSharedBlobStore.walkRepo(
                 at: entryURL, targetURL: targetURL, holders: holders, unopenedFolders: env.unopenedFolders
             )
-            if walk.files.isEmpty && walk.symlinks.isEmpty { continue }
+            if walk.files.isEmpty && walk.symlinks.isEmpty {
+                // List a repo with only links that can't be recorded, so that archiving it says what is wrong.
+                var hasUnrecordedLink = false
+                _ = try PathHelpers.walkDirectory(rootURL: targetURL, onUnrecordedLink: { _ in hasUnrecordedLink = true })
+                if !hasUnrecordedLink { continue }
+            }
 
             let displayName = Self.parseRepoDisplayName(folderName)
             var meta = MetadataSniffer.sniff(

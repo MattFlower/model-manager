@@ -175,11 +175,13 @@ public actor TransferEngine {
 
         var positions: [Int] = [] // In `selection`, of the models that can be archived.
         for (position, model) in selection.enumerated() {
-            if let path = Self.pathNotOpened(of: model) {
+            let problem = Self.pathNotOpened(of: model).map(TransferError.accentEncodingProblem)
+                ?? Self.unarchivableItem(in: model)?.problem
+            if let problem {
                 warnings.append(SafetyWarning(
                     severity: .blockingModel,
                     title: "\(MessageText.singleLine(model.displayName)) can't be archived",
-                    detail: TransferError.accentEncodingProblem(at: path)
+                    detail: problem
                 ))
                 continue
             }
@@ -679,11 +681,18 @@ public actor TransferEngine {
             }
             let unarchivedLocalPaths = (try? Self.localPathsLost(byReplacing: resolvedDestURL, with: manifest)) ?? []
             if !unarchivedLocalPaths.isEmpty {
+                let hasUnrecordableLink = unarchivedLocalPaths.contains {
+                    let path = resolvedDestURL.path + "/" + $0
+                    return PathHelpers.isSymlink(at: URL(fileURLWithPath: path)) && PathHelpers.linkTarget(at: path) == nil
+                }
+                let advice = hasUnrecordableLink
+                    ? "The model can't be archived again as it is, because an archive can't record where one of its links leads."
+                    : "Archiving the model again would save them on the share, but replaces this archive, along with any files that only it has."
                 let examples = unarchivedLocalPaths.prefix(3).map(MessageText.singleLine).joined(separator: ", ")
                 warnings.append(SafetyWarning(
                     severity: .blocking,
                     title: "Restoring \(name) would delete local files that its archive lacks",
-                    detail: "The local copy has \(unarchivedLocalPaths.count) file(s) or link(s) that aren't in the archive, such as \(examples). To restore this archive and keep them, first move the local copy somewhere else. Archiving the model again would save them on the share, but replaces this archive, along with any files that only it has."
+                    detail: "The local copy has \(unarchivedLocalPaths.count) file(s) or link(s) that aren't in the archive, such as \(examples). To restore this archive and keep them, first move the local copy somewhere else. \(advice)"
                 ))
             }
             let isFileInPlaceOfFolder = Self.isFileInPlaceOfFolder(at: resolvedDestURL, for: manifest)
@@ -1000,9 +1009,11 @@ public actor TransferEngine {
     /// and restoring one keeps files that the archive lacks.
     private static func localPathsLost(byReplacing url: URL, with archive: ArchiveManifest) throws -> [String] {
         guard archive.providerId != .ollama, PathHelpers.isDirectory(at: url) else { return [] }
-        let walk = try PathHelpers.walkDirectory(rootURL: url)
+        var unrecordedLinks: [String] = []
+        let walk = try PathHelpers.walkDirectory(rootURL: url, onUnrecordedLink: { unrecordedLinks.append($0) })
+        let linkPaths = walk.symlinks.map(\.linkPath) + unrecordedLinks
         let files = walk.files.filter { $0.sizeBytes > 0 }.map(\.relativePath)
-        let links = walk.symlinks.map(\.linkPath).filter { link in
+        let links = linkPaths.filter { link in
             // Not with `FileManager`, which can look at another link whose path only encodes an accent in another way.
             (try? fileStatus(url.path + "/" + link, followLinks: true)) != nil
         }
@@ -1021,7 +1032,7 @@ public actor TransferEngine {
         guard !unarchived.isEmpty else { return [] }
         // An archived path that differs only in case or in how it encodes an accent is the same file if the volume ignores that.
         // If the folder lists both paths, they are two names, even if those are hard links to one file.
-        let listedBytes = Set((walk.files.map(\.relativePath) + walk.symlinks.map(\.linkPath)).map { Array($0.utf8) })
+        let listedBytes = Set((walk.files.map(\.relativePath) + linkPaths).map { Array($0.utf8) })
         let volume = try? url.resourceValues(forKeys: [.volumeSupportsCaseSensitiveNamesKey])
         let comparable = volume?.volumeSupportsCaseSensitiveNames == true ? { $0 } : VaultStore.ignoringCase
         let spellings = Dictionary(grouping: archivedPaths.filter { !listedBytes.contains(Array($0.utf8)) }, by: comparable)
@@ -2967,6 +2978,17 @@ public actor TransferEngine {
                 }
             }
         }
+
+        // Reading the files can take long enough for something to be added or changed.
+        try await faultHook.afterComparingLocalFiles(in: targetURL)
+        let lastWalk = try Self.walkFolder(of: model)
+        try Self.checkPaths(of: model, in: lastWalk)
+        func state(_ walk: ModelFolderWalk) -> [String: [AnyHashable?]] {
+            Dictionary(walk.files.map { ($0.relativePath, [$0.sizeBytes, $0.modifiedAt]) }, uniquingKeysWith: { first, _ in first })
+        }
+        guard state(lastWalk) == state(liveWalk), Set(lastWalk.symlinks) == Set(liveWalk.symlinks) else {
+            throw TransferError.localContentChanged(model: model.displayName, detail: "files or links changed while they were checked")
+        }
     }
 
     /// Throws if moving the folder of `model` to the Trash could move another one instead. What is in it goes along, whatever its
@@ -2977,10 +2999,39 @@ public actor TransferEngine {
         }
     }
 
-    /// Throws if reading, removing or restoring the files of `model` would open others instead: see `pathNotOpened`.
+    /// Throws if reading, removing or restoring the files of `model` would open others instead (see `pathNotOpened`), or if
+    /// an archive can't hold all that is in its folder (see `unarchivableItem`).
     private static func checkPaths(of model: LocalModel, in walk: ModelFolderWalk? = nil) throws {
         if let path = pathNotOpened(of: model, in: walk) {
             throw TransferError.accentEncodingNotSupported(model: model.displayName, path: path)
+        }
+        if let item = unarchivableItem(in: model) { throw item.error }
+    }
+
+    /// Something that is in the folder of `model` now but that a scan leaves out: a folder that can't be opened, or a link whose
+    /// target can't be recorded (see `PathHelpers.linkTarget`). An archive would lack it, and removing the model would lose it.
+    /// Nil for an Ollama model, which isn't a folder: `ollamaScanMismatch` finds manifests that a scan leaves out.
+    private static func unarchivableItem(in model: LocalModel) -> (problem: String, error: TransferError)? {
+        let folder = URL(fileURLWithPath: model.fullPath)
+        guard model.providerId != .ollama, PathHelpers.isDirectory(at: folder) else { return nil }
+        var closed: [(path: String, error: any Error)] = []
+        var links: [String] = []
+        // If this throws, so does the walk that compares the files before they are removed.
+        _ = try? PathHelpers.walkDirectory(
+            rootURL: folder,
+            onUnopened: { if !UnopenedFolders.isMissing($1) { closed.append(($0.path, $1)) } },
+            onUnrecordedLink: { links.append($0) }
+        )
+        if let (path, error) = closed.min(by: { $0.path < $1.path }) {
+            let reason = MessageText.message(of: error)
+            return (
+                TransferError.folderProblem(at: path, reason: reason),
+                .folderNotReadable(model: model.displayName, path: path, reason: reason)
+            )
+        }
+        return links.min().map {
+            let path = model.fullPath + "/" + $0
+            return (TransferError.linkProblem(at: path), .linkNotRecordable(model: model.displayName, path: path))
         }
     }
 

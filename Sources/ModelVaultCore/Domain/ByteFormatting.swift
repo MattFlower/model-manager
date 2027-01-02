@@ -265,18 +265,21 @@ public enum PathHelpers {
     /// this lists, and cleanup then removes the whole folder, so don't skip the contents of folders that macOS treats as
     /// packages, such as `.mlpackage` and `.mlmodelc`.
     ///
-    /// Leaves out the contents of folders that can't be opened, and calls `onUnopened` for each.
+    /// Leaves out the contents of folders that can't be opened, and calls `onUnopened` for each. Also leaves out links
+    /// that can't be recorded (see `linkTarget`), and calls `onUnrecordedLink` with the path of each in the folder.
     public static func walkDirectory(
         rootURL: URL,
-        onUnopened: ((URL, any Error) -> Void)? = nil
+        onUnopened: ((URL, any Error) -> Void)? = nil,
+        onUnrecordedLink: ((String) -> Void)? = nil
     ) throws -> (files: [ModelFileRecord], symlinks: [SymlinkRecord], totalBytes: Int64, allocatedBytes: Int64, latestModified: Date?, latestAccessed: Date?, hasIncomplete: Bool) {
-        try walkDirectory(rootURL: rootURL, onUnopened: onUnopened, place: place(ofItemAt:))
+        try walkDirectory(rootURL: rootURL, onUnopened: onUnopened, onUnrecordedLink: onUnrecordedLink, place: place(ofItemAt:))
     }
 
     /// `place` is a parameter so that tests don't need a network share.
     static func walkDirectory(
         rootURL: URL,
         onUnopened: ((URL, any Error) -> Void)?,
+        onUnrecordedLink: ((String) -> Void)? = nil,
         place: (String) -> PlaceIdentity?
     ) throws -> (files: [ModelFileRecord], symlinks: [SymlinkRecord], totalBytes: Int64, allocatedBytes: Int64, latestModified: Date?, latestAccessed: Date?, hasIncomplete: Bool) {
         let rootURL = scannableFolder(rootURL, place: place)
@@ -315,9 +318,9 @@ public enum PathHelpers {
         for case let itemURL as URL in enumerator {
             lastListedURL = itemURL
             let name = itemURL.lastPathComponent
-            // What macOS saves as `.DS_Store` or `._<name>` is always a file, so a folder with such a name is the user's.
-            let isUsersFolder = (name == ".DS_Store" || name.hasPrefix("._")) && !isSymlink(at: itemURL) && isDirectory(at: itemURL)
-            if isIgnoredSystemFile(name: name), !isUsersFolder {
+            // What macOS saves as `.DS_Store` or `._<name>` is always a file, so a folder or link with such a name is the user's.
+            let isUsersItem = (name == ".DS_Store" || name.hasPrefix("._")) && (isSymlink(at: itemURL) || isDirectory(at: itemURL))
+            if isIgnoredSystemFile(name: name), !isUsersItem {
                 if isDirectory(at: itemURL) {
                     enumerator.skipDescendants()
                 }
@@ -340,6 +343,8 @@ public enum PathHelpers {
             if values?.isSymbolicLink == true {
                 if let target = linkTarget(at: itemURL.path) {
                     symlinks.append(SymlinkRecord(linkPath: rel, target: target))
+                } else if (try? fileStatus(itemURL.path, followLinks: false)) != nil { // Not if it was removed since.
+                    onUnrecordedLink?(rel)
                 }
                 continue
             }

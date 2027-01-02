@@ -254,6 +254,10 @@ public enum TransferError: Error, LocalizedError {
     case localContentChanged(model: String, detail: String)
     /// `path` is where the model or one of its files is, but `FileManager` opens something else there, or nothing.
     case accentEncodingNotSupported(model: String, path: String)
+    /// `path` is a link in the model that leads to a path that can't be read, or that isn't valid UTF-8.
+    case linkNotRecordable(model: String, path: String)
+    /// `path` is a folder in the model. `reason` must already be escaped, such as by `MessageText.message(of:)`.
+    case folderNotReadable(model: String, path: String, reason: String)
     case archiveIncomplete(model: String)
     /// `problems` are the `mismatches` of a `VerificationReport`.
     case archiveNotHealthy(model: String, problems: [String])
@@ -271,6 +275,16 @@ public enum TransferError: Error, LocalizedError {
     /// What `accentEncodingNotSupported` says about `path`, and what helps.
     static func accentEncodingProblem(at path: String) -> String {
         "Its disk tells apart names that differ only in how an accent is encoded, and macOS can't open \(MessageText.singleLine(path)) by its name. It may open another file or folder instead. Give it a name without accents, such as with \"mv\" in Terminal, and rescan."
+    }
+
+    /// What `linkNotRecordable` says about `path`, and what helps.
+    static func linkProblem(at path: String) -> String {
+        "An archive can't record where the link \(MessageText.singleLine(path)) leads, because that can't be read or isn't valid UTF-8 text. Delete the link, or make a new one in its place, and rescan."
+    }
+
+    /// What `folderNotReadable` says about `path`, and what helps.
+    static func folderProblem(at path: String, reason: String) -> String {
+        "The folder \(MessageText.singleLine(path)) can't be opened, so an archive would lack what is in it: \(reason) Change its permissions or delete it, and rescan."
     }
 
     /// Names and paths can come from an archive on the share, so this escapes them.
@@ -298,6 +312,10 @@ public enum TransferError: Error, LocalizedError {
             return "Local files for \(MessageText.singleLine(model)) changed since scanning/archiving (\(MessageText.singleLine(detail))). Local copy was NOT deleted to prevent data loss."
         case .accentEncodingNotSupported(let model, let path):
             return "\(MessageText.singleLine(model)) can't be archived or removed from this Mac. \(Self.accentEncodingProblem(at: path)) Local copy was NOT touched."
+        case .linkNotRecordable(let model, let path):
+            return "\(MessageText.singleLine(model)) can't be archived or removed from this Mac. \(Self.linkProblem(at: path)) Local copy was NOT touched."
+        case .folderNotReadable(let model, let path, let reason):
+            return "\(MessageText.singleLine(model)) can't be archived or removed from this Mac. \(Self.folderProblem(at: path, reason: reason)) Local copy was NOT touched."
         case .archiveIncomplete(let model):
             return "The archive of \(MessageText.singleLine(model)) holds only links to some of its files, so it can't stand in for the local copy. Local copy was NOT deleted."
         case .archiveNotHealthy(let model, let problems):
