@@ -15,6 +15,22 @@ public enum MessageText {
         singleLine(String(text.unicodeScalars.prefix(max(0, maxScalars))))
     }
 
+    /// `paths` for a list, each as `singleLine` shows it. Two paths can differ only in how an accent is encoded, which can't be
+    /// seen. In those, the letters that differ are escaped too, such as `caf\u{00E9}` and `cafe\u{0301}`.
+    public static func distinctLines(_ paths: [String]) -> [String] {
+        let letters = paths.map(Array.init)
+        return paths.indices.map { index in
+            // Equal as strings, so they have the same letters, but maybe not the same bytes.
+            let lookalikes = paths.indices.filter { $0 != index && paths[$0] == paths[index] }.map { letters[$0] }
+            return letters[index].enumerated().map { position, letter in
+                let isEncodedAlike = lookalikes.allSatisfy {
+                    $0.indices.contains(position) && $0[position].utf8.elementsEqual(letter.utf8)
+                }
+                return escape(String(letter)) { isInvisible($0) || $0 == "\\" || (!isEncodedAlike && !$0.isASCII) }
+            }.joined()
+        }
+    }
+
     /// Like `singleLine`, but for text that may already hold escaped names, so it leaves backslashes as they are.
     static func singleLineKeepingBackslashes(_ text: String) -> String {
         escape(text, where: isInvisible)
