@@ -117,10 +117,11 @@ public enum PathHelpers {
         return values.isSymbolicLink == true
     }
 
+    /// Whether there is a folder at `url`, or a link to one. Doesn't pass the path to `FileManager`, which can look at another
+    /// item whose path only encodes an accent in another way.
     public static func isDirectory(at url: URL) -> Bool {
-        var isDir: ObjCBool = false
-        let exists = FileManager.default.fileExists(atPath: url.path, isDirectory: &isDir)
-        return exists && isDir.boolValue
+        guard let info = try? fileStatus(url.path, followLinks: true) else { return false }
+        return info.st_mode & S_IFMT == S_IFDIR
     }
 
     public static func availableCapacityBytes(at path: String) -> Int64? {
@@ -220,13 +221,10 @@ public enum PathHelpers {
 
     /// The regular file at `url`, following any links if `url` itself is a symlink so its size and hard links are read from
     /// the target rather than the link. Returns nil if nothing is there or if it leads to something other than a regular file.
-    static func regularFile(_ url: URL) -> URL? {
+    static func regularFile(_ url: URL, place: (String) -> PlaceIdentity? = place(ofItemAt:)) -> URL? {
         guard let info = try? fileStatus(url.path, followLinks: true),
               info.st_mode & S_IFMT == S_IFREG else { return nil }
-        guard isSymlink(at: url) else { return url }
-        guard let path = realpath(url.path, nil) else { return nil }
-        defer { free(path) }
-        return URL(fileURLWithPath: String(cString: path), isDirectory: false)
+        return isSymlink(at: url) ? followingLinks(url, place: place) : url
     }
 
     /// Safely computes the relative path of `itemURL` inside `rootURL` without resolving leaf symlinks

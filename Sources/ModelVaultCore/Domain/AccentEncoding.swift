@@ -40,6 +40,20 @@ extension PathHelpers {
         return URL(fileURLWithFileSystemRepresentation: absolutePath, isDirectory: false, relativeTo: nil)
     }
 
+    /// What `url` leads to if every link in its path is followed, or nil if nothing is there. As `canonicalFolder`, but also right
+    /// if `FileManager` can't open that by its path.
+    static func followingLinks(_ url: URL, place: (String) -> PlaceIdentity? = place(ofItemAt:)) -> URL? {
+        guard let path = realpath(url.path, nil) else { return nil }
+        defer { free(path) }
+        return self.url(ofItemAt: String(cString: path), place: place)
+    }
+
+    /// The folder to list for a scan of the one at `url`. As `listableFolder`, but also right if `FileManager` can't open what a
+    /// link leads to by its path. Only for scans that open nothing but this URL and those listed in it: see `url(ofItemAt:)`.
+    static func scannableFolder(_ url: URL, place: (String) -> PlaceIdentity? = place(ofItemAt:)) -> URL {
+        isSymlink(at: url) ? followingLinks(url, place: place) ?? url : url
+    }
+
     /// `paths` without repeats, and without those that only encode an accent in another way than an earlier one and lead to the
     /// same item, as on a Mac's own disks.
     static func withoutRepeats(_ paths: [String], place: (String) -> PlaceIdentity? = place(ofItemAt:)) -> [String] {
@@ -56,9 +70,12 @@ extension PathHelpers {
 
 /// For lists of paths. These compare in UTF-8, because two folders can have paths that are equal as strings but not as bytes.
 extension [String] {
-    /// Adds `path` unless the list has it already.
-    public mutating func addPath(_ path: String) {
-        if !contains(where: { $0.utf8.elementsEqual(path.utf8) }) { append(path) }
+    /// Adds `path` unless the list has it already. Returns whether it was added.
+    @discardableResult
+    public mutating func addPath(_ path: String) -> Bool {
+        if contains(where: { $0.utf8.elementsEqual(path.utf8) }) { return false }
+        append(path)
+        return true
     }
 
     public mutating func removePaths(_ paths: [String]) {

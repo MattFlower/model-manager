@@ -53,16 +53,18 @@ public struct OMLXProvider: ModelProvider {
 /// Shared scanner for directory-organized model stores (oMLX, MTPLX, LM Studio, custom folders).
 /// Supports both flat `<root>/<model>/` and `<root>/<org>/<model>/` layouts.
 /// Throws if the root can't be opened. Folders in it that can't be are added to `env.unopenedFolders`.
+/// `place` is a parameter so that tests don't need a network share.
 func scanDirectoryPerModel(
     root: DiscoveredRoot,
     providerId: ProviderID,
     defaultCategory: String,
     env: ProviderEnvironment,
     installStatus: AppInstallStatus,
-    maxOrgDepth: Int = 2
+    maxOrgDepth: Int = 2,
+    place: (String) -> PlaceIdentity? = PathHelpers.place(ofItemAt:)
 ) throws -> [LocalModel] {
     let fm = FileManager.default
-    let rootURL = PathHelpers.listableFolder(URL(fileURLWithPath: root.path))
+    let rootURL = PathHelpers.scannableFolder(PathHelpers.url(ofItemAt: root.path, place: place), place: place)
     var models: [LocalModel] = []
 
     let topLevel = try fm.contentsOfDirectory(
@@ -80,7 +82,7 @@ func scanDirectoryPerModel(
         if !PathHelpers.isDirectory(at: url) {
             // Standalone model file directly in root (e.g., .gguf / .safetensors)
             guard isModelWeightFile(url.lastPathComponent),
-                  let fileURL = PathHelpers.regularFile(url) else { return }
+                  let fileURL = PathHelpers.regularFile(url, place: place) else { return }
             let rec = PathHelpers.fileRecord(at: fileURL, relativePath: rel)
             let meta = MetadataSniffer.sniff(
                 name: url.lastPathComponent,
@@ -107,7 +109,7 @@ func scanDirectoryPerModel(
             return
         }
 
-        let listedURL = PathHelpers.listableFolder(url)
+        let listedURL = PathHelpers.scannableFolder(url, place: place)
         let folderIdentity = (try? fileStatus(listedURL.path, followLinks: true)).map(FileIdentity.init)
         if let folderIdentity, ancestors.contains(folderIdentity) { return }
         let nextAncestors = folderIdentity.map { ancestors.union([$0]) } ?? ancestors

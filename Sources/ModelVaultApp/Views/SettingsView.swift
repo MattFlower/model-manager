@@ -69,7 +69,8 @@ struct SettingsView: View {
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 } else {
-                    ForEach(state.config.customFolders, id: \.self) { folder in
+                    // Not by path, because two folders can have paths that are equal as strings but not as bytes.
+                    ForEach(Array(state.config.customFolders.enumerated()), id: \.offset) { _, folder in
                         HStack {
                             Text(folder)
                                 .font(.caption.monospaced())

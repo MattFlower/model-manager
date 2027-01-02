@@ -17,7 +17,7 @@ final class UnopenedFolders: Sendable {
         let code = (error as? CocoaError)?.code
         guard code != .fileReadNoSuchFile, code != .fileNoSuchFile, (error as? POSIXError)?.code != .ENOENT else { return }
         // Locations can overlap, and can lead to one folder through different links.
-        let key = Data(PathHelpers.canonicalFolder(url).path.utf8)
+        let key = Data((PathHelpers.followingLinks(url) ?? url).path.utf8)
         state.withLock {
             guard $0.seen.insert(key).inserted else { return }
             $0.new.append((url.path, MessageText.message(of: error)))
