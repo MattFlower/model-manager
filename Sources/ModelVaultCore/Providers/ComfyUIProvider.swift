@@ -83,10 +83,9 @@ public struct ComfyUIProvider: ModelProvider {
         // 4. Legacy / default Desktop location: ~/Documents/ComfyUI/models
         candidates.append((env.expand("~/Documents/ComfyUI/models"), "ComfyUI Desktop Models", "default:documents"))
 
-        for path in ["~/ComfyUI-Shared/models", "~/Documents/ComfyUI/models"] {
-            // Not if macOS keeps the app out of Documents (`EPERM`), because most people have nothing of ComfyUI there.
-            env.unopenedFolders?.addIfUnreachable(URL(fileURLWithPath: env.expand(path)), codes: [.EACCES])
-        }
+        env.unopenedFolders?.addIfUnreachable(URL(fileURLWithPath: env.expand("~/ComfyUI-Shared/models")))
+        // Not if macOS keeps the app out of Documents (`EPERM`), because most people have nothing of ComfyUI there.
+        env.unopenedFolders?.addIfUnreachable(URL(fileURLWithPath: env.expand("~/Documents/ComfyUI/models")), codes: [.EACCES])
         return dedupeExistingDirectories(candidates, providerId: id, usesFileManagerPath: true)
     }
 
