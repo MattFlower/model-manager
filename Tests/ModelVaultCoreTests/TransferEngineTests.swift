@@ -2646,6 +2646,102 @@ struct TransferEngineTests {
         #expect((try? fileStatus(link, followLinks: false)) != nil)
     }
 
+    @Test("Links named like a file that macOS makes are archived and restored (MM-97)")
+    func linksNamedLikeSystemFile() async throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        try sandbox.writeFile("my-models/A/model.safetensors", data: Data(repeating: 0x35, count: 4096))
+        try sandbox.writeFile("my-models/A/sub/config.json", data: Data("{}".utf8))
+        let folder = sandbox.homeURL.path + "/my-models/A/"
+        let links = [".DS_Store": "sub", "._link": "/gone", "sub/._weights": "../model.safetensors"]
+        for (link, target) in links { try FileManager.default.createSymbolicLink(atPath: folder + link, withDestinationPath: target) }
+
+        let model = try #require(await ProviderRegistry().scanAll(env: sandbox.environment(), customFolders: ["~/my-models"]).models.first)
+        #expect(Set(model.symlinks) == Set(links.map { SymlinkRecord(linkPath: $0.key, target: $0.value) }))
+        #expect(model.files.count == 2)
+        let engine = TransferEngine(vault: VaultStore(rootURL: sandbox.vaultURL), database: try CatalogDatabase(path: sandbox.dbURL.path))
+        let archive = try await engine.archive(model: model, options: testOptions(home: sandbox.homeURL))
+        #expect(!FileManager.default.fileExists(atPath: model.fullPath))
+        _ = try await engine.restore(manifest: archive, options: testOptions(home: sandbox.homeURL))
+        for (link, target) in links { #expect(PathHelpers.linkTarget(at: folder + link) == target) }
+    }
+
+    @Test("A model with a folder that can't be opened isn't archived, even if the local copy is kept (MM-97)", arguments: [0o000, 0o444, 0o111])
+    func folderNotOpened(permissions: Int) async throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        try sandbox.writeFile("my-models/A/model.safetensors", data: Data(repeating: 0x35, count: 4096))
+        let closed = try sandbox.writeFile("my-models/A/private/weights.bin", data: Data("x".utf8)).deletingLastPathComponent()
+        try FileManager.default.setAttributes([.posixPermissions: permissions], ofItemAtPath: closed.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: closed.path) }
+
+        let model = try #require(await ProviderRegistry().scanAll(env: sandbox.environment(), customFolders: ["~/my-models"]).models.first)
+        let vault = VaultStore(rootURL: sandbox.vaultURL)
+        let engine = TransferEngine(vault: vault, database: try CatalogDatabase(path: sandbox.dbURL.path))
+        var options = testOptions(home: sandbox.homeURL)
+        options.keepLocalCopyOnArchive = true
+        let warnings = await engine.preflightArchive(models: [model], options: options).warnings
+        #expect(warnings.contains { $0.severity == .blockingModel && $0.detail.contains("/A/private") })
+        do {
+            _ = try await engine.archive(model: model, options: options)
+            Issue.record("Not refused")
+        } catch TransferError.folderNotReadable(_, let path, _) {
+            #expect(path.hasSuffix("/A/private"))
+        }
+        #expect(try vault.loadAllManifests().isEmpty)
+    }
+
+    @Test("A Hugging Face repo with only links that can't be recorded is listed, but not archived (MM-97)")
+    func huggingFaceRepoWithUnrecordableLinks() async throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        let snapshot = sandbox.homeURL.appendingPathComponent(".cache/huggingface/hub/models--org--A/snapshots/rev1")
+        try FileManager.default.createDirectory(at: snapshot, withIntermediateDirectories: true)
+        func scan() async throws -> [LocalModel] {
+            let env = sandbox.environment()
+            let provider = HuggingFaceProvider()
+            let root = try #require(await provider.discoverRoots(env: env).first)
+            return try await provider.scan(root: root, env: env, installStatus: .unknown)
+        }
+        #expect(try await scan().isEmpty)
+        let target: [CChar] = [0x62, -1, 0]
+        try #require(symlink(target, snapshot.path + "/model.safetensors") == 0)
+        let model = try #require(try await scan().first)
+        let engine = TransferEngine(vault: VaultStore(rootURL: sandbox.vaultURL), database: try CatalogDatabase(path: sandbox.dbURL.path))
+        let warnings = await engine.preflightArchive(models: [model], options: testOptions(home: sandbox.homeURL)).warnings
+        #expect(warnings.contains { $0.severity == .blockingModel && $0.detail.contains("rev1/model.safetensors") })
+    }
+
+    private struct ChangeAfterComparing: TransferFaultHook {
+        let change: @Sendable (URL) throws -> Void
+        func beforeCopyFile(relativePath: String, destinationURL: URL) async throws {}
+        func afterCopyBeforeVerify(relativePath: String, destinationURL: URL) async throws {}
+        func afterComparingLocalFiles(in folder: URL) async throws { try change(folder) }
+    }
+
+    @Test("A local copy stays if it changes while its files are compared with the archive (MM-97)", arguments: 0..<4)
+    func changedWhileComparing(change: Int) async throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        let weights = try sandbox.writeFile("my-models/A/model.safetensors", data: Data(repeating: 0x35, count: 4096))
+        let model = try #require(await ProviderRegistry().scanAll(env: sandbox.environment(), customFolders: ["~/my-models"]).models.first)
+        let hook = ChangeAfterComparing { folder in
+            let new = folder.appendingPathComponent("new")
+            switch change {
+            case 0: try FileManager.default.createSymbolicLink(atPath: new.path, withDestinationPath: "model.safetensors")
+            case 1: try #require(symlink([0x62, -1, 0] as [CChar], new.path) == 0)
+            case 2: try Data("x".utf8).write(to: new)
+            default: try Data(repeating: 0x36, count: 4096).write(to: folder.appendingPathComponent("model.safetensors"))
+            }
+        }
+        let engine = TransferEngine(
+            vault: VaultStore(rootURL: sandbox.vaultURL), database: try CatalogDatabase(path: sandbox.dbURL.path), faultHook: hook
+        )
+        await #expect(throws: TransferError.self) { try await engine.archive(model: model, options: testOptions(home: sandbox.homeURL)) }
+        #expect(FileManager.default.fileExists(atPath: weights.path))
+        #expect(change == 3 || (try? fileStatus(model.fullPath + "/new", followLinks: false)) != nil)
+    }
+
     @Test("A local copy stays if its archive lacks the files in a package, as one from an older version does (MM-80)")
     func archiveWithoutFilesInPackage() async throws {
         let sandbox = try SyntheticSandbox()

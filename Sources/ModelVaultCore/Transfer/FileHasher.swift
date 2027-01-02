@@ -14,11 +14,14 @@ public protocol TransferFaultHook: Sendable {
     func beforeMoveArchiveFolder(from source: URL, to destination: URL) async throws
     /// Called when deleting an archive, before the hidden link that was in place of its folder is deleted.
     func beforeDeleteLink(at url: URL) async throws
+    /// Called before a local copy is removed, once its files were compared with the archive, if it's a folder.
+    func afterComparingLocalFiles(in folder: URL) async throws
 }
 
 extension TransferFaultHook {
     public func beforeMoveArchiveFolder(from source: URL, to destination: URL) async throws {}
     public func beforeDeleteLink(at url: URL) async throws {}
+    public func afterComparingLocalFiles(in folder: URL) async throws {}
 }
 
 public struct NoOpFaultHook: TransferFaultHook {

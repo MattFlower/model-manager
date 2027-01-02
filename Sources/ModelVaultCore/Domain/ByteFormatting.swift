@@ -314,9 +314,9 @@ public enum PathHelpers {
 
         for case let itemURL as URL in enumerator {
             let name = itemURL.lastPathComponent
-            // What macOS saves as `.DS_Store` or `._<name>` is always a file, so a folder with such a name is the user's.
-            let isUsersFolder = (name == ".DS_Store" || name.hasPrefix("._")) && !isSymlink(at: itemURL) && isDirectory(at: itemURL)
-            if isIgnoredSystemFile(name: name), !isUsersFolder {
+            // What macOS saves as `.DS_Store` or `._<name>` is always a file, so a folder or link with such a name is the user's.
+            let isUsersItem = (name == ".DS_Store" || name.hasPrefix("._")) && (isSymlink(at: itemURL) || isDirectory(at: itemURL))
+            if isIgnoredSystemFile(name: name), !isUsersItem {
                 if isDirectory(at: itemURL) {
                     enumerator.skipDescendants()
                 }

@@ -176,7 +176,7 @@ public actor TransferEngine {
         var positions: [Int] = [] // In `selection`, of the models that can be archived.
         for (position, model) in selection.enumerated() {
             let problem = Self.pathNotOpened(of: model).map(TransferError.accentEncodingProblem)
-                ?? Self.unrecordableLink(in: model).map(TransferError.linkProblem)
+                ?? Self.unarchivableItem(in: model)?.problem
             if let problem {
                 warnings.append(SafetyWarning(
                     severity: .blockingModel,
@@ -2977,29 +2977,53 @@ public actor TransferEngine {
                 }
             }
         }
+
+        // Reading the files can take long enough for something to be added or changed.
+        try await faultHook.afterComparingLocalFiles(in: targetURL)
+        let lastWalk = try Self.walkFolder(of: model)
+        try Self.checkPaths(of: model, in: lastWalk)
+        func state(_ walk: ModelFolderWalk) -> [String: [AnyHashable?]] {
+            Dictionary(walk.files.map { ($0.relativePath, [$0.sizeBytes, $0.modifiedAt]) }, uniquingKeysWith: { first, _ in first })
+        }
+        guard state(lastWalk) == state(liveWalk), Set(lastWalk.symlinks) == Set(liveWalk.symlinks) else {
+            throw TransferError.localContentChanged(model: model.displayName, detail: "files or links changed while they were checked")
+        }
     }
 
     /// Throws if reading, removing or restoring the files of `model` would open others instead (see `pathNotOpened`), or if
-    /// an archive can't hold one of its links (see `unrecordableLink`).
+    /// an archive can't hold all that is in its folder (see `unarchivableItem`).
     private static func checkPaths(of model: LocalModel, in walk: ModelFolderWalk? = nil) throws {
         if let path = pathNotOpened(of: model, in: walk) {
             throw TransferError.accentEncodingNotSupported(model: model.displayName, path: path)
         }
-        if let path = unrecordableLink(in: model) {
-            throw TransferError.linkNotRecordable(model: model.displayName, path: path)
-        }
+        if let item = unarchivableItem(in: model) { throw item.error }
     }
 
-    /// The path of a link that is in the folder of `model` now but that a scan leaves out, because its target can't be recorded:
-    /// see `PathHelpers.linkTarget`. Removing the folder would lose it. Nil for an Ollama model, which isn't a folder:
-    /// `ollamaScanMismatch` finds manifests that a scan leaves out.
-    private static func unrecordableLink(in model: LocalModel) -> String? {
+    /// Something that is in the folder of `model` now but that a scan leaves out: a folder that can't be opened, or a link whose
+    /// target can't be recorded (see `PathHelpers.linkTarget`). An archive would lack it, and removing the model would lose it.
+    /// Nil for an Ollama model, which isn't a folder: `ollamaScanMismatch` finds manifests that a scan leaves out.
+    private static func unarchivableItem(in model: LocalModel) -> (problem: String, error: TransferError)? {
         let folder = URL(fileURLWithPath: model.fullPath)
         guard model.providerId != .ollama, PathHelpers.isDirectory(at: folder) else { return nil }
+        var closed: [(path: String, error: any Error)] = []
         var links: [String] = []
-        // If the folder can't be listed, archiving or removing it fails anyway.
-        _ = try? PathHelpers.walkDirectory(rootURL: folder, onUnrecordedLink: { links.append($0) })
-        return links.min().map { model.fullPath + "/" + $0 }
+        // If this throws, so does the walk that compares the files before they are removed.
+        _ = try? PathHelpers.walkDirectory(
+            rootURL: folder,
+            onUnopened: { if !UnopenedFolders.isMissing($1) { closed.append(($0.path, $1)) } },
+            onUnrecordedLink: { links.append($0) }
+        )
+        if let (path, error) = closed.min(by: { $0.path < $1.path }) {
+            let reason = MessageText.message(of: error)
+            return (
+                TransferError.folderProblem(at: path, reason: reason),
+                .folderNotReadable(model: model.displayName, path: path, reason: reason)
+            )
+        }
+        return links.min().map {
+            let path = model.fullPath + "/" + $0
+            return (TransferError.linkProblem(at: path), .linkNotRecordable(model: model.displayName, path: path))
+        }
     }
 
     /// The path of `model`, or of one of its files or links, if `FileManager` would open something else there, such as the file

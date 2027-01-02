@@ -85,7 +85,8 @@ extension PathHelpers {
     static func linkTarget(at path: String) -> String? {
         var target = [CChar](repeating: 0, count: Int(PATH_MAX))
         let length = readlink(path, &target, target.count)
-        guard length >= 0, length < target.count else { return nil } // A full buffer may hold only the start.
+        // A full buffer may hold only the start, and macOS can't make a link with a target that fills it, so not restore it either.
+        guard length >= 0, length < target.count else { return nil }
         return String(validating: target.prefix(length).map(UInt8.init(bitPattern:)), as: UTF8.self)
     }
 
