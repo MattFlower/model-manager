@@ -5,9 +5,16 @@ public struct CustomFolderProvider: ModelProvider {
     public let displayName = "Custom Folder"
     public let runningProcessNames: [String] = []
     public let folders: [String]
+    private let place: @Sendable (String) -> PlaceIdentity?
 
     public init(folders: [String]) {
+        self.init(folders: folders, place: { PathHelpers.place(ofItemAt: $0) })
+    }
+
+    /// `place` is a parameter so that tests don't need a network share.
+    init(folders: [String], place: @escaping @Sendable (String) -> PlaceIdentity?) {
         self.folders = folders
+        self.place = place
     }
 
     static func label(of path: String) -> String {
@@ -19,15 +26,17 @@ public struct CustomFolderProvider: ModelProvider {
             let expanded = env.expand(folder)
             return (expanded, Self.label(of: expanded), "user")
         }
-        return dedupeExistingDirectories(candidates, providerId: .custom, isCustom: true)
+        return dedupeExistingDirectories(candidates, providerId: .custom, isCustom: true, place: place)
     }
 
     /// The folders that `discoverRoots` leaves out because they don't exist, can't be reached or aren't folders, each once.
     func missingFolders(env: ProviderEnvironment) -> [(path: String, error: ScanLocationError)] {
         var seen: Set<Data> = []
-        return folders.map(env.expand).filter {
-            !PathHelpers.isDirectory(at: URL(fileURLWithPath: $0)) && seen.insert(Data($0.utf8)).inserted
-        }.map { ($0, ScanLocationError(at: URL(fileURLWithPath: $0).path)) }
+        return folders.map(env.expand).compactMap { path in
+            let url = PathHelpers.url(ofItemAt: path, place: place)
+            guard !PathHelpers.isDirectory(at: url), seen.insert(Data(path.utf8)).inserted else { return nil }
+            return (path, ScanLocationError(at: url.path))
+        }
     }
 
     public func detectInstallStatus(env: ProviderEnvironment) async -> AppInstallStatus {
@@ -41,7 +50,8 @@ public struct CustomFolderProvider: ModelProvider {
             defaultCategory: "Custom Model",
             env: env,
             installStatus: .unknown,
-            maxOrgDepth: 2
+            maxOrgDepth: 2,
+            place: place
         )
     }
 }
@@ -163,9 +173,7 @@ public struct StrayModelScanner: Sendable {
             )]
         }
 
-        // As with `PathHelpers.listableFolder`, but a link can lead to a folder that `FileManager` can't open by its path.
-        let listedRootURL = PathHelpers.isSymlink(at: rootURL)
-            ? url(ofItemAt: Self.path(Self.canonicalComponents(rootURL.path))) : rootURL
+        let listedRootURL = PathHelpers.scannableFolder(rootURL, place: place)
         var found: [LocalModel] = []
 
         func walk(_ dirURL: URL, depth: Int) throws {
@@ -236,8 +244,7 @@ public struct StrayModelScanner: Sendable {
                 let name = item.lastPathComponent
                 if PathHelpers.isIgnoredSystemFile(name: name) || PathHelpers.isSymlink(at: item) { continue }
 
-                // Not with `PathHelpers.isDirectory`, which looks at the path, where `FileManager` can open something else.
-                if (try? item.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory == true {
+                if PathHelpers.isDirectory(at: item) {
                     // Skip macOS app bundles, git repos, node_modules, build dirs
                     let skipDirs: Set<String> = ["node_modules", ".git", ".build", "DerivedData", "Library"]
                     if name.hasSuffix(".app") || skipDirs.contains(name) { continue }

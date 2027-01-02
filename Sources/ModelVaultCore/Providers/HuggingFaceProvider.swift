@@ -19,7 +19,7 @@ public struct HuggingFaceProvider: ModelProvider {
         }
         candidates.append((env.expand("~/.cache/huggingface/hub"), "Hugging Face Hub", "default"))
 
-        return dedupeExistingDirectories(candidates, providerId: id)
+        return dedupeExistingDirectories(candidates, providerId: id, usesFileManagerPath: true)
     }
 
     public func detectInstallStatus(env: ProviderEnvironment) async -> AppInstallStatus {
@@ -204,15 +204,27 @@ struct LocationFolder: Hashable {
 
 /// The folders that `candidates` lead to, each once. The first path to a folder is its root's `path`, and the rest are its
 /// `otherPaths`.
+///
+/// On some network shares, `FileManager` opens another folder than the one at a path with an accent: see
+/// `PathHelpers.isOpenedByFileManager`. Providers whose scan then reads that other folder set `usesFileManagerPath`, so that the
+/// root stands for the folder that is scanned. A scan with `scanDirectoryPerModel` reads the one at the path.
 func dedupeExistingDirectories(
     _ candidates: [(path: String, label: String, source: String)],
     providerId: ProviderID,
-    isCustom: Bool = false
+    isCustom: Bool = false,
+    usesFileManagerPath: Bool = false,
+    place: (String) -> PlaceIdentity? = PathHelpers.place(ofItemAt:)
 ) -> [DiscoveredRoot] {
     let existing = candidates.compactMap { item -> (item: (path: String, label: String, source: String), folder: LocationFolder)? in
-        let url = URL(fileURLWithPath: item.path)
+        let url = usesFileManagerPath ? URL(fileURLWithPath: item.path) : PathHelpers.url(ofItemAt: item.path, place: place)
         guard PathHelpers.isDirectory(at: url) else { return nil }
-        return (item, LocationFolder(canonicalPath: url.resolvingSymlinksInPath().path))
+        var canonicalPath = url.resolvingSymlinksInPath().path
+        // That puts each accent after its letter too.
+        if !usesFileManagerPath, let folder = PathHelpers.followingLinks(url, place: place)?.path,
+           !PathHelpers.isOpenedByFileManager(folder, place: place) {
+            canonicalPath = folder
+        }
+        return (item, LocationFolder(canonicalPath: canonicalPath))
     }
     let pathsByFolder = Dictionary(grouping: existing, by: \.folder).mapValues { $0.map(\.item.path) }
     var seen = Set<LocationFolder>()

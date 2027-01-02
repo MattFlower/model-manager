@@ -72,7 +72,7 @@ public struct ComfyUIProvider: ModelProvider {
         // 4. Legacy / default Desktop location: ~/Documents/ComfyUI/models
         candidates.append((env.expand("~/Documents/ComfyUI/models"), "ComfyUI Desktop Models", "default:documents"))
 
-        return dedupeExistingDirectories(candidates, providerId: id)
+        return dedupeExistingDirectories(candidates, providerId: id, usesFileManagerPath: true)
     }
 
     public func detectInstallStatus(env: ProviderEnvironment) async -> AppInstallStatus {

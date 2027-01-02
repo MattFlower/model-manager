@@ -541,14 +541,13 @@ public final class AppState {
 
     public func addCustomFolder(_ path: String) {
         let normalized = PathHelpers.abbreviateHome(path)
-        guard !config.customFolders.contains(normalized) else { return }
-        config.customFolders.append(normalized)
+        guard config.customFolders.addPath(normalized) else { return }
         saveConfig()
         Task { await refreshAll() }
     }
 
     public func removeCustomFolder(_ path: String) {
-        config.customFolders.removeAll { $0 == path }
+        config.customFolders.removePaths([path])
         saveConfig()
         Task { await refreshAll() }
     }

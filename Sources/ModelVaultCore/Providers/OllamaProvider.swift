@@ -119,7 +119,7 @@ public struct OllamaProvider: ModelProvider {
     public init() {}
 
     public func discoverRoots(env: ProviderEnvironment) async -> [DiscoveredRoot] {
-        dedupeExistingDirectories(possibleRoots(env: env), providerId: id)
+        dedupeExistingDirectories(possibleRoots(env: env), providerId: id, usesFileManagerPath: true)
     }
 
     /// Where Ollama may keep models, whether or not there is a folder.

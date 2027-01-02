@@ -231,11 +231,57 @@ struct AccentEncodingTests {
         }
     }
 
+    @Test("A scan of a custom folder keeps its path, and those that links lead to, if the usual encoding leads to something else")
+    func customFolder() async throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        // Not with `FileManager`, which would put the accent after the letter.
+        let folder = sandbox.homeURL.path + "/" + Self.composed
+        try #require(mkdir(folder, 0o755) == 0)
+        try sandbox.writeFile("\(Self.composed)/model/a.gguf", data: Data(count: 10))
+        try sandbox.writeFile("\(Self.composed)/b.gguf", data: Data(count: 10))
+        try sandbox.writeFile("links/keep.txt", data: Data())
+        let links = sandbox.homeURL.path + "/links"
+        for (link, target) in [("folder", folder), ("model", "\(folder)/model"), ("b.gguf", "\(folder)/b.gguf")] {
+            try #require(symlink(target, "\(links)/\(link)") == 0)
+        }
+
+        let (one, other) = try twoPlaces()
+        func scan(_ location: String, tellsApart: Bool) async throws -> (root: DiscoveredRoot, models: [LocalModel]) {
+            let provider = CustomFolderProvider(folders: [location]) {
+                tellsApart && $0.unicodeScalars.contains("\u{e9}") ? one : other
+            }
+            let env = sandbox.environment()
+            #expect(provider.missingFolders(env: env).isEmpty)
+            let root = try #require(await provider.discoverRoots(env: env).first)
+            return (root, try await provider.scan(root: root, env: env, installStatus: .unknown))
+        }
+        func isInFolder(_ path: String, encodedAs name: String) -> Bool {
+            Data(path.utf8).range(of: Data("/\(name)/".utf8)) != nil
+        }
+        for (tellsApart, name) in [(true, Self.composed), (false, Self.decomposed)] {
+            for location in [folder, "\(folder)/", "\(links)/folder", links] {
+                let (root, models) = try await scan(location, tellsApart: tellsApart)
+                #expect(root.path.utf8.elementsEqual(location.utf8))
+                if location != links { #expect(isInFolder(root.canonicalPath + "/", encodedAs: name), "\(location)") }
+                // `links` also has the folder itself as a model.
+                #expect(models.count == (location == links ? 3 : 2), "\(location)")
+                for model in models {
+                    #expect(model.rootPath.utf8.elementsEqual(location.utf8))
+                    // On a Mac's own disk, what is found by listing a folder is spelled as on disk, and only links are not.
+                    if tellsApart || location == links { #expect(isInFolder(model.fullPath + "/", encodedAs: name), "\(location)") }
+                    let file = try #require(model.files.first?.absolutePath)
+                    if tellsApart { #expect(isInFolder(file, encodedAs: name), "\(location)") }
+                }
+            }
+        }
+    }
+
     @Test("A list of paths can have two that differ only in how an accent is encoded")
     func listOfPaths() {
         let (composed, decomposed) = ("/share/\(Self.composed)", "/share/\(Self.decomposed)")
         var paths: [String] = []
-        for path in [composed, decomposed, composed, decomposed] { paths.addPath(path) }
+        #expect([composed, decomposed, composed, decomposed].map { paths.addPath($0) } == [true, true, false, false])
         #expect(paths.map { Data($0.utf8) } == [composed, decomposed].map { Data($0.utf8) })
         paths.removePaths([composed, "/share/other"])
         #expect(paths.map { Data($0.utf8) } == [Data(decomposed.utf8)])
