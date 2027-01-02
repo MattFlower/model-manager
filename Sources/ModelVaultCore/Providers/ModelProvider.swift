@@ -91,13 +91,13 @@ public enum MetadataSniffer {
         ("8-bit", "8-bit"), ("6-bit", "6-bit"), ("4-bit", "4-bit"), ("3-bit", "3-bit")
     ]
 
-    /// `directoryURL` is the folder to look for `config.json` in. `filesURL` is the one that the relative paths of `files` start
-    /// at, if that is another one.
+    /// `directoryURL` is the folder to look for `config.json` in, and where relative paths start. `shardFiles` are the files to
+    /// count shards in, if those aren't `files`.
     public static func sniff(
         name: String,
         files: [ModelFileRecord],
         directoryURL: URL? = nil,
-        filesURL: URL? = nil,
+        shardFiles: [ModelFileRecord]? = nil,
         defaultCategory: String? = nil,
         hostName: String? = nil
     ) -> ModelMetadata {
@@ -146,7 +146,7 @@ public enum MetadataSniffer {
             }
         }
 
-        meta.shardCount = shardCount(of: files, in: filesURL ?? directoryURL)
+        meta.shardCount = shardCount(of: shardFiles ?? files, in: directoryURL)
 
         // Read config.json if available and tiny (< 1 MB)
         if let dir = directoryURL {
@@ -223,12 +223,14 @@ public enum MetadataSniffer {
     static func fileCount(
         ofNames names: some Sequence<String>, in folder: String, place: (String) -> PlaceIdentity? = PathHelpers.place(ofItemAt:)
     ) -> Int {
-        let paths = Set(names.map { Data(PathHelpers.componentsResolvedByName($0).joined(separator: "/").utf8) })
-            .filter { !$0.isEmpty }
-            .map { String(decoding: $0, as: UTF8.self) }
+        // With the folder, because a name can start with `..`.
+        func path(_ name: String) -> Data {
+            Data(("/" + PathHelpers.componentsResolvedByName("\(folder)/\(name)").joined(separator: "/")).utf8)
+        }
+        let paths = Set(names.map(path)).subtracting([path("")]).map { String(decoding: $0, as: UTF8.self) }
         // Paths that are equal as strings differ only in how an accent is encoded. Most volumes have one file for all of those.
         return Dictionary(grouping: paths, by: { $0 }).values.reduce(0) { count, encodings in
-            count + (encodings.count == 1 ? 1 : Set(encodings.map { place("\(folder)/\($0)") }).count)
+            count + (encodings.count == 1 ? 1 : Set(encodings.map(place)).count)
         }
     }
 
