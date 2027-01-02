@@ -680,11 +680,18 @@ public actor TransferEngine {
             }
             let unarchivedLocalPaths = (try? Self.localPathsLost(byReplacing: resolvedDestURL, with: manifest)) ?? []
             if !unarchivedLocalPaths.isEmpty {
+                let hasUnrecordableLink = unarchivedLocalPaths.contains {
+                    let path = resolvedDestURL.path + "/" + $0
+                    return PathHelpers.isSymlink(at: URL(fileURLWithPath: path)) && PathHelpers.linkTarget(at: path) == nil
+                }
+                let advice = hasUnrecordableLink
+                    ? "The model can't be archived again as it is, because an archive can't record where one of its links leads."
+                    : "Archiving the model again would save them on the share, but replaces this archive, along with any files that only it has."
                 let examples = unarchivedLocalPaths.prefix(3).map(MessageText.singleLine).joined(separator: ", ")
                 warnings.append(SafetyWarning(
                     severity: .blocking,
                     title: "Restoring \(name) would delete local files that its archive lacks",
-                    detail: "The local copy has \(unarchivedLocalPaths.count) file(s) or link(s) that aren't in the archive, such as \(examples). To restore this archive and keep them, first move the local copy somewhere else. Archiving the model again would save them on the share, but replaces this archive, along with any files that only it has."
+                    detail: "The local copy has \(unarchivedLocalPaths.count) file(s) or link(s) that aren't in the archive, such as \(examples). To restore this archive and keep them, first move the local copy somewhere else. \(advice)"
                 ))
             }
             let isFileInPlaceOfFolder = Self.isFileInPlaceOfFolder(at: resolvedDestURL, for: manifest)

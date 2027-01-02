@@ -2641,7 +2641,7 @@ struct TransferEngineTests {
         try sandbox.writeFile("my-models/bad%FF", data: Data("{}".utf8))
         try #require(try fileStatus(link, followLinks: true).st_size == 2)
         let blocking = await engine.preflightRestore(manifests: [archive], options: options).blockingWarnings
-        #expect(blocking.contains { $0.detail.contains("sub/link") })
+        #expect(blocking.contains { $0.detail.contains("sub/link") && $0.detail.contains("can't be archived again") })
         await #expect(throws: (any Error).self) { try await engine.restore(manifest: archive, options: options) }
         #expect((try? fileStatus(link, followLinks: false)) != nil)
     }

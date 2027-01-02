@@ -79,13 +79,13 @@ extension PathHelpers {
         return pathOnDisk == path ? pathOnDisk : path
     }
 
-    /// Where the link at `path` says that it leads, or nil if it can't be read or isn't valid UTF-8, because a string can't
+    /// Where the link at `path` says that it leads, or nil if it can't be read whole or isn't valid UTF-8, because a string can't
     /// hold it then. Unlike this, `destinationOfSymbolicLink` can read another link whose path only encodes an accent in another
     /// way, and returns an empty string for a target that isn't valid UTF-8.
     static func linkTarget(at path: String) -> String? {
         var target = [CChar](repeating: 0, count: Int(PATH_MAX))
         let length = readlink(path, &target, target.count)
-        guard length >= 0 else { return nil }
+        guard length >= 0, length < target.count else { return nil } // A full buffer may hold only the start.
         return String(validating: target.prefix(length).map(UInt8.init(bitPattern:)), as: UTF8.self)
     }
 
