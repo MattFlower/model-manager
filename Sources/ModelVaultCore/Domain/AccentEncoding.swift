@@ -39,21 +39,26 @@ extension PathHelpers {
         if isOpenedByFileManager(absolutePath, place: place) { return URL(fileURLWithPath: path) }
         return URL(fileURLWithFileSystemRepresentation: absolutePath, isDirectory: false, relativeTo: nil)
     }
+
+    /// `paths` without repeats, and without those that only encode an accent in another way than an earlier one and lead to the
+    /// same item, as on a Mac's own disks.
+    static func withoutRepeats(_ paths: [String], place: (String) -> PlaceIdentity? = place(ofItemAt:)) -> [String] {
+        paths.reduce(into: []) { distinct, path in
+            let isRepeat = distinct.contains {
+                if $0.utf8.elementsEqual(path.utf8) { return true }
+                guard $0 == path, let earlierPlace = place($0) else { return false }
+                return earlierPlace == place(path)
+            }
+            if !isRepeat { distinct.append(path) }
+        }
+    }
 }
 
 /// For lists of paths. These compare in UTF-8, because two folders can have paths that are equal as strings but not as bytes.
 extension [String] {
-    /// Adds `path` unless the list has it already, or has it with accents encoded in another way and both lead to one item, as
-    /// on a Mac's own disks.
-    public mutating func addPath(_ path: String) { addPath(path, place: PathHelpers.place(ofItemAt:)) }
-
-    mutating func addPath(_ path: String, place: (String) -> PlaceIdentity?) {
-        let isListed = contains {
-            if $0.utf8.elementsEqual(path.utf8) { return true }
-            guard $0 == path, let listedPlace = place($0) else { return false }
-            return listedPlace == place(path)
-        }
-        if !isListed { append(path) }
+    /// Adds `path` unless the list has it already.
+    public mutating func addPath(_ path: String) {
+        if !contains(where: { $0.utf8.elementsEqual(path.utf8) }) { append(path) }
     }
 
     public mutating func removePaths(_ paths: [String]) {
