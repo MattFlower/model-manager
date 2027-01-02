@@ -28,6 +28,8 @@ public struct StaleStagingEntry: Sendable, Identifiable, Hashable {
     public var folder: String { folders[0] }
     /// `folder`, and for a transfer also its folders on other disks: see `VaultStore.stagingDirectoryURL(for:into:)`.
     public let folders: [String]
+    /// The folder that each of `folders` was in, for `VaultStore.wasDeletedElsewhere`. Nil if that couldn't be read.
+    let parents: [FileIdentity?]
     public let url: URL
     public let sizeBytes: Int64
     public let modifiedAt: Date?
@@ -84,6 +86,7 @@ public enum VaultStoreError: Error, LocalizedError {
     case vaultReplaced(String)
     case invalidManifest(String)
     case stagingFolderHoldsArchive(folder: String, archiveFolder: String?)
+    case stagingFolderNotFound(String)
 
     /// Escapes names and paths, as `TransferError` does. To put this in another message, use `MessageText.message(of:)`.
     public var errorDescription: String? {
@@ -95,6 +98,8 @@ public enum VaultStoreError: Error, LocalizedError {
         case .stagingFolderHoldsArchive(let folder, let archiveFolder):
             let destination = archiveFolder.map(MessageText.singleLine) ?? "its folder in archives"
             return "\(MessageText.singleLine(folder)) was NOT deleted, because it may hold an archive that is still needed. It was moved there while an archive was being deleted. To use it again, move it to \(destination) on the share."
+        case .stagingFolderNotFound(let folder):
+            return "\(MessageText.singleLine(folder)) was NOT deleted, because it can't be found. The disk that it's on may be disconnected. Try again once it's connected."
         }
     }
 }
@@ -115,6 +120,8 @@ private struct StagingFolder {
     /// The job ID of a transfer, or the name that a deletion gave the folder, without the dot that hides it in a provider's
     /// folder.
     let name: String
+    /// The folder that it was listed in. Nil if it wasn't listed, or that couldn't be read.
+    var parent: FileIdentity?
 }
 
 /// Manages the self-describing archive repository layout on the mounted network share.
@@ -595,9 +602,16 @@ public struct VaultStore: Sendable {
 
     /// The folders that `moveToStaging` hid in a provider's folder, which is relative to the vault.
     private func hiddenStagingFolders(in providerFolder: String) throws -> [StagingFolder] {
-        try folderNames(in: providerFolder, where: { Self.nameFromDeletion(ofHiddenFolder: $0) != nil }).compactMap { name in
-            Self.nameFromDeletion(ofHiddenFolder: name).map { StagingFolder(path: "\(providerFolder)/\(name)", name: $0) }
+        let parent = identity(ofFolder: providerFolder)
+        return try folderNames(in: providerFolder, where: { Self.nameFromDeletion(ofHiddenFolder: $0) != nil }).compactMap { name in
+            Self.nameFromDeletion(ofHiddenFolder: name).map { StagingFolder(path: "\(providerFolder)/\(name)", name: $0, parent: parent) }
         }
+    }
+
+    /// For `StagingFolder.parent`. Read this before listing the folder, so that it's the right one even if its disk is
+    /// disconnected in between. `folder` is relative to the vault.
+    private func identity(ofFolder folder: String) -> FileIdentity? {
+        (try? fileStatus(rootURL.appendingPathComponent(folder).path, followLinks: true)).map(FileIdentity.init)
     }
 
     /// The folders that `moveToStaging` hid in any provider's folder. Leaves out those that can't be read now, such as because
@@ -635,11 +649,12 @@ public struct VaultStore: Sendable {
         return (try? exists(staged, followLinks: false)) == true ? parent.map(FileIdentity.init) : nil
     }
 
-    /// Whether a folder from `moveToStaging` is gone because another computer is deleting it: see `retryUnfinishedDeletions`.
-    /// `parent` is its `parentIdentity` from when it was still there. While its disk is disconnected, the folder that it was in
-    /// is gone too, or an empty one is there instead, where the disk was mounted. It may still be on the disk then.
+    /// Whether a folder of a transfer or from `moveToStaging` is gone because another computer deleted it, such as in
+    /// `retryUnfinishedDeletions`. `parent` is the folder that it was in when it was still there. While its disk is
+    /// disconnected, that folder is gone too, or an empty one is there instead, where the disk was mounted. It may still be on
+    /// the disk then.
     func wasDeletedElsewhere(_ staged: URL, from parent: FileIdentity?) -> Bool {
-        guard let parent, (try? exists(staged)) == false else { return false }
+        guard let parent, (try? exists(staged, followLinks: false)) == false else { return false }
         return (try? fileStatus(staged.deletingLastPathComponent().path, followLinks: true)).map(FileIdentity.init) == parent
     }
 
@@ -820,10 +835,11 @@ public struct VaultStore: Sendable {
 
     /// The folders of transfers and deletions in `root`, a folder like `.staging/`, relative to the vault.
     private func stagingFolders(in root: String) -> [StagingFolder] {
-        ((try? FileManager.default.contentsOfDirectory(
+        let parent = identity(ofFolder: root)
+        return ((try? FileManager.default.contentsOfDirectory(
             at: rootURL.appendingPathComponent(root, isDirectory: true), includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]
         )) ?? []).filter(PathHelpers.isDirectory).map {
-            StagingFolder(path: "\(root)/\($0.lastPathComponent)", name: $0.lastPathComponent)
+            StagingFolder(path: "\(root)/\($0.lastPathComponent)", name: $0.lastPathComponent, parent: parent)
         }
     }
 
@@ -904,6 +920,7 @@ public struct VaultStore: Sendable {
             return StaleStagingEntry(
                 jobId: folders[0].name,
                 folders: folders.map(\.path),
+                parents: folders.map(\.parent),
                 url: urls[0],
                 sizeBytes: urls.reduce(0) { $0 + ((try? PathHelpers.walkDirectory(rootURL: $1))?.totalBytes ?? 0) },
                 modifiedAt: urls.compactMap {
@@ -917,25 +934,44 @@ public struct VaultStore: Sendable {
     /// Deletes all folders of a transfer that can be found now, or one that a deletion moved into `.staging/`.
     /// Throws, and deletes nothing, if the folder may hold an archive that is still needed: see `moveToStaging`.
     public func removeStagingEntry(jobId: String) throws {
-        try remove(stagingFolder(named: jobId))
-        guard !Self.isNameFromDeletion(jobId) else { return }
-        for root in otherStagingRoots() { try remove(StagingFolder(path: "\(root)/\(jobId)", name: jobId)) }
+        var folders = [stagingFolder(named: jobId)]
+        if !Self.isNameFromDeletion(jobId) {
+            folders += otherStagingRoots().map { StagingFolder(path: "\($0)/\(jobId)", name: jobId) }
+        }
+        for folder in folders where FileManager.default.fileExists(atPath: url(of: folder).path) { try remove(folder) }
     }
 
-    /// Deletes what `listStaleStagingEntries` listed.
-    /// Throws, and deletes nothing, if the folder may hold an archive that is still needed: see `moveToStaging`.
+    /// Deletes what `listStaleStagingEntries` listed, unless another computer already did.
+    /// Throws, and deletes nothing, if the folder may hold an archive that is still needed (see `moveToStaging`), or if any
+    /// folder of the entry isn't found because its disk may be disconnected.
     public func removeStagingEntry(_ entry: StaleStagingEntry) throws {
-        // The folder above may have been replaced with a link since, and what that leads to may be needed.
-        let roots = [stagingRootURL.lastPathComponent] + otherStagingRoots()
-        for folder in entry.folders
-        where Self.isNameFromDeletion(entry.jobId) || roots.contains((folder as NSString).deletingLastPathComponent) {
-            try remove(StagingFolder(path: folder, name: entry.jobId))
+        let folders = zip(entry.folders, entry.parents).map { StagingFolder(path: $0, name: entry.jobId, parent: $1) }
+        // Before deleting any of them, because the transfer can only go on later if it still has all of them.
+        for folder in folders { _ = try isFound(folder) }
+        for folder in folders {
+            // Again, because deleting the one before may have taken long.
+            guard try isFound(folder) else { continue }
+            let root = (folder.path as NSString).deletingLastPathComponent
+            if !Self.isNameFromDeletion(entry.jobId), root != stagingRootURL.lastPathComponent {
+                // It may have been replaced with a link since, and what that leads to may be needed.
+                let status = try fileStatus(rootURL.appendingPathComponent(root).path, followLinks: false)
+                guard status.st_mode & S_IFMT == S_IFDIR else { continue }
+            }
+            try remove(folder)
         }
+    }
+
+    /// Whether `folder`, which was listed before, is there. Throws if it isn't found and that may only be because its disk is
+    /// disconnected.
+    private func isFound(_ folder: StagingFolder) throws -> Bool {
+        let url = url(of: folder)
+        if try exists(url) { return true }
+        if wasDeletedElsewhere(url, from: folder.parent) { return false }
+        throw isPresent ? VaultStoreError.stagingFolderNotFound(folder.path) : .vaultNotMounted(rootURL.path)
     }
 
     private func remove(_ folder: StagingFolder) throws {
         var url = url(of: folder)
-        guard FileManager.default.fileExists(atPath: url.path) else { return }
         if try mustKeep(folder) {
             let manifest = try? readManifest(at: url.appendingPathComponent(Self.archiveManifestFileName))
             throw VaultStoreError.stagingFolderHoldsArchive(

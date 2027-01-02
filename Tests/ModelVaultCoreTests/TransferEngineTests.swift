@@ -2339,6 +2339,53 @@ struct TransferEngineTests {
         #expect(vault.parentIdentity(of: staged) == nil)
     }
 
+    @Test("Discarding temp files fails if the share is not mounted, and works once it is back", arguments: MissingShare.allCases)
+    private func discardingNeedsMountedShare(missing: MissingShare) async throws {
+        let sandbox = try SyntheticSandbox()
+        defer { sandbox.cleanup() }
+        let vault = VaultStore(rootURL: sandbox.vaultURL)
+        try vault.ensureInitialized()
+        try FileManager.default.createDirectory(at: vault.stagingDirectoryURL(for: "job"), withIntermediateDirectories: true)
+        let entry = try #require(vault.listStaleStagingEntries().first)
+
+        try await missing.whileDisconnected(vault, in: sandbox) {
+            let error = #expect(throws: VaultStoreError.self) { try vault.removeStagingEntry(entry) }
+            guard case .vaultNotMounted(vault.rootURL.path)? = error else {
+                Issue.record("Expected vaultNotMounted, got \(String(describing: error))")
+                return
+            }
+        }
+
+        #expect(vault.listStaleStagingEntries() == [entry])
+        try vault.removeStagingEntry(entry)
+        #expect(vault.listStaleStagingEntries().isEmpty)
+        // As if another computer had discarded them first.
+        try vault.removeStagingEntry(entry)
+    }
+
+    @Test("Discarding what a deletion left fails if its disk is disconnected, even if that leaves an empty folder", arguments: [true, false])
+    func discardingLeftoverNeedsItsDisk(isLink: Bool) async throws {
+        let archives = try await OllamaArchives(options: testOptions)
+        defer { archives.sandbox.cleanup() }
+        let vault = archives.vault
+        let disk = try archives.moveToOtherDisk(isLink: isLink)
+        let entry: StaleStagingEntry
+        do {
+            defer { disk.cleanup() }
+            _ = try vault.markAsDeleted(
+                vault.moveToStaging(vault.archiveDirectoryURL(for: archives.deleted), deleting: archives.deleted.archiveId)
+            )
+            entry = try #require(vault.listStaleStagingEntries().first)
+        }
+
+        #expect(archives.exists(vault.archivesURL(for: .ollama)) == !isLink)
+        let error = #expect(throws: VaultStoreError.self) { try vault.removeStagingEntry(entry) }
+        guard case .stagingFolderNotFound(entry.folder)? = error else {
+            Issue.record("Expected stagingFolderNotFound, got \(String(describing: error))")
+            return
+        }
+    }
+
     @Test("Deleting an Ollama archive keeps every shared file if another provider's folder is a broken link")
     func blobsAreKeptIfAnotherProvidersFolderIsBrokenLink() async throws {
         let archives = try await OllamaArchives(options: testOptions)
