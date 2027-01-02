@@ -268,3 +268,13 @@ func setJSONField(_ name: String, to value: Any, in file: URL) throws {
     json[name] = value
     try JSONSerialization.data(withJSONObject: json).write(to: file)
 }
+
+extension ArchiveManifest {
+    func replacingFiles(_ files: [ModelFileRecord]) -> ArchiveManifest {
+        ArchiveManifest(
+            archiveId: archiveId, providerId: providerId, displayName: displayName, metadata: metadata, originalRoot: originalRoot,
+            originalRelativePath: originalRelativePath, archiveFolderRelativePath: archiveFolderRelativePath, archivedAt: archivedAt,
+            totalBytes: totalBytes, files: files, symlinks: symlinks, ollamaBlobDigests: ollamaBlobDigests, isSingleFile: isSingleFile
+        )
+    }
+}
