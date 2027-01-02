@@ -11,10 +11,27 @@ private final class ChunkProgressThrottler: @unchecked Sendable {
     private var bytesSinceLastSample: Int64 = 0
     private var smoothedBytesPerSec: Double = 0
     private var currentFileBytes: Int64 = 0
+    private var pausedAtNs: UInt64?
 
-    init(minIntervalMs: UInt64 = 250) {
+    init(minIntervalMs: UInt64 = 250, isPaused: Bool = false) {
         self.minIntervalNs = minIntervalMs * 1_000_000
         self.lastSampleNs = DispatchTime.now().uptimeNanoseconds
+        self.pausedAtNs = isPaused ? lastSampleNs : nil
+    }
+
+    /// Leaves the time until `resume` out of the speed.
+    func pause() {
+        lock.lock()
+        defer { lock.unlock() }
+        pausedAtNs = pausedAtNs ?? DispatchTime.now().uptimeNanoseconds
+    }
+
+    func resume() {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let pausedAtNs else { return }
+        lastSampleNs += DispatchTime.now().uptimeNanoseconds - pausedAtNs
+        self.pausedAtNs = nil
     }
 
     var currentSpeed: Double {
@@ -699,17 +716,7 @@ public actor TransferEngine {
                         let blobName = String(file.relativePath.dropFirst("blobs/".count))
                         let dedupKey = "\(destRoot)::\(blobName)"
                         let localBlobURL = localBlobsDir.appendingPathComponent(blobName)
-                        if FileManager.default.fileExists(atPath: localBlobURL.path),
-                           PathHelpers.fileAttributes(at: localBlobURL).size == file.sizeBytes {
-                            if let expectedSHA = file.sha256 {
-                                if let liveHash = try? await FileHasher.hashFile(at: localBlobURL, bypassCache: false),
-                                   liveHash.sha256 == expectedSHA {
-                                    continue
-                                }
-                            } else {
-                                continue
-                            }
-                        }
+                        if (try? await hasOwnCopy(ofBlob: file, at: localBlobURL)) == true { continue }
                         if seenRestoreOllamaBlobs.insert(dedupKey).inserted {
                             needed += file.sizeBytes
                         }
@@ -1720,34 +1727,33 @@ public actor TransferEngine {
         defer { sleepAssertion.release() }
 
         let startedAt = Date()
-        let throttler = ChunkProgressThrottler(minIntervalMs: 250)
+        // Timed separately, because the Mac's own disk is usually much faster than the share.
+        let copying = ChunkProgressThrottler(minIntervalMs: 250, isPaused: true)
+        let readingBack = ChunkProgressThrottler(minIntervalMs: 250, isPaused: true)
         var totalTransferred: Int64 = 0
 
+        /// Without `bytesLeft`, everything after `bytesProcessed` must still be both copied and read back.
         @Sendable func emit(
             phase: TransferPhase,
             file: String? = nil,
             completedFiles: Int = 0,
             bytesProcessed: Int64 = 0,
-            speedOverride: Double? = nil,
-            etaOverride: Double? = nil,
+            bytesLeft: (toCopy: Int64, toReadBack: Int64)? = nil,
             message: String? = nil
         ) {
+            let (copySpeed, readSpeed) = (copying.currentSpeed, readingBack.currentSpeed)
+            let left = max(0, manifest.totalBytes - bytesProcessed)
             let speed: Double
-            if let speedOverride {
-                speed = speedOverride
-            } else if throttler.currentSpeed > 0 {
-                speed = throttler.currentSpeed
+            let eta: Double?
+            if copySpeed > 0 || bytesLeft != nil {
+                speed = phase == .verifying && readSpeed > 0 ? readSpeed : copySpeed
+                eta = Self.secondsLeft(
+                    toCopy: bytesLeft?.toCopy ?? left, at: copySpeed, toReadBack: bytesLeft?.toReadBack ?? left, at: readSpeed
+                )
             } else {
                 let elapsed = max(0.01, Date().timeIntervalSince(startedAt))
                 speed = bytesProcessed > 0 ? Double(bytesProcessed) / elapsed : 0
-            }
-            let eta: Double?
-            if let etaOverride {
-                eta = etaOverride
-            } else if speed > 0 && manifest.totalBytes > bytesProcessed {
-                eta = Double(manifest.totalBytes - bytesProcessed) / speed
-            } else {
-                eta = nil
+                eta = speed > 0 && left > 0 ? Double(left) / speed : nil
             }
             onProgress?(TransferProgress(
                 jobId: jobId,
@@ -1774,34 +1780,50 @@ public actor TransferEngine {
         ) async throws {
             let midBytes = baseBytes + file.sizeBytes / 2
             let endBytes = baseBytes + file.sizeBytes
-            func chunkHandler(phase: TransferPhase, from start: Int64, to end: Int64, message: String) -> @Sendable (Int64) -> Void {
-                // Not twice the remaining bytes, as when archiving: the Mac's own disk is usually much faster than the share.
+            @Sendable func emitWithinFile(phase: TransferPhase, bytesProcessed: Int64, message: String) {
+                let later = max(0, manifest.totalBytes - endBytes)
+                // The progress has only half of the bytes that are copied, and half of those that are read back.
+                let left = (
+                    toCopy: later + 2 * max(0, midBytes - bytesProcessed), toReadBack: later + 2 * (endBytes - max(midBytes, bytesProcessed))
+                )
+                emit(
+                    phase: phase, file: file.relativePath, completedFiles: completedFiles, bytesProcessed: bytesProcessed, bytesLeft: left,
+                    message: message
+                )
+            }
+            func chunkHandler(
+                _ throttler: ChunkProgressThrottler, phase: TransferPhase, from start: Int64, to end: Int64, message: String
+            ) -> @Sendable (Int64) -> Void {
                 throttler.makeChunkHandler(
                     baseDisplayBytes: start,
                     maxDisplayBytes: end,
                     displayScaleDivisor: 2,
                     totalDisplayBytes: manifest.totalBytes,
                     remainingIOMultiplier: 1.0
-                ) { displayBytes, speed, eta in
-                    emit(phase: phase, file: file.relativePath, completedFiles: completedFiles, bytesProcessed: displayBytes, speedOverride: speed, etaOverride: eta, message: message)
+                ) { displayBytes, _, _ in
+                    emitWithinFile(phase: phase, bytesProcessed: displayBytes, message: message)
                 }
             }
+            copying.resume()
             let copied = try await copyUncached(
                 file,
                 from: source,
                 to: staged,
                 bandwidthLimitMBps: options.bandwidthLimitMBps,
-                onChunk: chunkHandler(phase: .staging, from: baseBytes, to: midBytes, message: message)
+                onChunk: chunkHandler(copying, phase: .staging, from: baseBytes, to: midBytes, message: message)
             )
+            copying.pause()
             transferredBytes += copied.sizeBytes
-            try Self.checkIsArchived(copied, file)
+            try Self.checkIsArchived(copied, file, of: manifest)
 
             let verifyMessage = "Verifying SHA-256 on this Mac"
-            emit(phase: .verifying, file: file.relativePath, completedFiles: completedFiles, bytesProcessed: midBytes, message: verifyMessage)
+            emitWithinFile(phase: .verifying, bytesProcessed: midBytes, message: verifyMessage)
+            readingBack.resume()
             try await readBack(
                 file, at: staged, sha256: copied.sha256,
-                onChunk: chunkHandler(phase: .verifying, from: midBytes, to: endBytes, message: verifyMessage)
+                onChunk: chunkHandler(readingBack, phase: .verifying, from: midBytes, to: endBytes, message: verifyMessage)
             )
+            readingBack.pause()
             emit(phase: .staging, file: file.relativePath, completedFiles: completedFiles + 1, bytesProcessed: endBytes)
         }
 
@@ -1867,14 +1889,10 @@ public actor TransferEngine {
                         let localBlobURL = localBlobsDir.appendingPathComponent(blobName)
 
                         // Skip if already present locally and verified!
-                        if fm.fileExists(atPath: localBlobURL.path),
-                           let expectedSHA = file.sha256 {
-                            let existing = try await FileHasher.hashFile(at: localBlobURL, bypassCache: false)
-                            if existing.sha256 == expectedSHA && existing.sizeBytes == file.sizeBytes {
-                                bytesSoFar += file.sizeBytes
-                                emit(phase: .staging, file: file.relativePath, completedFiles: idx + 1, bytesProcessed: bytesSoFar, message: "Blob already present locally")
-                                continue
-                            }
+                        if try await hasOwnCopy(ofBlob: file, at: localBlobURL) {
+                            bytesSoFar += file.sizeBytes
+                            emit(phase: .staging, file: file.relativePath, completedFiles: idx + 1, bytesProcessed: bytesSoFar, message: "Blob already present locally")
+                            continue
                         }
 
                         let srcBlob = vault.ollamaBlobURL(for: blobName)
@@ -1887,9 +1905,9 @@ public actor TransferEngine {
                             message: "Restoring Ollama blob"
                         )
                         bytesSoFar += file.sizeBytes
-                        // Only some users may be allowed to read the damaged file that is replaced.
+                        // Only some users may be allowed to read the damaged file that is replaced, but its owner must be.
                         if let replaced = try? fileStatus(localBlobURL.path, followLinks: false), replaced.st_mode & S_IFMT == S_IFREG,
-                           chmod(stagedBlob.path, replaced.st_mode & 0o777) != 0 {
+                           chmod(stagedBlob.path, replaced.st_mode & 0o777 | S_IRUSR) != 0 {
                             throw TransferError.ioFailure(path: stagedBlob.path, underlying: String(cString: strerror(errno)))
                         }
                         // Not `moveItem`, which copies the file if it can't be renamed.
@@ -1907,7 +1925,7 @@ public actor TransferEngine {
                     emit(phase: .committing, file: mf.relativePath, completedFiles: manifest.files.count, bytesProcessed: bytesSoFar, message: "Writing Ollama manifest")
                     let srcManifest = payloadURL.appendingPathComponent(mf.relativePath)
                     let copied = try await copyUncached(mf, from: srcManifest, to: stagedManifest)
-                    try Self.checkIsArchived(copied, mf)
+                    try Self.checkIsArchived(copied, mf, of: manifest)
                     try await readBack(mf, at: stagedManifest, sha256: copied.sha256)
                     try await place(stagedManifest, at: destRootURL.appendingPathComponent(mf.relativePath), file: (mf, copied.sha256))
                 }
@@ -2058,6 +2076,41 @@ public actor TransferEngine {
         OllamaProvider.sha256(inBlobName: (file.relativePath as NSString).lastPathComponent) ?? file.sha256
     }
 
+    /// The SHA-256 that `file` of `archive` must have. Nil if it isn't known.
+    private static func expectedSHA(of file: ModelFileRecord, in archive: ArchiveManifest) -> String? {
+        archive.providerId == .ollama && file.relativePath.hasPrefix("blobs/") ? expectedSHA(ofBlob: file) : file.sha256
+    }
+
+    /// Whether the Mac already has the blob `file` of an Ollama archive at `local`, so that it doesn't have to be restored. False
+    /// if that one can't be read, because then it's damaged, and if it's the file in the vault itself, such as through a link:
+    /// that one may be deleted along with the archive.
+    private func hasOwnCopy(ofBlob file: ModelFileRecord, at local: URL) async throws -> Bool {
+        guard let expectedSHA = Self.expectedSHA(ofBlob: file), let status = try? fileStatus(local.path, followLinks: true),
+              status.st_mode & S_IFMT == S_IFREG, status.st_size == file.sizeBytes else { return false }
+        let stored = vault.ollamaBlobURL(for: String(file.relativePath.dropFirst("blobs/".count)))
+        if let storedStatus = try? fileStatus(stored.path, followLinks: true), FileIdentity(storedStatus) == FileIdentity(status) {
+            return false
+        }
+        do {
+            let existing = try await FileHasher.hashFile(at: local, bypassCache: false)
+            return existing.sha256 == expectedSHA && existing.sizeBytes == file.sizeBytes // It may have been replaced by now.
+        } catch let error as CancellationError {
+            throw error
+        } catch {
+            return false
+        }
+    }
+
+    /// How many seconds a restore still takes, if this many bytes must still be copied from the share and read back from the
+    /// Mac's disk, at these speeds in bytes per second. A speed of 0 isn't known yet. Nil if nothing is left, or if something
+    /// must still be copied and it isn't known how fast the share is.
+    static func secondsLeft(toCopy: Int64, at copySpeed: Double, toReadBack: Int64, at readSpeed: Double) -> Double? {
+        guard toCopy == 0 || copySpeed > 0, toCopy > 0 || toReadBack > 0 else { return nil }
+        // While the first file is copied, nothing was read back yet. A Mac's internal disk is faster than this.
+        let readSpeed = readSpeed > 0 ? readSpeed : max(copySpeed, 1_000_000_000)
+        return (toCopy > 0 ? Double(toCopy) / copySpeed : 0) + Double(toReadBack) / readSpeed
+    }
+
     /// Copies `file` of an archive to the Mac without leaving the written bytes in memory. Otherwise `readBack` would get them
     /// from there, and say nothing about the disk.
     private func copyUncached(
@@ -2075,12 +2128,12 @@ public actor TransferEngine {
         return copied
     }
 
-    /// Throws if what was copied from the share isn't the `file` that was archived.
-    private static func checkIsArchived(_ copied: FileCopyResult, _ file: ModelFileRecord) throws {
+    /// Throws if what was copied from the share isn't the `file` of `archive`.
+    private static func checkIsArchived(_ copied: FileCopyResult, _ file: ModelFileRecord, of archive: ArchiveManifest) throws {
         guard copied.sizeBytes == file.sizeBytes else {
             throw TransferError.sizeMismatch(file: file.relativePath, expected: file.sizeBytes, actual: copied.sizeBytes)
         }
-        if let expectedSHA = file.sha256, copied.sha256 != expectedSHA {
+        if let expectedSHA = expectedSHA(of: file, in: archive), copied.sha256 != expectedSHA {
             throw TransferError.verificationFailed(file: file.relativePath, expected: expectedSHA, actual: copied.sha256)
         }
     }
@@ -2208,7 +2261,7 @@ public actor TransferEngine {
 
             if res.sizeBytes != file.sizeBytes {
                 mismatches.append("Size mismatch on \(file.relativePath): expected \(file.sizeBytes), got \(res.sizeBytes)")
-            } else if let expected = file.sha256, res.sha256 != expected {
+            } else if let expected = Self.expectedSHA(of: file, in: manifest), res.sha256 != expected {
                 mismatches.append("SHA-256 mismatch on \(file.relativePath): expected \(expected.prefix(12)), got \(res.sha256.prefix(12))")
             } else {
                 verifiedCount += 1
