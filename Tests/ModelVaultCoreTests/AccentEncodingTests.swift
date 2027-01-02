@@ -173,6 +173,13 @@ struct AccentEncodingTests {
         }
         #expect(await blocking(roots, ["a", "b"]).isEmpty)
         #expect(await blocking([roots[0], "~/other"], ["a", "a"]).isEmpty)
+
+        // Two folders can also share only the one with the manifests.
+        try sandbox.writeFile("first/manifests/ollama.com/library/b/latest", data: Data())
+        try FileManager.default.createDirectory(at: sandbox.homeURL.appendingPathComponent("second"), withIntermediateDirectories: true)
+        try #require(symlink("../first/manifests", sandbox.homeURL.path + "/second/manifests") == 0)
+        #expect(await blocking(["~/first", "~/second"], ["a", "a"], folder: "manifests/ollama.com")
+            == ["Another selected archive would be restored to the same place as ~/second"])
     }
 
     @Test("An archive isn't restored through a link if macOS would open something else than where that leads")
